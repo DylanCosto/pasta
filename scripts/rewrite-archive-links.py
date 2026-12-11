@@ -7,7 +7,8 @@ Run from the repository root. Each REPO_PATH=ARCHIVE_PATH pair says where a repo
 for a directory such as `ntools`, the document that stands for it) is in the archive under
 STAGE. In every packaged Markdown document, a relative link to a packaged path is rewritten to
 that path relative to the document's place in the archive, and a link to anything else becomes a
-link to it in the repository at REF (a tag or commit). URLs and in-page anchors are left alone.
+link to it in the repository at REF (a tag or commit). Links to packaged files on main also become local links, so the same READMEs work on
+crates.io and offline. Other URLs and in-page anchors are left alone.
 """
 
 import os
@@ -32,11 +33,16 @@ def main():
 
         def rewrite(match):
             target = match.group(1)
-            if re.match(r"[a-z]+:|#", target):
-                return match.group(0)
             path, _, anchor = target.partition("#")
             suffix = f"#{anchor}" if anchor else ""
-            repo_target = posixpath.normpath(posixpath.join(posixpath.dirname(repo_doc), path))
+            if path.startswith((f"{REPOSITORY}/blob/main/", f"{REPOSITORY}/tree/main/")):
+                repo_target = path.split("/main/", 1)[1]
+                if repo_target not in packaged:
+                    return match.group(0)
+            elif re.match(r"[a-z]+:|#", target):
+                return match.group(0)
+            else:
+                repo_target = posixpath.normpath(posixpath.join(posixpath.dirname(repo_doc), path))
 
             if repo_target in packaged:
                 new = posixpath.relpath(packaged[repo_target], posixpath.dirname(archive_doc) or ".")
