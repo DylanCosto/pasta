@@ -12,7 +12,7 @@ for byte.
 
 ```sh
 # From crates.io
-cargo install --locked vtools --version 0.9.1
+cargo install --locked vtools --version 0.10.0
 
 # Or from the root of this repository
 cargo install --locked --path vtools
