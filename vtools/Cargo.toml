@@ -1,12 +1,13 @@
 [package]
 name = "vtools"
-version = "0.9.1"
+version.workspace = true
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description = "A bcftools-compatible command-line toolkit built on pasta"
-publish = false
+keywords = ["bioinformatics", "bcftools", "cli"]
+categories = ["science::bioinformatics", "command-line-utilities"]
 
 [[bin]]
 name = "vtools"
@@ -19,7 +20,7 @@ crossbeam-channel = "0.5.6"
 flate2.workspace = true
 libc = "0.2.150"
 memchr.workspace = true
-pasta = { path = "../pasta" }
+pasta.workspace = true
 regex = { version = "1.10.0", default-features = false, features = ["std", "perf"] }
 regex-syntax = { version = "0.8.5", default-features = false, features = ["std"] }
 

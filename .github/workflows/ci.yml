@@ -31,6 +31,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
+      - run: cargo package --workspace --locked
+      - run: python3 scripts/check-packages.py
 
   msrv:
     name: clippy on the minimum supported Rust (1.91.0)

@@ -6,7 +6,11 @@ produce the same results as samtools 1.24 while being faster, especially with th
 ## Install
 
 ```sh
-cargo install --path ntools
+# From crates.io
+cargo install --locked ntools --version 0.9.1
+
+# Or from the root of this repository
+cargo install --locked --path ntools
 ```
 
 ## Commands

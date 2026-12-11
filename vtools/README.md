@@ -11,7 +11,11 @@ for byte.
 ## Install
 
 ```sh
-cargo install --path vtools
+# From crates.io
+cargo install --locked vtools --version 0.9.1
+
+# Or from the root of this repository
+cargo install --locked --path vtools
 ```
 
 ## Commands

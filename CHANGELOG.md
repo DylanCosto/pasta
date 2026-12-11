@@ -22,6 +22,10 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
+- All three packages now share a workspace version and can be packaged from one commit.
+  The library package on this branch is now `pasta-hts`, matching crates.io. Git and path
+  users upgrading to this revision need `package = "pasta-hts"` on the `pasta` dependency.
+  Rust imports are unchanged.
 - pasta: `pileup::Read::base` gives 15 (`N`) past the stored sequence instead of panicking, so
   a read whose `SEQ` is `*` and whose CIGAR consumes query bases piles up as unknown bases.
 - ntools: `calmd` and `mpileup` now fail with "CIGAR and query sequence lengths differ" on a
