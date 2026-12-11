@@ -1,12 +1,16 @@
 # ntools
 
-A samtools-compatible command-line toolkit built on the [pasta](../pasta) library. It aims to
+A samtools-compatible command-line toolkit built on the [pasta](https://github.com/DylanCosto/pasta/tree/main/pasta) library. It aims to
 produce the same results as samtools 1.24 while being faster, especially with threads.
 
 ## Install
 
 ```sh
-cargo install --path ntools
+# From crates.io
+cargo install --locked ntools --version 0.9.1
+
+# Or from the root of this repository
+cargo install --locked --path ntools
 ```
 
 ## Commands
@@ -101,7 +105,7 @@ Intentional differences:
 
 - BGZF output (BAM, compressed SAM) is written at level 5 unless a level is given, and `bgzip`'s
   at 6: faster than samtools' default, and a little larger
-  ([Compression](../README.md#compression)). The compressed bytes are zflate's, not HTSlib's;
+  ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)). The compressed bytes are zflate's, not HTSlib's;
   they decompress to the same data.
 - `@PG` lines name ntools. Use `--no-PG` (or `-P` for `reheader`) for identical headers.
 - SAM text is read as HTSlib's `sam_parse1` reads it: an RNAME or RNEXT missing from the header
@@ -395,7 +399,7 @@ medians of 5 warm runs of ntools 0.9.0 on 2026-11-07. Whole-genome rows (GIAB HG
 HG002 PacBio Revio, HG003 ONT R10.4.1) are one run each, at `-@ 16`, of ntools 0.2.0 on
 2026-11-04, which compressed with libdeflate, except `view BAM->CRAM 3.1`, re-timed with ntools
 0.9.0 on 2026-11-08, with a warm cache. ntools now compresses with zflate
-([Compression](../README.md#compression)), which writes BAM faster.
+([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)), which writes BAM faster.
 
 | Operation | samtools (s) | ntools (s) | Speedup |
 |---|---:|---:|---:|

@@ -11,7 +11,11 @@ for byte.
 ## Install
 
 ```sh
-cargo install --path vtools
+# From crates.io
+cargo install --locked vtools --version 0.9.1
+
+# Or from the root of this repository
+cargo install --locked --path vtools
 ```
 
 ## Commands
@@ -117,7 +121,7 @@ Intentional differences:
 
 - BCF and VCF.gz are written at level 6 unless a level is given (`-O b5`/`-O z5` in HTSlib's
   terms): 1.3–1.4 times as fast as bcftools' default, with files 5% larger; `-O b6`/`-O z6` gives
-  bcftools' size ([Compression](../README.md#compression)). Index files are written at level 5.
+  bcftools' size ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)). Index files are written at level 5.
   The compressed bytes are zflate's, not HTSlib's; they decompress to the same data.
 - `query -N` (`--disable-automatic-newline`) takes no value. bcftools declares the long form
   with a required argument, so `--disable-automatic-newline` swallows the next argument there.
@@ -1107,7 +1111,7 @@ and of 3 on the cohort on 2026-11-08. Commands are single-threaded unless the ro
 `--threads`. `kg` is 1000 Genomes chr22 with 500 samples (1.1 M records), `giab` the one-sample
 GIAB HG002 calls (4.0 M records), and the cohort rows use chr22 of the 3,202-sample 1000 Genomes
 30x panel. vtools writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than
-bcftools at its default ([Compression](../README.md#compression)).
+bcftools at its default ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)).
 
 | Operation | bcftools (s) | vtools (s) | Speedup |
 |---|---:|---:|---:|

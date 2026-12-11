@@ -35,12 +35,23 @@ A change in behaviour should come with a test that states the right output, and 
 
 ## Releases
 
-A release tags one commit of `main` as `vX.Y.Z`; the three crates share the version. Set
-`version` in `pasta/Cargo.toml`, `ntools/Cargo.toml`, and `vtools/Cargo.toml`, run `cargo build`
-to update `Cargo.lock`, and rename the CHANGELOG's `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD`.
+A release tags one commit of `main` as `vX.Y.Z`. In the root `Cargo.toml`, set
+`workspace.package.version` and the exact `workspace.dependencies.pasta` requirement
+to the same version. Run `cargo build` to update `Cargo.lock`, and rename the changelog's
+`[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD`. From a clean checkout of that commit, verify
+all three registry archives before tagging.
+
+```sh
+cargo package --workspace --locked
+python3 scripts/check-packages.py
+```
+
 Once CI is green on that commit, push an annotated tag (`git tag -a vX.Y.Z -m "pasta X.Y.Z"`).
 The release workflow checks that the tag matches the crates' version, runs the tests, and
 publishes the Linux x86_64 and macOS aarch64 archives with their SHA-256 checksums.
+Publishing to crates.io is a separate manual step. Use the same clean tagged checkout
+for all three packages. Publish `pasta-hts` first, then `ntools` and `vtools` after the
+library version is available in the registry.
 
 By contributing, you agree that your contribution is licensed under the MIT License, as the rest
 of the project is (see [LICENSE](LICENSE)).
