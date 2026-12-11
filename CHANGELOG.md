@@ -5,6 +5,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
 ### Added
 
 - pasta: `pileup::Read::quality_score`, the quality of one base: 0xff (missing) past the stored
