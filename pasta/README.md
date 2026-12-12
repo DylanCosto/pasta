@@ -13,6 +13,15 @@ It is one crate so that the compiler can inline across formats; both tools in th
 `variant` is the only variant API. The VCF/BCF modules that came from noodles (`vcf`, `bcf`, and
 `util::variant`) silently corrupted genotype and INFO data on ordinary writes and were removed.
 
+## Install
+
+Add [pasta-hts](https://crates.io/crates/pasta-hts) to `Cargo.toml` and import it as `pasta`.
+
+```toml
+[dependencies]
+pasta = { package = "pasta-hts", version = "0.10.0" }
+```
+
 ## Performance
 
 Against noodles 0.119.0 (noodles-bam 0.98, -cram 0.102, -vcf 0.96, -bcf 0.94, -bgzf 0.52) on a

@@ -23,10 +23,14 @@ pasta-v0.10.0-x86_64-linux/ntools --version
 The macOS binaries are not signed: after downloading the archive with a browser, run
 `xattr -d com.apple.quarantine pasta-v0.10.0-aarch64-macos.tar.gz` before unpacking it.
 
-**Version note.** The GitHub v0.9.1 binaries and the 0.9.1 packages on crates.io
-come from different commits. Include the install source and version when reporting an issue.
+Install [ntools](https://crates.io/crates/ntools) and [vtools](https://crates.io/crates/vtools)
+from crates.io with Rust 1.91 or newer.
 
-To build from a source checkout with Rust 1.91 or newer:
+```sh
+cargo install --locked ntools vtools
+```
+
+Or install both tools from a source checkout.
 
 ```sh
 cargo install --locked --path ntools
