@@ -374,6 +374,11 @@ enum Names {
 }
 
 fn resolve_mates(records: &mut [Record], names: Names) -> io::Result<()> {
+    // A slice of single-segment reads with stored names needs no fixups.
+    if names == Names::Stored && records.iter().all(|r| r.mate_distance.is_none()) {
+        return Ok(());
+    }
+
     let mut mate_indices: Vec<_> = records
         .iter()
         .enumerate()
@@ -488,10 +493,12 @@ fn set_template_lengths(records: &mut [Record], mate_indices: &mut [Option<usize
     let reference_sequence_id = records[i].reference_sequence_id;
 
     let (mut left, mut right) = (first_start, first_end);
-    let (mut left_count, mut right_count) = (0, 0);
+    // The first record already contributed its extent. Start with its
+    // mate so that we visit the first record's features only once.
+    let (mut left_count, mut right_count) = (1, 1);
     let mut same_reference_sequence = reference_sequence_id.is_some();
 
-    let mut j = Some(i);
+    let mut j = mate_indices[i];
 
     while let Some(k) = j {
         let (start, end) = template_extent(&records[k]);

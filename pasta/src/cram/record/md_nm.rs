@@ -14,6 +14,8 @@
 
 use std::borrow::Cow;
 
+use bstr::BStr;
+
 use crate::core::Position;
 use crate::sam::alignment::record::data::field::Tag;
 
@@ -60,10 +62,9 @@ pub(crate) fn add_missing_md_nm(record: &mut Record<'_>, md_nm: MdNmTags) {
     };
 
     if !has_md {
-        record.data.push((
-            Tag::MISMATCHED_POSITIONS,
-            Value::String(Cow::Owned(md.into())),
-        ));
+        record
+            .data
+            .push((Tag::MISMATCHED_POSITIONS, Value::String(md)));
     }
 
     if !has_nm {
@@ -180,8 +181,27 @@ impl From<&Feature<'_>> for Step {
 
 /// The MD string (empty unless `with_md`) and NM count, or `None` if the record has no reference
 /// or reads outside the loaded reference bases (where HTSlib fails to decode the slice).
-fn calculate(record: &Record<'_>, with_md: bool) -> Option<(Vec<u8>, u32)> {
+fn calculate(record: &Record<'_>, with_md: bool) -> Option<(Cow<'static, BStr>, u32)> {
     let reference = reference(record)?;
+    let alignment_start = record.alignment_start?;
+
+    // For an exact short match MD is just the read length. Borrow its
+    // decimal digits. Reference Ns still count as mismatches, even for
+    // reads without features. Leave partial windows to the general path.
+    if with_md
+        && record.features.is_empty()
+        && let Ok(n) = u8::try_from(record.read_length)
+        && let Some(i) = (usize::from(alignment_start) - 1).checked_sub(reference.offset)
+        && let Some(bases) = reference
+            .bases
+            .get(i..)
+            .and_then(|b| b.get(..record.read_length))
+        && memchr::memchr2(b'N', b'n', bases).is_none()
+    {
+        let digits = crate::sam::io::writer::num::u8_digits(n);
+        return Some((Cow::Borrowed(BStr::new(digits)), 0));
+    }
+
     let steps = record
         .features
         .iter()
@@ -197,13 +217,13 @@ fn calculate(record: &Record<'_>, with_md: bool) -> Option<(Vec<u8>, u32)> {
 
     let nm = calculate_from_steps(
         &reference,
-        record.alignment_start?,
+        alignment_start,
         record.read_length,
         steps,
         with_md.then_some(&mut md),
     )?;
 
-    Some((md, nm))
+    Some((Cow::Owned(md.into()), nm))
 }
 
 /// The NM count of a record from its features' `steps`, writing its MD string to `md`, if any
@@ -393,8 +413,6 @@ mod tests {
     use crate::fasta;
     use crate::sam::{self as sam, header::record::value::map::ReferenceSequence as Sq};
 
-    use bstr::BStr;
-
     use super::*;
 
     fn header() -> sam::Header {
@@ -425,7 +443,7 @@ mod tests {
 
     fn md_nm(record: &Record<'_>) -> (String, u32) {
         let (md, nm) = calculate(record, true).expect("calculated");
-        (String::from_utf8(md).expect("ASCII"), nm)
+        (String::from_utf8(md.to_vec()).expect("ASCII"), nm)
     }
 
     #[test]
@@ -456,7 +474,29 @@ mod tests {
         assert_eq!(md_nm(&r), ("1G1^NA4".into(), 4));
 
         // Without MD, only NM is counted.
-        assert_eq!(calculate(&r, false), Some((Vec::new(), 4)));
+        let (md, nm) = calculate(&r, false).expect("calculated");
+        assert!(md.is_empty());
+        assert_eq!(nm, 4);
+    }
+
+    #[test]
+    fn exact_matches_can_borrow_the_read_length() {
+        let h = header();
+        let mut r = record(&h, Vec::new());
+        r.read_length = 3;
+        let (md, nm) = calculate(&r, true).expect("calculated");
+        assert!(matches!(md, Cow::Borrowed(s) if s == BStr::new("3")));
+        assert_eq!(nm, 0);
+
+        r.read_length = 4;
+        assert_eq!(md_nm(&r), ("3N0".into(), 1));
+        r.reference_sequence = Some(ReferenceSequence::Embedded {
+            reference_start: Position::new(2).unwrap(),
+            sequence: b"acng",
+        });
+        assert_eq!(md_nm(&r), ("2N1".into(), 1));
+        r.read_length = 5;
+        assert!(calculate(&r, true).is_none());
     }
 
     #[test]
