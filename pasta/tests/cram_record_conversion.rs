@@ -36,6 +36,8 @@ fn test_records_match_generic_conversion() -> Result<(), Box<dyn Error>> {
     let actual: Vec<RecordBuf> = reader.records(&header).collect::<io::Result<_>>()?;
 
     let mut expected = Vec::new();
+    let mut direct = Vec::new();
+    let mut sam_via_bam = Vec::new();
     let mut sam_via_view = Vec::new();
     let mut sam_via_record = Vec::new();
 
@@ -73,6 +75,9 @@ fn test_records_match_generic_conversion() -> Result<(), Box<dyn Error>> {
                 generic_bam.write_alignment_record(&header, &view)?;
                 record.encode_bam_record(&header, &mut bam_record)?;
                 assert_eq!(bam_record, generic_bam.get_ref()[size_of::<u32>()..]);
+                let encoded = bam::Record::try_from(bam_record.clone())?;
+                sam::io::Writer::new(&mut sam_via_bam).write_alignment_record(&header, &encoded)?;
+                record.append_sam_record(&header, &mut direct)?;
             }
         }
     }
@@ -80,6 +85,7 @@ fn test_records_match_generic_conversion() -> Result<(), Box<dyn Error>> {
     assert_eq!(actual.len(), records.len());
     assert_eq!(actual, expected);
     assert_eq!(sam_via_view, sam_via_record);
+    assert_eq!(direct, sam_via_bam);
 
     Ok(())
 }

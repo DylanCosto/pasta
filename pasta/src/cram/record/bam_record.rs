@@ -23,7 +23,7 @@ use super::{
 const UNMAPPED_BIN: u16 = 4680;
 
 // § 4.2 "The BAM format" (2023-05-24): `mapq` is 255 when unavailable.
-const MISSING_MAPPING_QUALITY: u8 = 255;
+pub(super) const MISSING_MAPPING_QUALITY: u8 = 255;
 
 // § 4.2.3 "SEQ and QUAL encoding" (2023-05-24): missing quality scores are 0xff, and stored ones
 // are in [0, 93].
@@ -31,7 +31,7 @@ const MISSING_QUALITY_SCORE: u8 = 0xff;
 const MAX_QUALITY_SCORE: u8 = 93;
 
 // § 4.2.2 "N_CIGAR_OP field" (2023-11-16): op lengths are stored in 28 bits.
-const MAX_OP_LENGTH: usize = (1 << 28) - 1;
+pub(super) const MAX_OP_LENGTH: usize = (1 << 28) - 1;
 
 const MISSING_NAME: &[u8] = b"*";
 const MAX_NAME_LENGTH: usize = 254;
@@ -76,11 +76,7 @@ impl Record<'_> {
         )?;
         let mate_alignment_start = encode_position(self.mate_alignment_start)?;
 
-        let name = match self.name.as_deref() {
-            Some(name) if is_valid_name(name) => name,
-            Some(_) => return None,
-            None => MISSING_NAME,
-        };
+        let name = self.bam_name()?;
 
         let mapping_quality = self
             .mapping_quality
@@ -128,7 +124,14 @@ impl Record<'_> {
         Some(())
     }
 
-    /// Writes the simplified CIGAR ops and returns their count and read length.
+    pub(super) fn bam_name(&self) -> Option<&[u8]> {
+        match self.name.as_deref() {
+            Some(name) if is_valid_name(name) => Some(name),
+            Some(_) => None,
+            None => Some(MISSING_NAME),
+        }
+    }
+
     fn write_bam_cigar(&self, dst: &mut Vec<u8>) -> Option<(usize, usize)> {
         fn write_op(dst: &mut Vec<u8>, op: Op) -> Option<()> {
             if op.len() > MAX_OP_LENGTH {
@@ -142,6 +145,14 @@ impl Record<'_> {
             Some(())
         }
 
+        self.write_cigar(|op| write_op(dst, op))
+    }
+
+    /// Both output formats merge adjacent operations and check the read length.
+    pub(super) fn write_cigar(
+        &self,
+        mut write: impl FnMut(Op) -> Option<()>,
+    ) -> Option<(usize, usize)> {
         if self.bam_flags.is_unmapped() {
             return Some((0, 0));
         }
@@ -161,7 +172,7 @@ impl Record<'_> {
                     prev_op = Some(Op::new(prev.kind(), prev.len() + op.len()));
                 }
                 Some(prev) => {
-                    write_op(dst, prev)?;
+                    write(prev)?;
                     op_count += 1;
                     prev_op = Some(op);
                 }
@@ -170,7 +181,7 @@ impl Record<'_> {
         }
 
         if let Some(op) = prev_op {
-            write_op(dst, op)?;
+            write(op)?;
             op_count += 1;
         }
 
@@ -181,11 +192,7 @@ impl Record<'_> {
     fn write_bam_sequence(&self, dst: &mut Vec<u8>) -> usize {
         let start = dst.len();
 
-        if self.bam_flags.is_unmapped() || self.cram_flags.sequence_is_missing() {
-            dst.extend_from_slice(&self.sequence);
-        } else {
-            self.sequence_decoder().extend_to(dst);
-        }
+        self.append_sequence(dst);
 
         let base_count = dst.len() - start;
         pack_bases_in_place(&mut dst[start..]);
@@ -194,7 +201,15 @@ impl Record<'_> {
         base_count
     }
 
-    fn write_bam_quality_scores(&self, base_count: usize, dst: &mut Vec<u8>) -> Option<()> {
+    pub(super) fn append_sequence(&self, dst: &mut Vec<u8>) {
+        if self.bam_flags.is_unmapped() || self.cram_flags.sequence_is_missing() {
+            dst.extend_from_slice(&self.sequence);
+        } else {
+            self.sequence_decoder().extend_to(dst);
+        }
+    }
+
+    pub(super) fn validated_scores(&self, base_count: usize) -> Option<&[u8]> {
         if !(self.bam_flags.is_unmapped() || self.cram_flags.quality_scores_are_stored_as_array()) {
             return None;
         }
@@ -206,12 +221,18 @@ impl Record<'_> {
             if scores.iter().copied().max().unwrap_or_default() > MAX_QUALITY_SCORE {
                 return None;
             }
+        } else if !scores.is_empty() {
+            return None;
+        }
+        Some(scores)
+    }
 
-            dst.extend_from_slice(scores);
-        } else if scores.is_empty() {
+    fn write_bam_quality_scores(&self, base_count: usize, dst: &mut Vec<u8>) -> Option<()> {
+        let scores = self.validated_scores(base_count)?;
+        if scores.is_empty() {
             dst.resize(dst.len() + base_count, MISSING_QUALITY_SCORE);
         } else {
-            return None;
+            dst.extend_from_slice(scores);
         }
 
         Some(())
@@ -274,7 +295,7 @@ fn encode_reference_sequence_id(reference_sequence_count: usize, id: Option<usiz
     }
 }
 
-fn encode_position(position: Option<Position>) -> Option<i32> {
+pub(super) fn encode_position(position: Option<Position>) -> Option<i32> {
     const MISSING: i32 = -1;
 
     match position {
@@ -350,7 +371,7 @@ fn pack_bases_in_place(buf: &mut [u8]) {
     }
 }
 
-const fn build_codes() -> [u8; 256] {
+pub(super) const fn build_codes() -> [u8; 256] {
     const BASES: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
     const N: u8 = 0x0f;
 

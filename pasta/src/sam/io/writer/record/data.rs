@@ -3,7 +3,8 @@ mod typed_map_encoded;
 
 use std::io::{self, Write};
 
-use self::{field::write_field, typed_map_encoded::write_typed_map_encoded_data};
+pub(crate) use self::field::write_field;
+use self::typed_map_encoded::write_typed_map_encoded_data;
 use crate::sam::alignment::record::{Data, DataRef};
 
 const SEPARATOR: u8 = b'\t';

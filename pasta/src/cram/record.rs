@@ -8,6 +8,7 @@ mod flags;
 mod mate_flags;
 pub(crate) mod md_nm;
 mod quality_scores;
+mod sam_record;
 mod sequence;
 mod sequence_record;
 
@@ -66,11 +67,7 @@ impl Record<'_> {
     pub fn with_sequence<'r>(&'r self, dst: &'r mut Vec<u8>) -> impl sam::alignment::Record + 'r {
         dst.clear();
 
-        if self.bam_flags.is_unmapped() || self.cram_flags.sequence_is_missing() {
-            dst.extend_from_slice(&self.sequence);
-        } else {
-            self.sequence_decoder().extend_to(dst);
-        }
+        self.append_sequence(dst);
 
         sequence_record::SequenceRecord {
             record: self,

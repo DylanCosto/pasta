@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use self::kind::write_kind;
 use crate::sam::{alignment::record::cigar::Op, io::writer::num};
 
-pub(super) fn write_op<W>(writer: &mut W, op: Op) -> io::Result<()>
+pub(crate) fn write_op<W>(writer: &mut W, op: Op) -> io::Result<()>
 where
     W: Write,
 {

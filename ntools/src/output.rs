@@ -249,6 +249,25 @@ impl AlignmentWriter {
         self.writer.preformatted_kind()
     }
 
+    /// Writes one fully decoded CRAM record on the serial SAM output path.
+    pub fn write_cram_as_sam(
+        &mut self,
+        header: &sam::Header,
+        record: &cram::Record<'_>,
+    ) -> io::Result<()> {
+        let FormatWriter::Sam { writer, line, .. } = &mut self.writer else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected serial SAM output",
+            ));
+        };
+        line.clear();
+        record.append_sam_record(header, line)?;
+        writer.get_mut().write_all(line)?;
+        self.keep();
+        Ok(())
+    }
+
     /// See [`FormatWriter::write_sam_text`].
     pub fn write_sam_text(&mut self, text: Vec<u8>) -> io::Result<()> {
         self.writer.write_sam_text(text)?;

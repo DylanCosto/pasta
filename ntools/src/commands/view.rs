@@ -579,6 +579,19 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
                 kind,
                 &mut writer,
             )?;
+        } else if args.threads == 0
+            && format.is_sam()
+            && matches!(traversal, Traversal::All)
+            && output_edits.is_none()
+            && edits.is_none()
+            && args.unselected_output.is_none()
+            && args.save_counts.is_none()
+            && filter.required_fields().0.is_empty()
+            && let AlignmentReader::Cram(cram_reader, ..) = &mut reader
+        {
+            cram_reader.for_each_record(&input_header, |record| {
+                writer.write_cram_as_sam(&input_header, record)
+            })?;
         } else {
             let mut sink = Sink {
                 selector: Selector::new(&filter, edits),
@@ -1568,10 +1581,10 @@ fn write_cram_in_parallel<R>(
 where
     R: io::Read + io::Seek + Send,
 {
-    // Records are encoded as BAM on the workers, so SAM output uses the raw BAM formatter.
     match kind {
         OutputFormat::Sam | OutputFormat::SamGz => {
             let names = Names::new(header);
+            let unfiltered = filter.required_fields().0.is_empty();
 
             parallel_cram::decode(
                 reader,
@@ -1580,6 +1593,9 @@ where
                 workers.source,
                 workers.threads,
                 |chunk: &mut SamChunk, record| {
+                    if unfiltered {
+                        return record.append_sam_record(header, &mut chunk.text);
+                    }
                     encode_cram_record(header, record, &mut chunk.record)?;
 
                     if filter.matches(&Rec::Bam(&chunk.record), header)?
