@@ -42,7 +42,9 @@ impl fmt::Display for DecodeError {
 }
 
 pub(crate) fn read_data(src: &mut &[u8], data: &mut Data) -> Result<(), DecodeError> {
-    data.clear();
+    // Successive alignments often carry the same tags in the same order.
+    data.update_prefix(|tag, dst| field::update_matching(src, tag, dst))
+        .map_err(DecodeError::InvalidField)?;
 
     while !src.is_empty() {
         let (tag, value) = read_field(src).map_err(DecodeError::InvalidField)?;
@@ -58,6 +60,66 @@ pub(crate) fn read_data(src: &mut &[u8], data: &mut Data) -> Result<(), DecodeEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_matches_fresh_data_on_layout_changes_and_errors() {
+        let mut reused = Data::default();
+        let initial = b"AAZfirst\0BBHCAFE\0CCi\x11\0\0\0DDC\x05";
+        let mut fresh = Data::default();
+        for line in [
+            &initial[..],
+            b"AAZsecond\0BBH00\0CCc\x08",
+            b"AAi\x03\0\0\0BBc\x01",
+            b"BBZreordered\0AAZtail\0",
+            b"AAZduplicate\0AAZnew\0",
+            b"AAZvalid\0BBZunterminated",
+            b"AAQ",
+            b"AA",
+            b"A",
+            b"",
+        ] {
+            for n in 0..=line.len() {
+                read_data(&mut &initial[..], &mut reused).unwrap();
+                fresh.clear();
+                let (mut a, mut b) = (&line[..n], &line[..n]);
+                let expected = read_data(&mut a, &mut fresh);
+                assert_eq!(read_data(&mut b, &mut reused), expected, "{b:?}");
+                assert_eq!(a, b);
+                assert_eq!(reused, fresh);
+            }
+        }
+    }
+
+    #[test]
+    fn reuse_keeps_the_buffers_of_compatible_fields() {
+        use crate::sam::alignment::record_buf::data::field::{Value, value::Array};
+
+        let mut data = Data::default();
+        let buffers = |data: &Data| {
+            let Value::String(s) = data.get(b"RG").unwrap() else {
+                panic!()
+            };
+            let Value::Array(Array::UInt8(v)) = data.get(b"ML").unwrap() else {
+                panic!()
+            };
+            (s.as_ptr(), v.as_ptr())
+        };
+        read_data(&mut &b"RGZfirst\0MLBC\x03\0\0\0\x01\x02\x03"[..], &mut data).unwrap();
+        let before = buffers(&data);
+        read_data(&mut &b"RGZtwo\0MLBC\x02\0\0\0\xfd\xfe"[..], &mut data).unwrap();
+        assert_eq!(buffers(&data), before);
+        assert_eq!(data.get(b"RG"), Some(&Value::from("two")));
+        assert_eq!(
+            data.get(b"ML"),
+            Some(&Value::Array(Array::UInt8(vec![253, 254])))
+        );
+
+        read_data(&mut &b"RGZtwo\0MLBS\x01\0\0\0\xcd\xab"[..], &mut data).unwrap();
+        assert_eq!(
+            data.get(b"ML"),
+            Some(&Value::Array(Array::UInt16(vec![0xabcd])))
+        );
+    }
 
     #[test]
     fn test_read_data() -> Result<(), DecodeError> {

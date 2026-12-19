@@ -66,8 +66,8 @@ pub(super) fn read_name(
         // SAFETY: `buf` is non-empty.
         let (terminator, buf) = buf.split_last().unwrap();
 
-        dst.resize(buf.len(), 0);
-        dst.copy_from_slice(buf);
+        dst.clear();
+        dst.extend_from_slice(buf);
 
         if *terminator != NUL {
             return Err(DecodeError::MissingNulTerminator {

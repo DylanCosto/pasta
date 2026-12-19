@@ -51,6 +51,22 @@ impl fmt::Display for DecodeError {
     }
 }
 
+#[inline]
+pub(super) fn update_matching(
+    src: &mut &[u8],
+    tag: Tag,
+    dst: &mut Value,
+) -> Result<bool, DecodeError> {
+    let Some(rest) = src.strip_prefix(tag.as_ref()) else {
+        return Ok(false);
+    };
+    *src = rest;
+    let ty = read_type(src).map_err(|e| DecodeError::InvalidType(tag, e))?;
+    value::read_into(src, ty, dst).map_err(|e| DecodeError::InvalidValue(tag, e))?;
+    Ok(true)
+}
+
+#[inline]
 pub(crate) fn read_field(src: &mut &[u8]) -> Result<(Tag, Value), DecodeError> {
     let tag = read_tag(src).map_err(DecodeError::InvalidTag)?;
 

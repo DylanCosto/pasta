@@ -43,8 +43,8 @@ pub fn read_quality_scores(
     if is_missing_quality_scores(buf) {
         dst.clear();
     } else {
-        dst.resize(base_count, 0);
-        dst.copy_from_slice(buf);
+        dst.clear();
+        dst.extend_from_slice(buf);
     }
 
     Ok(())

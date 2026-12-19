@@ -60,6 +60,25 @@ impl Data {
         self.0.clear();
     }
 
+    /// Update the longest prefix of matching fields when decoding into an
+    /// existing record. These tags are already unique. Remove the rest,
+    /// including a field that failed to parse, before inserting new fields.
+    pub(crate) fn update_prefix<E>(
+        &mut self,
+        mut update: impl FnMut(Tag, &mut Value) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        for (i, (tag, dst)) in self.0.iter_mut().enumerate() {
+            match update(*tag, dst) {
+                Ok(true) => {}
+                other => {
+                    self.0.truncate(i);
+                    return other.map(|_| ());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a reference to the value of the given tag.
     ///
     /// # Examples
