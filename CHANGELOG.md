@@ -29,7 +29,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 ### Changed
 
 - Faster dense integer FORMAT extraction, diploid GT input and output,
-  single-sample integer FORMAT parsing and bounded VCF field searches.
+  single-sample integer FORMAT parsing and formatting, and bounded VCF
+  field searches. SAM byte-array tags use fixed-width copies.
 - `vtools view` can filter ordered batches in parallel for whole-stream
   FILTER selections and supported numeric expressions. Other expressions,
   regions and sample transformations retain the general path.

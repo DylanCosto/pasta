@@ -34,18 +34,22 @@ pub fn push_int(out: &mut Vec<u8>, v: i64) {
 /// Appends the decimal representation of `v` (HTSlib's `kputuw`/`kputull`).
 #[inline(always)]
 pub fn push_uint(out: &mut Vec<u8>, v: u64) {
-    // Most values in VCF (depths, counts, qualities) are below 100: one or two bytes.
+    // Depths, counts and qualities typically need at most three digits.
     if v < 10 {
         out.push(b'0' + v as u8);
     } else if v < 100 {
         let d = v as usize * 2;
         out.extend_from_slice(&DIGITS2[d..d + 2]);
+    } else if v < 1000 {
+        let v = v as u32;
+        let tail = (v % 100) as usize * 2;
+        out.extend_from_slice(&[b'0' + (v / 100) as u8, DIGITS2[tail], DIGITS2[tail + 1]]);
     } else {
         push_uint_long(out, v);
     }
 }
 
-/// [`push_uint`] for values from 100 on. Values that fit 32 bits (positions, most others) are
+/// [`push_uint`] for values from 1000 on. Values that fit 32 bits (positions, most others) are
 /// divided in 32 bits, which is cheaper.
 #[inline(never)]
 fn push_uint_long(out: &mut Vec<u8>, v: u64) {
@@ -818,7 +822,21 @@ mod tests {
     #[test]
     fn ints() {
         let mut v = Vec::new();
-        for x in [0i64, 7, 10, 99, 100, 12345, -1, -128, i64::MIN, i64::MAX] {
+        for x in [
+            0i64,
+            7,
+            10,
+            99,
+            100,
+            101,
+            999,
+            1000,
+            12345,
+            -1,
+            -128,
+            i64::MIN,
+            i64::MAX,
+        ] {
             v.clear();
             push_int(&mut v, x);
             assert_eq!(v, x.to_string().as_bytes());

@@ -654,12 +654,71 @@ thread_local! {
     static FMT_DESCS: std::cell::RefCell<Vec<FmtDesc>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Format one packed sample with short integer columns. Collect
+/// offsets while appending keys, so the values need no thread-local scratch
+/// space or second pass over the column headers. On an unusual layout
+/// return `None` and let the general path handle diagnostics.
+fn format_one_sample(header: &Header, v: &Record, s: &mut Vec<u8>) -> Option<()> {
+    // Descriptor and byte offset in `indiv`. Each column is at most
+    // 3 + 14 * 4 bytes. Larger counts and extended sizes fall back.
+    let mut columns = [(0u8, 0u16); 12];
+    let fields = columns.get_mut(..v.n_fmt as usize)?;
+    let mut p = 0usize;
+    let mut gt = None;
+    let data = &v.indiv;
+    for (i, column) in fields.iter_mut().enumerate() {
+        let &[0x11, id, desc] = data.get(p..)?.first_chunk::<3>()? else {
+            return None;
+        };
+        let n = desc >> 4;
+        let ty = desc & 0xf;
+        if id >= 128 || n == 0 || n == 15 || !(1..=3).contains(&ty) {
+            return None;
+        }
+        let name = header.id_name(u32::from(id))?;
+        if name == b"GT" {
+            gt = Some(i);
+        }
+        s.push(if i == 0 { b'\t' } else { b':' });
+        s.extend_from_slice(name);
+        p += 3;
+        *column = (desc, u16::try_from(p).ok()?);
+        p += usize::from(n) << (ty - 1);
+    }
+    if p > data.len() {
+        return None;
+    }
+
+    let version = header.cached_version();
+    for (i, &(desc, offset)) in fields.iter().enumerate() {
+        s.push(if i == 0 { b'\t' } else { b':' });
+        let ty = desc & 0xf;
+        let n = usize::from(desc >> 4);
+        let raw = &data[usize::from(offset)..];
+        if gt == Some(i) {
+            format_gt(s, version, ty, n, raw).ok()?;
+        } else if n == 1 {
+            fmt_array1(s, ty, raw).ok()?;
+        } else if !fmt_array(s, n, ty, raw) {
+            return None;
+        }
+    }
+    Some(())
+}
+
 fn format_samples(
     header: &Header,
     v: &Record,
     s: &mut Vec<u8>,
     chrom: &[u8],
 ) -> Result<(), FormatError> {
+    if v.n_sample == 1 && v.n_fmt > 1 && v.unpacked & Unpack::FMT.bits() == 0 {
+        let offset = s.len();
+        if format_one_sample(header, v, s).is_some() {
+            return Ok(());
+        }
+        s.truncate(offset);
+    }
     FMT_DESCS.with(|descs| {
         let mut descs = descs.borrow_mut();
         format_samples_with(header, v, s, chrom, &mut descs)
@@ -804,4 +863,64 @@ fn gt_error(i: usize) {
         "vcf_format",
         format_args!("Failed to format GT value for sample {i}, returned -2"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::variant::vcf;
+
+    #[test]
+    fn one_sample_matches_general_formatter() {
+        let mut header = Header::parse(
+            b"##fileformat=VCFv4.4\n##contig=<ID=1>\n\
+              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+              ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+              ##FORMAT=<ID=XX,Number=.,Type=Integer,Description=\"Counts\">\n\
+              ##FORMAT=<ID=FT,Number=1,Type=String,Description=\"Filter\">\n\
+              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n",
+        )
+        .unwrap();
+        for (fmt, sample, short) in [
+            ("GT:DP:XX", "0|1:100:0,100", true),
+            ("GT:DP:XX", "0/.:.:-1,32768,.", true),
+            ("GT:DP:XX", "1:300:42,400", true),
+            ("DP:XX", "0:0,0", true),
+            ("GT:DP:FT", "0/1:25:PASS", false),
+            ("GT:XX", "0/1:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14", false),
+        ] {
+            let mut line = format!("1\t5\t.\tA\tC\t.\t.\t.\t{fmt}\t{sample}").into_bytes();
+            let mut rec = Record::new();
+            vcf::parse(&mut header, &mut line, &mut rec).unwrap();
+            let mut got = b"prefix".to_vec();
+            let mut expected = got.clone();
+            let mut scratch = Vec::new();
+            assert_eq!(
+                format_one_sample(&header, &rec, &mut Vec::new()).is_some(),
+                short,
+                "{sample}"
+            );
+            format_samples(&header, &rec, &mut got, b"1").unwrap();
+            format_samples_with(&header, &rec, &mut expected, b"1", &mut scratch).unwrap();
+            assert_eq!(got, expected, "{sample}");
+        }
+    }
+
+    #[test]
+    fn edited_fields_override_the_packed_sample() {
+        let mut header = Header::parse(
+            b"##fileformat=VCFv4.2\n##contig=<ID=1>\n\
+              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+              ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n",
+        )
+        .unwrap();
+        let mut rec = Record::new();
+        let mut line = b"1\t5\t.\tA\tC\t.\t.\t.\tGT:DP\t1/1:9".to_vec();
+        vcf::parse(&mut header, &mut line, &mut rec).unwrap();
+        rec.update_format_i32(&header, b"DP", &[555]).unwrap();
+        let mut got = Vec::new();
+        format_samples(&header, &rec, &mut got, b"1").unwrap();
+        assert_eq!(got, b"\tGT:DP\t1/1:555");
+    }
 }
