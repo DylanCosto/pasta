@@ -22,8 +22,10 @@ use pasta::sam::{
 use crate::{
     alignment::{
         AlignmentReader, CramQueries, Queries, RawEncoder, ReadOptions, Rec, encode_cram_record,
+        read_bam_index,
     },
     bam_raw,
+    bgzf_stream::BgzfReader,
     depth::format_g,
     expr::Expression,
     filter::{self, Filter, ReadGroupFilter, ReadGroupPresence, Subsample, TagFilter},
@@ -32,7 +34,7 @@ use crate::{
     output::{self, AlignmentWriter, OutputFormat, WriteOptions},
     parallel_cram::{self, Source},
     program,
-    regions::{RegionSet, record_interval},
+    regions::{RegionSet, parse_query_region, record_interval},
     source::{self, Format},
 };
 
@@ -411,7 +413,13 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     let reference = reference(&args);
 
     let mut read_options = ReadOptions {
-        threads: args.threads,
+        // Reserve the workers for independent region scans. Starting an
+        // additional BGZF pool just for the header costs more than decoding it.
+        threads: if region_workers(&args).is_some() {
+            0
+        } else {
+            args.threads
+        },
         reference: reference.clone(),
     };
     args.input_format_options.configure(&mut read_options)?;
@@ -1367,6 +1375,22 @@ fn count_fields(
     (fields, tags)
 }
 
+/// A short list has too little work to distribute by query. Merged intervals
+/// need deduplication, and `*` needs the unmapped tail of the file.
+fn region_workers(args: &Args) -> Option<NonZeroUsize> {
+    if args.count
+        && args.threads > 1
+        && args.regions.len() >= 4
+        && !args.merge_regions
+        && !args.remove_backward_ops
+        && !args.regions.iter().any(|r| r == UNMAPPED_REGION)
+    {
+        NonZeroUsize::new(args.threads)
+    } else {
+        None
+    }
+}
+
 fn count(
     reader: &mut AlignmentReader,
     path: Option<&Path>,
@@ -1378,6 +1402,43 @@ fn count(
 ) -> anyhow::Result<Counts> {
     let mut n = 0u64;
     let mut processed = 0u64;
+
+    if let Some(workers) = region_workers(args)
+        && let Traversal::Regions(regions) = traversal
+        && let Some(path) = path
+        && let AlignmentReader::Bam(bam) = &mut *reader
+        && let BgzfReader::Single(bgzf) = bam.get_mut()
+    {
+        let index = read_bam_index(path, args.index.as_deref())?;
+        let regions = regions
+            .iter()
+            .map(|s| parse_query_region(header, s))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let filter = selector.filter;
+        let mut total = Counts::default();
+        // This is the last use of the input. Each worker seeks from the
+        // start and buffers its own reads from the underlying stream.
+        bam::io::fold_queries(
+            bgzf.get_mut().get_mut(),
+            header,
+            &index,
+            &regions,
+            workers,
+            |counts: &mut Counts, _, record| {
+                counts.processed += 1;
+                if filter.matches(&Rec::Bam(record), header)? {
+                    counts.accepted += 1;
+                }
+                Ok(())
+            },
+            |_, counts| {
+                total.processed += counts.processed;
+                total.accepted += counts.accepted;
+                Ok::<_, io::Error>(())
+            },
+        )?;
+        return Ok(total);
+    }
 
     // The common whole-file BAM count only needs the fixed fields. In particular,
     // no record has to be copied out of its BGZF block to check FLAG and MAPQ.

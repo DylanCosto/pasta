@@ -20,6 +20,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `variant::Record::format_column` borrows a packed FORMAT column and
   returns its width per sample. `SyncedReader::stream_filter` supplies a
   header-bound FILTER test for eligible sequential inputs.
+- `bam::io::fold_queries` scans indexed regions in parallel from one input
+  and merges results in region order, including empty and repeated regions.
+  `ntools view -c` uses it for eligible lists of four or more regions.
 - Both BGZF readers offer `set_seek_cache_capacity` for repeated indexed
   queries. The default retains only the current block.
 - A separate [I/O benchmark workspace](benchmarks/README.md) compares

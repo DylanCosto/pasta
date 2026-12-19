@@ -797,7 +797,7 @@ impl<'a> Queries<'a> {
 }
 
 /// Reads an explicit BAI or CSI index (by extension), or the one associated with `path`.
-fn read_bam_index(path: &Path, index: Option<&Path>) -> anyhow::Result<bam::Index> {
+pub(crate) fn read_bam_index(path: &Path, index: Option<&Path>) -> anyhow::Result<bam::Index> {
     match index {
         Some(index) => {
             read_bai_or_csi(index).with_context(|| format!("reading index for {}", path.display()))

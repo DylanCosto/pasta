@@ -148,3 +148,42 @@ fn test_missing_index_names_the_files_looked_for() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn parallel_bam_counts_preserve_repeated_hits_and_filter_totals() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    write_inputs(dir)?;
+
+    for input in ["in.bam", "csi.bam"] {
+        let count = |threads: &str, q: &str| {
+            ntools(
+                dir,
+                &[
+                    "view",
+                    "-c",
+                    "-@",
+                    threads,
+                    "-q",
+                    q,
+                    "--save-counts",
+                    "counts.json",
+                    input,
+                    "chr2:40-70",
+                    "chr1:40-80",
+                    "chr1:80-80",
+                    "chr2:40-70",
+                    "chr1:1900-1950",
+                ],
+            )
+        };
+        for (q, expected) in [("30", "5\n"), ("61", "0\n")] {
+            assert_eq!(count("0", q)?, expected);
+            let counts = fs::read(dir.join("counts.json"))?;
+            assert_eq!(count("4", q)?, expected);
+            assert_eq!(fs::read(dir.join("counts.json"))?, counts);
+        }
+    }
+
+    Ok(())
+}
