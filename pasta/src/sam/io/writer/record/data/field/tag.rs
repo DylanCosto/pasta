@@ -1,13 +1,10 @@
-use std::io::{self, Write};
+use std::io;
 
 use crate::sam::alignment::record::data::field::Tag;
 
-pub fn write_tag<W>(writer: &mut W, tag: Tag) -> io::Result<()>
-where
-    W: Write,
-{
+pub(super) fn encode(tag: Tag) -> io::Result<[u8; 2]> {
     if is_valid(tag) {
-        writer.write_all(tag.as_ref())
+        Ok(tag.into())
     } else {
         Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid tag"))
     }
@@ -24,19 +21,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_put_tag() -> io::Result<()> {
-        let mut buf = Vec::new();
-
-        buf.clear();
-        write_tag(&mut buf, Tag::ALIGNMENT_HIT_COUNT)?;
-        assert_eq!(buf, b"NH");
-
-        buf.clear();
+    fn test_encode() -> io::Result<()> {
+        assert_eq!(encode(Tag::ALIGNMENT_HIT_COUNT)?, *b"NH");
         assert!(matches!(
-            write_tag(&mut buf, Tag::new(b'n', b'\t')),
+            encode(Tag::new(b'n', b'\t')),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput
         ));
-
         Ok(())
     }
 

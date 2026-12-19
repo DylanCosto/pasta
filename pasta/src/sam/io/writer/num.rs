@@ -2,6 +2,45 @@ use std::io::{self, Write};
 
 use lexical_core::FormattedSize;
 
+/// `,N` for every byte value, with its length, for formatting `B:C` arrays (e.g., `ML`).
+static U8_ITEMS: [([u8; 4], u8); 256] = {
+    let mut table = [([0; 4], 0); 256];
+    let mut n = 0;
+
+    while n < 256 {
+        let mut buf = [b',', 0, 0, 0];
+        let len = if n >= 100 {
+            buf[1] = b'0' + (n / 100) as u8;
+            buf[2] = b'0' + (n / 10 % 10) as u8;
+            buf[3] = b'0' + (n % 10) as u8;
+            4
+        } else if n >= 10 {
+            buf[1] = b'0' + (n / 10) as u8;
+            buf[2] = b'0' + (n % 10) as u8;
+            3
+        } else {
+            buf[1] = b'0' + n as u8;
+            2
+        };
+
+        table[n] = (buf, len);
+        n += 1;
+    }
+
+    table
+};
+
+#[inline]
+pub(crate) fn u8_item(n: u8) -> &'static [u8] {
+    let (buf, len) = &U8_ITEMS[usize::from(n)];
+    &buf[..usize::from(*len)]
+}
+
+#[inline]
+pub(crate) fn u8_digits(n: u8) -> &'static [u8] {
+    &u8_item(n)[1..]
+}
+
 pub fn write_i8<W>(writer: &mut W, n: i8) -> io::Result<()>
 where
     W: Write,
@@ -15,9 +54,7 @@ pub fn write_u8<W>(writer: &mut W, n: u8) -> io::Result<()>
 where
     W: Write,
 {
-    let mut dst = [0; u8::FORMATTED_SIZE_DECIMAL];
-    let buf = lexical_core::write(n, &mut dst);
-    writer.write_all(buf)
+    writer.write_all(u8_digits(n))
 }
 
 pub fn write_i16<W>(writer: &mut W, n: i16) -> io::Result<()>
@@ -168,6 +205,18 @@ fn trim_fraction(s: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsigned_byte_digits_and_array_items() -> io::Result<()> {
+        let mut buf = Vec::new();
+        for n in u8::MIN..=u8::MAX {
+            buf.clear();
+            write_u8(&mut buf, n)?;
+            assert_eq!(buf, n.to_string().as_bytes());
+            assert_eq!(u8_item(n), format!(",{n}").as_bytes());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_write_f32() -> io::Result<()> {

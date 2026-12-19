@@ -307,7 +307,7 @@ pub(super) fn encode_position(position: Option<Position>) -> Option<i32> {
 fn is_valid_name(name: &[u8]) -> bool {
     (1..=MAX_NAME_LENGTH).contains(&name.len())
         && name != MISSING_NAME
-        && name.iter().all(|&b| b.is_ascii_graphic() && b != b'@')
+        && crate::sam::alignment::record::valid_name_bytes(name)
 }
 
 // § 5.3 "C source code for computing bin number and overlapping bins" (2021-06-03)

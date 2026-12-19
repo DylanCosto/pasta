@@ -6,40 +6,12 @@ use super::{
 };
 use crate::{
     bam::{self, record::codec::decoder::decode_bases},
-    sam,
+    sam::{self, io::writer::num},
 };
 use std::io;
 
 /// SAM CIGAR operations by BAM code, with `B` (backward), which HTSlib also prints.
 const CIGAR_OPS: &[u8; 10] = b"MIDNSHP=XB";
-
-/// `,N` for every byte value, with its length, for formatting `B:C` arrays (e.g., `ML`).
-static U8_ITEMS: [([u8; 4], u8); 256] = {
-    let mut table = [([0; 4], 0); 256];
-    let mut n = 0;
-
-    while n < 256 {
-        let mut buf = [b',', 0, 0, 0];
-        let len = if n >= 100 {
-            buf[1] = b'0' + (n / 100) as u8;
-            buf[2] = b'0' + (n / 10 % 10) as u8;
-            buf[3] = b'0' + (n % 10) as u8;
-            4
-        } else if n >= 10 {
-            buf[1] = b'0' + (n / 10) as u8;
-            buf[2] = b'0' + (n % 10) as u8;
-            3
-        } else {
-            buf[1] = b'0' + n as u8;
-            2
-        };
-
-        table[n] = (buf, len);
-        n += 1;
-    }
-
-    table
-};
 
 /// The largest quality score SAM can represent (`~` is 93 + 33).
 const MAX_QUALITY_SCORE: u8 = 93;
@@ -110,15 +82,15 @@ impl RecordRef<'_> {
             return None;
         }
 
-        // QNAME, without its NUL terminator. the SAM writer rejects names outside `!`..`~` or with `@`.
+        // QNAME, without its NUL terminator. The SAM writer rejects names outside `!`..`~` or with `@`.
         let name = &record[HEAD_SIZE..name_end - 1];
-        if name.is_empty() || !name.iter().all(|&c| c.is_ascii_graphic() && c != b'@') {
+        if name.is_empty() || !sam::alignment::record::valid_name_bytes(name) {
             return None;
         }
         dst.extend_from_slice(name);
 
         dst.push(b'\t');
-        write_u64(dst, u64::from(flags));
+        write_i64(dst, i64::from(flags));
 
         let name = reference_name(id)?;
         dst.push(b'\t');
@@ -128,7 +100,7 @@ impl RecordRef<'_> {
         write_position(dst, position)?;
 
         dst.push(b'\t');
-        write_u64(dst, u64::from(mapping_quality));
+        write_i64(dst, i64::from(mapping_quality));
 
         // CIGAR. A two-op placeholder may stand for a long CIGAR in a `CG` tag; use the generic writer for those.
         dst.push(b'\t');
@@ -152,7 +124,7 @@ impl RecordRef<'_> {
             for op in ops {
                 let n = u32::from_le_bytes(*op);
                 let kind = *CIGAR_OPS.get(usize::try_from(n & 0x0f).ok()?)?;
-                write_u64(dst, u64::from(n >> 4));
+                write_i64(dst, i64::from(n >> 4));
                 dst.push(kind);
             }
         }
@@ -190,18 +162,17 @@ impl RecordRef<'_> {
             }
             dst.push(b'*');
         } else {
-            // Folded rather than short-circuited, so that the check vectorizes.
-            if quality_scores
-                .iter()
-                .fold(false, |any, &q| any | (q > MAX_QUALITY_SCORE))
-            {
-                return None;
-            }
             let start = dst.len();
             dst.resize(start + base_count, 0);
-
+            // Check the maximum in the same vectorizable pass. Invalid
+            // scores can wrap, but their output is always discarded.
+            let mut max = 0;
             for (d, &q) in dst[start..].iter_mut().zip(quality_scores) {
-                *d = q + b'!';
+                max = max.max(q);
+                *d = q.wrapping_add(b'!');
+            }
+            if max > MAX_QUALITY_SCORE {
+                return None;
             }
         }
 
@@ -229,12 +200,12 @@ fn write_position(dst: &mut Vec<u8>, position: i32) -> Option<()> {
     Some(())
 }
 
-fn write_u64(dst: &mut Vec<u8>, n: u64) {
-    let mut buf = [0; 20];
-    dst.extend_from_slice(lexical_core::write(n, &mut buf));
-}
-
+#[inline]
 fn write_i64(dst: &mut Vec<u8>, n: i64) {
+    if let Ok(n) = u8::try_from(n) {
+        dst.extend_from_slice(num::u8_digits(n));
+        return;
+    }
     let mut buf = [0; 20];
     dst.extend_from_slice(lexical_core::write(n, &mut buf));
 }
@@ -250,33 +221,32 @@ fn write_data(dst: &mut Vec<u8>, mut src: &[u8]) -> Option<()> {
             return None;
         };
 
-        dst.extend_from_slice(&[b'\t', t0, t1, b':']);
-
+        let prefix = |kind| [b'\t', t0, t1, b':', kind, b':'];
         let consumed = match ty {
             b'A' => {
                 let c = *rest.first()?;
                 if !c.is_ascii_graphic() {
                     return None;
                 }
-                dst.extend_from_slice(&[b'A', b':', c]);
+                dst.extend_from_slice(&[b'\t', t0, t1, b':', ty, b':', c]);
                 1
             }
             b'c' | b'C' | b's' | b'S' | b'i' | b'I' => {
                 let (n, len) = read_integer(ty, rest)?;
-                dst.extend_from_slice(b"i:");
+                dst.extend_from_slice(&prefix(b'i'));
                 write_i64(dst, n);
                 len
             }
             b'f' => {
                 let n = f32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
-                dst.extend_from_slice(b"f:");
+                dst.extend_from_slice(&prefix(ty));
                 write_f32(dst, n)?;
                 4
             }
             // HTSlib's non-standard double, printed with `%g`.
             b'd' => {
                 let n = f64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
-                dst.extend_from_slice(b"d:");
+                dst.extend_from_slice(&prefix(ty));
                 crate::sam::io::writer::write_f64(dst, n).ok()?;
                 8
             }
@@ -297,11 +267,14 @@ fn write_data(dst: &mut Vec<u8>, mut src: &[u8]) -> Option<()> {
                     return None;
                 }
 
-                dst.extend_from_slice(&[ty, b':']);
+                dst.extend_from_slice(&prefix(ty));
                 dst.extend_from_slice(s);
                 len + 1
             }
-            b'B' => write_array(dst, rest)?,
+            b'B' => {
+                dst.extend_from_slice(&prefix(ty));
+                write_array(dst, rest)?
+            }
             _ => return None,
         };
 
@@ -354,14 +327,13 @@ fn write_array(dst: &mut Vec<u8>, src: &[u8]) -> Option<usize> {
     let len = count.checked_mul(width)?;
     let values = values.get(..len)?;
 
-    dst.extend_from_slice(&[b'B', b':', subtype]);
+    dst.push(subtype);
 
     if subtype == b'C' {
         dst.reserve(values.len() * 4);
 
         for &n in values {
-            let (buf, len) = &U8_ITEMS[usize::from(n)];
-            dst.extend_from_slice(&buf[..usize::from(*len)]);
+            dst.extend_from_slice(num::u8_item(n));
         }
 
         return Some(5 + len);
@@ -489,6 +461,36 @@ mod tests {
                 .append_sam_record(&header, &mut batch)
                 .expect("format");
             assert_eq!(batch[5 + dst.len()..], dst);
+        }
+    }
+
+    #[test]
+    fn quality_range_is_checked_while_appending() {
+        let h = header();
+        let n = 151;
+        let record = RecordBuf::builder()
+            .set_name("name")
+            .set_sequence(vec![b'A'; n].into())
+            .set_quality_scores(vec![93; n].into())
+            .build();
+        let mut bytes = raw(&h, &record);
+        let start = bytes.len() - n;
+        let mut dst = Vec::new();
+        let view = RecordRef::new(&bytes).expect("view");
+        view.append_sam_record(&h, &mut dst).expect("valid scores");
+        assert_eq!(dst, generic(&h, &record));
+
+        for i in [0, 15, 32, n - 1] {
+            for q in [94, 224, 255] {
+                bytes[start + i] = q;
+                let view = RecordRef::new(&bytes).expect("view");
+                let mut buf = b"prefix".to_vec();
+                assert!(view.try_append_sam_record(&h, &mut buf).is_none());
+                buf.truncate(6);
+                assert!(view.append_sam_record(&h, &mut buf).is_err());
+                assert_eq!(buf, b"prefix");
+            }
+            bytes[start + i] = 93;
         }
     }
 

@@ -4,22 +4,16 @@ mod value;
 
 use std::io::{self, Write};
 
-use self::{tag::write_tag, ty::write_type, value::write_value};
+use self::value::write_value;
 use crate::sam::alignment::record::data::field::{Tag, Value};
 
 pub fn write_field<W>(writer: &mut W, tag: Tag, value: &Value) -> io::Result<()>
 where
     W: Write,
 {
-    const DELIMITER: u8 = b':';
-
-    write_tag(writer, tag)?;
-    writer.write_all(&[DELIMITER])?;
-    write_type(writer, value.ty())?;
-    writer.write_all(&[DELIMITER])?;
-    write_value(writer, value)?;
-
-    Ok(())
+    let [a, b] = tag::encode(tag)?;
+    writer.write_all(&[a, b, b':', ty::encode(value.ty()), b':'])?;
+    write_value(writer, value)
 }
 
 #[cfg(test)]
