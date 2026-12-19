@@ -19,7 +19,7 @@ use crate::bam::{Index, Record, index::Indexer, io::Reader};
 /// This typically returns the index as a BAM index (BAI); however, if the length of a reference
 /// sequence is longer than 2<sup>29</sup>, this returns a coordinate-sorted index (CSI) instead.
 ///
-/// See also [`crate::bam::bai::fs::write`] and [`pasta::csi::fs::write`] to write the resulting
+/// See also [`crate::bam::bai::fs::write`] and [`crate::csi::fs::write`] to write the resulting
 /// [`Index`] to a file.
 ///
 /// # Examples

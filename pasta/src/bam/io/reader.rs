@@ -58,7 +58,7 @@ use crate::bam::{Record, RecordRef};
 ///
 /// [`Reader::new`] wraps the input stream with a default BGZF decoder. This can be swapped for a
 /// custom decoder, e.g., [`flate2::read::MultiGzDecoder`],
-/// [`pasta::bgzf::io::MultithreadedReader`], etc., using [`Reader::from`].
+/// [`crate::bgzf::io::MultithreadedReader`], etc., using [`Reader::from`].
 ///
 /// [`flate2::read::MultiGzDecoder`]: https://docs.rs/flate2/latest/flate2/read/struct.MultiGzDecoder.html
 ///
