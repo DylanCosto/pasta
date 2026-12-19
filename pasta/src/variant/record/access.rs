@@ -592,12 +592,10 @@ impl Record {
         }
         let field = self.find_format(id)?;
         let count = header.sample_count();
-        let data = field
-            .data
-            .get(..count * field.size)
-            .ok_or(GetError::TooFewSamples)?;
+        let bytes = count.checked_mul(field.size).ok_or(GetError::TooFewSamples)?;
+        let data = field.data.get(..bytes).ok_or(GetError::TooFewSamples)?;
         let values = TypedValues::new(field.ty, data);
-        if values.len() != count * field.n {
+        if Some(values.len()) != count.checked_mul(field.n) {
             return Err(GetError::WrongType);
         }
         Ok((values, field.n))
