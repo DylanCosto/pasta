@@ -32,6 +32,8 @@ cargo run --release -p pasta-hts --example scan -- bam sample.bam
 cargo run --release -p pasta-hts --example scan -- cram sample.cram
 cargo run --release -p pasta-hts --example scan -- sites cohort.vcf.gz
 cargo run --release -p pasta-hts --example scan -- gt cohort.bcf
+cargo run --release -p pasta-hts --example scan -- ac cohort.bcf
+cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 ```
 
 | To compute | Use | What the reader does |
@@ -41,12 +43,22 @@ cargo run --release -p pasta-hts --example scan -- gt cohort.bcf
 | A summary per CRAM container | `fold_records` | Decodes containers on workers and merges the results in file order. Put ordered output in the merge callback. Use `for_each_slice` to work on borrowed batches serially. |
 | Site positions and alleles in VCF or BCF | `variant::io::Reader::for_each_record` with `Unpack::STR` | Stops parsing VCF after QUAL. BCF still reads and checks both blocks. |
 | Genotypes or a single FORMAT field | `Unpack::empty()` with `get_genotypes` or `format_column` | Parses complete rows. Reuse a `Vec<i32>` for widened GT values or borrow the encoded column, including its per-sample padding. |
+| Counts for each allele | `variant::utils::calc_ac` with `AcSource::Genotypes` | Counts the packed GT values and validates allele indexes. Reuse the count vector between records. |
+| A summary per VCF or BCF batch | `variant::io::Reader::fold_records` | Decodes independent batches against a fixed header and merges in file order. Use `for_each_record` if undeclared VCF fields should extend the header. |
 | SAM output from BAM or CRAM | `append_sam_record` on a complete record | Appends a newline-terminated record to a reusable byte buffer. Configure the CRAM reference repository when needed. |
 
 A VCF projection skips validation of the omitted columns. Use `Unpack::ALL`
 for a complete decode, particularly if overlap depends on INFO/END, SVLEN
 or FORMAT/LEN. A CRAM projection can leave other fields at their defaults.
 Request all the fields you intend to read or write before decoding.
+Unpacking a projected VCF record later leaves skipped fields empty.
+
+The `gt`, `ac` and `ac-fold` examples all count non-reference alleles on
+well-formed inputs. Use `gt` if you need individual calls, `ac` for aggregate
+counts, and `ac-fold` when decoding records in parallel pays off. The last
+argument to `ac-fold` specifies decoding workers. The example also assigns
+two workers to BGZF decompression. For custom parallel readers,
+`read_vcf_batch` and `read_bcf_batch` return batches ending at record boundaries.
 
 A record borrow lasts for the callback. Copy the values you retain, or use
 the owned iterator for whole records. To stop early, use `for_each_record_while`.
@@ -59,6 +71,13 @@ BGZF readers can reuse the current block. To keep more blocks, call
 created with `Reader::new(file)`. The argument counts extra decoded blocks
 (up to 64 KiB of data each). Set it to zero for widely spaced requests.
 Use a stable input file and avoid moving the inner cursor between queries.
+
+Use `query.for_each_record` to borrow hits from one indexed BAM query.
+For a list of regions, `bam::io::fold_queries` runs independent searches
+and merges them in request order. Overlapping regions count a hit in each
+matching region. For short requests, `bgzf::io::MultithreadedReader::with_deferred_start`
+lets the reader decode an initial number of blocks on the calling thread.
+The pool starts only when another block is needed.
 
 ## Performance
 

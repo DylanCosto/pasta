@@ -1,10 +1,11 @@
-//! Borrowed scans. Run with `cargo run --release -p pasta-hts --example scan -- MODE PATH`.
+//! Borrowed scans. Run with `cargo run --release -p pasta-hts --example scan -- MODE PATH [WORKERS]`.
 
 use std::{
     env,
     error::Error,
     fs::File,
     io::{self, BufReader},
+    num::NonZeroUsize,
 };
 
 use pasta::{
@@ -14,11 +15,12 @@ use pasta::{
     variant::{self, GetError, Unpack},
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    let mode = args.next().ok_or("expected bam, cram, sites or gt")?;
+    const MODES: &str = "expected bam, cram, sites, gt, ac or ac-fold";
+    let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
 
     let count = match mode.as_str() {
@@ -26,7 +28,15 @@ fn main() -> Result<()> {
         "cram" => mapped_cram(&path)?,
         "sites" => biallelic_sites(&path)?,
         "gt" => non_reference_alleles(&path)?,
-        _ => return Err("expected bam, cram, sites or gt".into()),
+        "ac" => count_alternates(&path, None)?,
+        "ac-fold" => {
+            let workers = args
+                .next()
+                .ok_or("expected the number of decoding workers")?
+                .parse()?;
+            count_alternates(&path, Some(workers))?
+        }
+        _ => return Err(MODES.into()),
     };
 
     println!("{count}");
@@ -93,4 +103,37 @@ fn non_reference_alleles(path: &str) -> Result<u64> {
         Ok(())
     })?;
     Ok(n)
+}
+
+// Compute the same total as `gt` without widening the GT column. This
+// also validates the allele indexes, so malformed genotypes can fail.
+fn count_alternates(path: &str, workers: Option<NonZeroUsize>) -> Result<u64> {
+    use variant::utils::{AcSource, calc_ac};
+
+    let visit = |(sum, counts): &mut (u64, Vec<i32>),
+                 header: &variant::Header,
+                 record: &mut variant::Record|
+     -> Result<()> {
+        if calc_ac(header, record, counts, AcSource::Genotypes)? {
+            *sum += counts.iter().skip(1).map(|&n| n as u64).sum::<u64>();
+        }
+        Ok(())
+    };
+
+    // In parallel mode two additional workers decompress BGZF, and
+    // the header must declare all contigs and tags used by the input.
+    let mut reader = variant::io::Reader::open(path, if workers.is_some() { 2 } else { 0 })?;
+    let mut header = reader.read_header()?;
+    if let Some(workers) = workers {
+        let mut total = 0;
+        reader.fold_records(&header, Unpack::empty(), workers, visit, |(sum, _)| {
+            total += sum;
+            Ok(())
+        })?;
+        Ok(total)
+    } else {
+        let mut state = (0, Vec::new());
+        reader.for_each_record(&mut header, Unpack::empty(), |h, r| visit(&mut state, h, r))?;
+        Ok(state.0)
+    }
 }

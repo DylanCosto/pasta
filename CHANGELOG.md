@@ -23,6 +23,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `bam::io::fold_queries` scans indexed regions in parallel from one input
   and merges results in region order, including empty and repeated regions.
   `ntools view -c` uses it for eligible lists of four or more regions.
+- Indexed BAM queries have `for_each_record` and `for_each_record_while`
+  for borrowed hits. `bgzf::io::MultithreadedReader::with_deferred_start`
+  can postpone worker startup until after an initial block count.
+- Variant readers have `read_vcf_batch` and an ordered `fold_records`
+  for VCF and BCF streams with fully declared headers.
 - Both BGZF readers offer `set_seek_cache_capacity` for repeated indexed
   queries. The default retains only the current block.
 - A separate [I/O benchmark workspace](benchmarks/README.md) compares
@@ -31,9 +36,14 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
-- Faster dense integer FORMAT extraction, diploid GT input and output,
+- `calc_ac` counts packed genotypes, including wide and mixed-ploidy
+  records. The biallelic byte path uses AVX2 where available.
+- Faster numeric FORMAT extraction, diploid GT input and output,
   single-sample integer FORMAT parsing and formatting, and bounded VCF
   field searches. SAM byte-array tags use fixed-width copies.
+- `vtools query --threads` decodes and prints fixed site columns in
+  parallel on eligible inputs. VCF projections through QUAL skip copying
+  long sample columns. BCF batches copy runs of complete records together.
 - `vtools view` can filter ordered batches in parallel for whole-stream
   FILTER selections and supported numeric expressions. Other expressions,
   regions and sample transformations retain the general path.
@@ -50,10 +60,14 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   BAM intervals. Indexed readers skip copying nonmatching records when
   the whole record is buffered. Multithreaded readers start with less read-ahead
   after seeking and reuse the buffers on subsequent seeks.
-- `ntools` and `vtools` reuse the command parser on startup.
+- `ntools` and `vtools` defer building unused subcommands. Indexed BAM
+  counts can borrow matching records and skip starting workers for short queries.
 
 ### Fixed
 
+- VCF records projected through QUAL support later unpacking, editing
+  and BCF encoding. Omitted fields remain empty.
+- `calc_ac` ignores INFO and FORMAT fields marked for removal before sync.
 - A retry on a BGZF reader after an inflate or checksum error no longer
   exposes data from the failed block.
 - When writing SAM, `ntools view` now rejects BAM reference IDs below
