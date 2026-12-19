@@ -1348,6 +1348,30 @@ fn count(
     let mut n = 0u64;
     let mut processed = 0u64;
 
+    // The common whole-file BAM count only needs the fixed fields. In particular,
+    // no record has to be copied out of its BGZF block to check FLAG and MAPQ.
+    use cram::io::reader::Fields;
+    if let AlignmentReader::Bam(bam) = &mut *reader
+        && matches!(traversal, Traversal::All)
+        && selector.edits.is_none()
+        && (Fields::FLAGS | Fields::MAPPING_QUALITY).contains(selector.filter.required_fields().0)
+    {
+        let filter = selector.filter;
+        bam.for_each_record(|record| {
+            processed += 1;
+            if filter.matches_flags(record.flags())
+                && filter.matches_mapq(record.mapping_quality().map(u8::from))
+            {
+                n += 1;
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        return Ok(Counts {
+            processed,
+            accepted: n,
+        });
+    }
+
     if let (AlignmentReader::Cram(cram_reader, repository, ..), Decoding::Parallel(workers)) =
         (&mut *reader, decoding)
     {

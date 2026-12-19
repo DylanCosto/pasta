@@ -1,8 +1,10 @@
 use std::{
-    io::{self, Read},
+    io::{self, BufRead, Read},
     mem,
     ops::Range,
 };
+
+use crate::bam::RecordRef;
 
 /// The length of the fixed-length fields that start every record, the smallest valid
 /// `block_size`.
@@ -51,6 +53,58 @@ where
     })?;
 
     Ok(block_size)
+}
+
+pub(super) fn for_each_record_while<R, F, E>(reader: &mut R, mut f: F) -> Result<(), E>
+where
+    R: BufRead,
+    F: FnMut(&RecordRef<'_>) -> Result<bool, E>,
+    E: From<io::Error>,
+{
+    let mut scratch = Vec::new();
+
+    loop {
+        let src = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+
+        if src.is_empty() {
+            return Ok(());
+        }
+
+        // Consume once per buffer. Leave a split prefix, split body or invalid
+        // length for read_record, including its bounds on allocation and errors.
+        let mut rest = src;
+        while let Some((len, body)) = rest.split_first_chunk::<4>() {
+            let len = u32::from_le_bytes(*len) as usize;
+            if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&len) {
+                break;
+            }
+            let Some((bytes, next)) = body.split_at_checked(len) else {
+                break;
+            };
+
+            rest = next;
+            let result = check_fixed_fields(bytes, len)
+                .map_err(E::from)
+                .and_then(|()| f(&RecordRef::new_unchecked(bytes)));
+            if !matches!(result, Ok(true)) {
+                let used = src.len() - rest.len();
+                reader.consume(used);
+                return result.map(|_| ());
+            }
+        }
+
+        let used = src.len() - rest.len();
+        if used != 0 {
+            reader.consume(used);
+        } else if read_record(reader, &mut scratch)? == 0
+            || !f(&RecordRef::new_unchecked(&scratch))?
+        {
+            return Ok(());
+        }
+    }
 }
 
 /// Reads a record of `len` bytes into `buf` and checks its fixed-length fields.
@@ -209,6 +263,74 @@ pub(crate) fn validate(src: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_borrowed_records_across_buffers_and_early_stop() -> io::Result<()> {
+        use crate::bam::{self, io::Reader};
+        let mut src = Vec::new();
+        for i in 0..5 {
+            let mut record = unmapped_record();
+            record[13] = i;
+            src.extend(record);
+        }
+
+        for cap in 1..=src.len() + 1 {
+            let mut reader = Reader::from(io::BufReader::with_capacity(cap, &src[..]));
+            let mut seen = Vec::new();
+            reader.for_each_record_while(|r| {
+                assert!(r.flags().is_unmapped());
+                seen.push(r.mapping_quality().map(u8::from));
+                Ok::<_, io::Error>(seen.len() != 2)
+            })?;
+            assert_eq!(seen, [Some(0), Some(1)]);
+            let result = reader.for_each_record(|r| {
+                assert_eq!(r.mapping_quality().map(u8::from), Some(2));
+                Err(io::Error::other("callback"))
+            });
+            assert_eq!(result.unwrap_err().to_string(), "callback");
+            let mut record = bam::Record::default();
+            reader.read_record(&mut record)?;
+            assert_eq!(record.mapping_quality().map(u8::from), Some(3));
+            reader.for_each_record(|r| {
+                seen.push(r.mapping_quality().map(u8::from));
+                Ok::<_, io::Error>(())
+            })?;
+            assert_eq!(seen, [Some(0), Some(1), Some(4)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_borrowed_records_reject_bad_lengths_like_read_record() {
+        let record = unmapped_record();
+        let mut missing_name = record.clone();
+        missing_name[12] = 0;
+        let mut bad_bases = record.clone();
+        bad_bases[20..24].fill(255);
+        for bad in [
+            missing_name,
+            bad_bases,
+            vec![0; 4],
+            vec![255; 4],
+            record[..3].to_vec(),
+            record[..record.len() - 1].to_vec(),
+        ] {
+            let expected = read_record(&mut &bad[..], &mut Vec::new()).unwrap_err();
+            let src = [record.as_slice(), &bad].concat();
+            for cap in [1, 16, src.len()] {
+                let mut reader = io::BufReader::with_capacity(cap, &src[..]);
+                let mut n = 0;
+                let err = for_each_record_while(&mut reader, |_| {
+                    n += 1;
+                    Ok::<_, io::Error>(true)
+                })
+                .unwrap_err();
+                assert_eq!(err.kind(), expected.kind());
+                assert_eq!(err.to_string(), expected.to_string());
+                assert_eq!(n, 1);
+            }
+        }
+    }
 
     #[test]
     fn test_read_block_size() -> io::Result<()> {

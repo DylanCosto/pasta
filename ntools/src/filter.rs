@@ -166,32 +166,28 @@ impl Filter {
         })
     }
 
+    /// Whether the flags alone pass all four flag tests.
+    #[inline]
+    pub fn matches_flags(&self, flags: Flags) -> bool {
+        flags.contains(self.require)
+            && !flags.intersects(self.exclude)
+            && self.exclude_all.is_none_or(|all| !flags.contains(all))
+            && self.require_any.is_none_or(|any| flags.intersects(any))
+    }
+
+    #[inline]
+    pub fn matches_mapq(&self, mapq: Option<u8>) -> bool {
+        mapq.unwrap_or(MISSING_MAPPING_QUALITY) >= self.min_mapping_quality
+    }
+
     /// Returns whether a record passes every filter but the expression.
     pub fn matches_fields(&self, record: &Rec<'_>, header: &sam::Header) -> io::Result<bool> {
-        let flags = record.flags()?;
-
-        if !flags.contains(self.require) || flags.intersects(self.exclude) {
+        if !self.matches_flags(record.flags()?) {
             return Ok(false);
         }
 
-        if let Some(all) = self.exclude_all
-            && flags.contains(all)
-        {
+        if self.min_mapping_quality > 0 && !self.matches_mapq(record.mapping_quality()?) {
             return Ok(false);
-        }
-
-        if let Some(any) = self.require_any
-            && !flags.intersects(any)
-        {
-            return Ok(false);
-        }
-
-        if self.min_mapping_quality > 0 {
-            let mapq = record.mapping_quality()?.unwrap_or(MISSING_MAPPING_QUALITY);
-
-            if mapq < self.min_mapping_quality {
-                return Ok(false);
-            }
         }
 
         if self.min_query_length > 0 && query_length(record)? < self.min_query_length {

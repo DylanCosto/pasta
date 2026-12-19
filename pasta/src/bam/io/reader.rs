@@ -11,7 +11,7 @@ mod records;
 
 use std::{
     ffi::CStr,
-    io::{self, Read},
+    io::{self, BufRead, Read},
 };
 
 use crate::bgzf;
@@ -27,7 +27,7 @@ pub use self::{
     records::Records,
 };
 use self::{record::read_record, record_buf::read_record_buf};
-use crate::bam::Record;
+use crate::bam::{Record, RecordRef};
 
 /// A BAM reader.
 ///
@@ -320,6 +320,56 @@ where
     /// ```
     pub fn records(&mut self) -> Records<'_, R> {
         Records::new(self)
+    }
+}
+
+impl<R: BufRead> Reader<R> {
+    /// Visits the remaining BAM records in file order, borrowing from the input buffer.
+    ///
+    /// Start at a record boundary, e.g., after [`Self::read_header`]. Records that
+    /// cross buffers share one reusable scratch buffer. The same fixed fields and
+    /// lengths are checked as for [`Self::read_record`]. Accessing fields such as
+    /// flags or mapping quality does not decode the sequence, CIGAR, or tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error. After a callback error, the reader
+    /// is at the following record.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{fs::File, io};
+    /// use pasta::bam;
+    /// let mut reader = bam::io::Reader::new(File::open("sample.bam")?);
+    /// reader.read_header()?;
+    /// let mut mapped = 0u64;
+    /// reader.for_each_record(|record| {
+    ///     mapped += u64::from(!record.flags().is_unmapped());
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn for_each_record<F, E>(&mut self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&RecordRef<'_>) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.for_each_record_while(|record| f(record).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_record`], stopping after the first record for which
+    /// `f` returns `Ok(false)`. The next read starts at the following record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error.
+    pub fn for_each_record_while<F, E>(&mut self, f: F) -> Result<(), E>
+    where
+        F: FnMut(&RecordRef<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        record::for_each_record_while(&mut self.inner, f)
     }
 }
 
