@@ -103,12 +103,17 @@ pub enum ReadOutcome {
     Eof,
 }
 
-/// Replaces `out` with the next `n` bytes of `reader`, copied straight from its buffer (no
-/// zero-filling, one copy). Returns `false` when the input ends first.
-fn read_exact_into<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, n: usize) -> io::Result<bool> {
-    out.clear();
-    out.reserve(n);
-    while out.len() < n {
+/// Appends `n` bytes, growing the buffer only as data arrives. Returns
+/// `false` if the input ends early.
+pub(super) fn append_bytes<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    mut n: usize,
+) -> io::Result<bool> {
+    if n > isize::MAX as usize - out.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    while n > 0 {
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -117,9 +122,10 @@ fn read_exact_into<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, n: usize) -> i
         if buf.is_empty() {
             return Ok(false);
         }
-        let k = buf.len().min(n - out.len());
+        let k = buf.len().min(n);
         out.extend_from_slice(&buf[..k]);
         reader.consume(k);
+        n -= k;
     }
     Ok(true)
 }
@@ -185,8 +191,8 @@ pub fn read_record_raw<R: BufRead>(reader: &mut R, v: &mut Record) -> io::Result
     if (indiv_len == 0 || v.n_sample == 0) && v.n_fmt != 0 {
         v.n_fmt = 0;
     }
-    if !read_exact_into(reader, &mut v.shared, shared_len)?
-        || !read_exact_into(reader, &mut v.indiv, indiv_len)?
+    if !append_bytes(reader, &mut v.shared, shared_len)?
+        || !append_bytes(reader, &mut v.indiv, indiv_len)?
     {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
