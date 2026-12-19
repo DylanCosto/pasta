@@ -1972,13 +1972,13 @@ mod tests {
 
     /// Runs `vtools ARGS` in this process.
     fn run_vtools(args: &[&str]) -> anyhow::Result<ExitCode> {
-        use clap::{CommandFactory, FromArgMatches};
+        use clap::FromArgMatches;
 
         let args = args.iter().map(std::ffi::OsString::from).collect();
-        let crate::TopLevel::Run(args) = crate::top_level(args) else {
+        let crate::TopLevel::Run(args, parser) = crate::top_level(args) else {
             panic!("vtools exits before running the subcommand");
         };
-        let matches = crate::Cli::command().try_get_matches_from(&args)?;
+        let matches = parser.try_get_matches_from(&args)?;
         let cli = crate::Cli::from_arg_matches(&matches)?;
         let sub = matches
             .subcommand()
