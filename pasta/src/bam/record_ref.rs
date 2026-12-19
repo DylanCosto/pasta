@@ -44,6 +44,42 @@ impl<'a> RecordRef<'a> {
         Self::new(src).expect("a checked BAM record contains the fixed fields")
     }
 
+    /// Decodes this record into a reusable, owned [`sam::alignment::RecordBuf`].
+    ///
+    /// Inspect fields on the view first to avoid decoding the sequence,
+    /// CIGAR and tags of records that a filter rejects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on malformed data. A failed decode can partially
+    /// update `dst`. Only use its contents after a successful decode.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, io};
+    /// use pasta::{bam, sam};
+    ///
+    /// let mut reader = bam::io::Reader::new(File::open("sample.bam")?);
+    /// reader.read_header()?;
+    /// let mut dst = sam::alignment::RecordBuf::default();
+    /// reader.for_each_record(|r| {
+    ///     if !r.flags().is_unmapped() {
+    ///         r.decode_into(&mut dst)?;
+    ///         // Use the decoded record here.
+    ///     }
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn decode_into(&self, dst: &mut sam::alignment::RecordBuf) -> io::Result<()> {
+        // RecordRef::new only guarantees the fixed-size prefix.
+        super::io::reader::record::check_fixed_fields(self.src, self.src.len())?;
+        let mut src = self.src;
+        super::record::codec::decode(&mut src, dst)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
     fn rest(&self) -> &'a [u8] {
         &self.src[HEAD_SIZE..]
     }
@@ -438,6 +474,32 @@ mod tests {
         assert_eq!(record.sequence().as_ref(), &[0x12, 0x48]);
         assert_eq!(record.quality_scores().as_ref(), b"NDLS");
         assert!(record.data().is_empty());
+
+        let mut dst = sam::alignment::RecordBuf::default();
+        record.decode_into(&mut dst)?;
+        assert_eq!(dst.sequence().as_ref(), b"ACGT");
+        assert_eq!(dst.quality_scores().as_ref(), b"NDLS");
+        for len in HEAD_SIZE..SRC.len() {
+            let short = RecordRef::new(&SRC[..len]).unwrap();
+            assert_eq!(
+                short.decode_into(&mut dst).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let mut malformed = SRC.to_vec();
+        malformed.extend_from_slice(b"NMZno-nul");
+        assert_eq!(
+            RecordRef::new(&malformed)
+                .unwrap()
+                .decode_into(&mut dst)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        crate::bam::Record::default().decode_into(&mut dst)?;
+        assert!(dst.sequence().is_empty());
+        assert!(dst.quality_scores().is_empty());
+        assert!(dst.data().is_empty());
 
         Ok(())
     }

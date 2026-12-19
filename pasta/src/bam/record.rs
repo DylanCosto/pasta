@@ -184,6 +184,16 @@ impl Record {
         self.as_record_ref().data()
     }
 
+    /// Decodes the record into `dst` as in [`RecordRef::decode_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on malformed data. A failed decode can partially
+    /// update `dst`.
+    pub fn decode_into(&self, dst: &mut sam::alignment::RecordBuf) -> io::Result<()> {
+        self.as_record_ref().decode_into(dst)
+    }
+
     /// Appends one SAM line, including the newline, as in [`RecordRef::append_sam_record`].
     ///
     /// # Errors

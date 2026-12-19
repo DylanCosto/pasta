@@ -160,7 +160,7 @@ where
 
 /// Checks that a record's fixed-length fields, at the start of `src`, describe a read name with
 /// its NUL and variable-length fields that fit in `block_size` bytes, as HTSlib does.
-pub(super) fn check_fixed_fields(src: &[u8], block_size: usize) -> io::Result<()> {
+pub(in crate::bam) fn check_fixed_fields(src: &[u8], block_size: usize) -> io::Result<()> {
     const NAME_LENGTH_INDEX: usize = 8;
     const CIGAR_OP_COUNT_RANGE: Range<usize> = 12..14;
     const READ_LENGTH_RANGE: Range<usize> = 16..20;
