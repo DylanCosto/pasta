@@ -175,7 +175,6 @@ impl Inputs {
     /// Returns an error for unparsable or unreadable records of any input.
     pub fn next_record_boxed(&mut self, rec: &mut Box<Record>) -> Result<bool, SyncedError> {
         if self.lanes.len() == 1 {
-            rec.set_max_unpack(self.max_unpack);
             return self.lanes[0].reader.next_record_boxed(rec);
         }
         self.next_record(rec)
@@ -189,10 +188,6 @@ impl Inputs {
     /// Returns an error for unparsable or unreadable records of any input.
     pub fn next_record(&mut self, rec: &mut Record) -> Result<bool, SyncedError> {
         if self.lanes.len() == 1 {
-            // The reader keeps the record given in exchange, which must parse no more of
-            // the next line than its own records do (an INFO/END outside `max_unpack` does
-            // not extend the record into a region).
-            rec.set_max_unpack(self.max_unpack);
             return self.lanes[0].reader.next_record(rec);
         }
         loop {
@@ -269,7 +264,6 @@ impl Inputs {
         }
         while !self.lanes[i].done {
             let mut rec = self.spare.pop().unwrap_or_default();
-            rec.set_max_unpack(self.max_unpack);
             if !self.lanes[i].reader.next_record(&mut rec)? {
                 self.spare.push(rec);
                 self.lanes[i].done = true;
