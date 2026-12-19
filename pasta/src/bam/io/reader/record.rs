@@ -16,13 +16,28 @@ const MAX_BLOCK_SIZE: usize = i32::MAX as usize;
 /// The most a record buffer grows before the bytes to fill it have been read.
 const MAX_STEP: usize = 1 << 20;
 
+#[inline]
 pub(super) fn read_record<R>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<usize>
+where
+    R: Read,
+{
+    let len = read_record_bytes(reader, buf)?.len();
+    if len != 0 {
+        buf.truncate(len);
+    }
+    Ok(len)
+}
+
+/// Reuse initialized scratch space across reads. Only the returned prefix
+/// belongs to the current record. An empty slice indicates EOF.
+#[inline]
+pub(super) fn read_record_bytes<'a, R>(reader: &mut R, buf: &'a mut Vec<u8>) -> io::Result<&'a [u8]>
 where
     R: Read,
 {
     // Only a stream that ends at a record boundary is EOF. A `block_size` of 0 is not.
     let Some(block_size) = read_block_size(reader)? else {
-        return Ok(0);
+        return Ok(&[]);
     };
 
     if block_size < MIN_BLOCK_SIZE {
@@ -52,7 +67,7 @@ where
         }
     })?;
 
-    Ok(block_size)
+    Ok(&buf[..block_size])
 }
 
 #[inline]
@@ -101,10 +116,11 @@ where
         let used = src.len() - rest.len();
         if used != 0 {
             reader.consume(used);
-        } else if read_record(reader, &mut scratch)? == 0
-            || !f(&RecordRef::new_unchecked(&scratch))?
-        {
-            return Ok(());
+        } else {
+            let record = read_record_bytes(reader, &mut scratch)?;
+            if record.is_empty() || !f(&RecordRef::new_unchecked(record))? {
+                return Ok(());
+            }
         }
     }
 }
@@ -119,8 +135,10 @@ where
     R: Read,
 {
     if len <= MAX_STEP {
-        buf.resize(len, 0);
-        reader.read_exact(buf)?;
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        reader.read_exact(&mut buf[..len])?;
         return check_fixed_fields(buf, len);
     }
 
@@ -181,6 +199,7 @@ pub(super) fn check_fixed_fields(src: &[u8], block_size: usize) -> io::Result<()
 }
 
 /// Reads `block_size`, or returns `None` if the stream is at EOF.
+#[inline]
 fn read_block_size<R>(reader: &mut R) -> io::Result<Option<usize>>
 where
     R: Read,
@@ -198,11 +217,21 @@ where
 }
 
 /// Fills `buf`, or returns `false` if the stream is at EOF.
+#[inline]
 fn read_exact_or_eof<R>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<bool>
 where
     R: Read,
 {
-    let mut bytes_read = 0;
+    // Make the common four-byte request visible to the underlying reader.
+    // The loop handles a split prefix or an interrupted initial read.
+    let mut bytes_read = match reader.read(buf) {
+        Ok(n) if n == buf.len() => return Ok(true),
+        Ok(0) => return Ok(false),
+        Ok(n) => n,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
+        Err(e) => return Err(e),
+    };
+    buf = &mut buf[bytes_read..];
 
     while !buf.is_empty() {
         match reader.read(buf) {
@@ -379,6 +408,61 @@ mod tests {
             0x2a, 0x00, // read_name = "*\x00"
         ]);
         src
+    }
+
+    #[test]
+    fn split_record_size_with_interrupted_reads() -> io::Result<()> {
+        struct Split<'a>(&'a [u8], bool);
+
+        impl Read for Split<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(&mut buf[..1])
+            }
+        }
+
+        let data = 0x00ab1234_u32.to_le_bytes();
+        assert_eq!(read_block_size(&mut Split(&data, false))?, Some(0x00ab1234));
+        assert_eq!(read_block_size(&mut Split(&[], false))?, None);
+        let err = read_block_size(&mut Split(&data[..3], true)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shorter_record_never_exposes_an_old_tag() -> io::Result<()> {
+        use crate::sam::alignment::RecordBuf;
+
+        let short = unmapped_record();
+        let mut tagged = short.clone();
+        tagged.extend_from_slice(b"NMC\x01");
+        tagged[..4].copy_from_slice(&38_u32.to_le_bytes());
+        let bytes = [&tagged[..], &short, &tagged, &short].concat();
+
+        let mut src = &bytes[..];
+        let mut scratch = Vec::new();
+        let mut record = RecordBuf::default();
+        for expected in [1, 0, 1, 0] {
+            super::super::read_record_buf(&mut src, &mut scratch, &mut record)?;
+            assert_eq!(record.data().len(), expected);
+        }
+        assert_eq!(
+            super::super::read_record_buf(&mut src, &mut scratch, &mut record)?,
+            0
+        );
+
+        let mut src = &bytes[..];
+        let mut owned = Vec::new();
+        for expected in [&tagged, &short, &tagged, &short] {
+            read_record(&mut src, &mut owned)?;
+            assert_eq!(owned, expected[4..]);
+        }
+        assert_eq!(read_record(&mut src, &mut owned)?, 0);
+        assert_eq!(owned, short[4..]);
+        Ok(())
     }
 
     #[test]

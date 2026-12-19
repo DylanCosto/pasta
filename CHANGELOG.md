@@ -40,8 +40,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `ntools view` can count and convert borrowed BAM records for fixed-field
   filters and format SAM from full CRAM records directly. Parallel SAM
   output reuses bounded buffers and drains earlier batches on errors.
-- The full BAM decoder reuses matching tag buffers, checks array bounds
-  before allocation and skips duplicate lookups for unchanged tag order.
+- The full BAM decoder reuses initialized record storage and matching tag
+  buffers, checks array bounds before allocation and skips duplicate lookups
+  for unchanged tag order.
   Borrowed BAM records compute alignment spans without boxing the CIGAR.
 - Reduced CRAM tag, read-name and mate processing costs. Single-frame
   BGZF workers avoid an extra scheduling queue.

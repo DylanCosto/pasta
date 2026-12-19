@@ -2,7 +2,7 @@ use std::io::{self, Read};
 
 use crate::sam::alignment::RecordBuf;
 
-use super::read_record;
+use super::record::read_record_bytes;
 
 pub(crate) fn read_record_buf<R>(
     reader: &mut R,
@@ -14,12 +14,12 @@ where
 {
     use crate::bam::record::codec::decode;
 
-    let block_size = match read_record(reader, buf)? {
-        0 => return Ok(0),
-        n => n,
-    };
+    let mut src = read_record_bytes(reader, buf)?;
+    let block_size = src.len();
+    if block_size == 0 {
+        return Ok(0);
+    }
 
-    let mut src = &buf[..];
     decode(&mut src, record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     Ok(block_size)
