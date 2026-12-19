@@ -597,12 +597,18 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
             && output_edits.is_none()
             && edits.is_none()
             && args.unselected_output.is_none()
-            && args.save_counts.is_none()
-            && filter.required_fields().0.is_empty()
+            && filter.fixed_fields_only()
             && let AlignmentReader::Cram(cram_reader, ..) = &mut reader
         {
+            let unfiltered = filter.required_fields().0.is_empty();
+            let mut scratch = bam::Record::default();
             cram_reader.for_each_record(&input_header, |record| {
-                writer.write_cram_as_sam(&input_header, record)
+                counts.processed += 1;
+                if unfiltered || passes_cram_fixed(&filter, &input_header, record, &mut scratch)? {
+                    counts.accepted += 1;
+                    writer.write_cram_as_sam(&input_header, record)?;
+                }
+                Ok::<_, io::Error>(())
             })?;
         } else {
             let mut sink = Sink {
@@ -1562,6 +1568,24 @@ fn parse_tags(raw: &str) -> anyhow::Result<Vec<[u8; 2]>> {
     Ok(tags)
 }
 
+/// Check FLAG and MAPQ on a full CRAM record. The output formatter checks
+/// selected records. Keep the old validation on rejected records too, so
+/// a filter cannot silently hide a record that failed to convert before.
+fn passes_cram_fixed(
+    filter: &Filter,
+    header: &sam::Header,
+    record: &cram::Record<'_>,
+    scratch: &mut bam::Record,
+) -> io::Result<bool> {
+    let view = Rec::Dyn(record);
+    if filter.matches_flags(view.flags()?) && filter.matches_mapq(view.mapping_quality()?) {
+        Ok(true)
+    } else {
+        encode_cram_record(header, record, scratch)?;
+        Ok(false)
+    }
+}
+
 /// SAM text for the records of one CRAM container that pass the filter, and a buffer for
 /// encoding records.
 #[derive(Default)]
@@ -1593,6 +1617,7 @@ where
     match kind {
         OutputFormat::Sam | OutputFormat::SamGz => {
             let unfiltered = filter.required_fields().0.is_empty();
+            let fixed = filter.fixed_fields_only();
 
             parallel_cram::decode(
                 reader,
@@ -1600,8 +1625,13 @@ where
                 workers.source,
                 workers.threads,
                 |chunk: &mut SamChunk, record| {
-                    if unfiltered {
-                        return record.append_sam_record(header, &mut chunk.text);
+                    if fixed {
+                        if unfiltered
+                            || passes_cram_fixed(filter, header, record, &mut chunk.record)?
+                        {
+                            record.append_sam_record(header, &mut chunk.text)?;
+                        }
+                        return Ok(());
                     }
                     encode_cram_record(header, record, &mut chunk.record)?;
 

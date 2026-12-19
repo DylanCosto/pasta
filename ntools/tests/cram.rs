@@ -390,3 +390,45 @@ fn test_failed_output_leaves_no_file() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn filtered_cram_to_sam_keeps_tags_order_and_counts() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let sequences = write_reference(dir)?;
+    let input = sam(&sequences, "")
+        .replace("r0_1\t0\t", "r0_1\t16\t")
+        .replace("r1_2\t0\tc1\t20\t60", "r1_2\t0\tc1\t20\t20")
+        .replace("r2_3\t0\tc2\t30\t60", "r2_3\t0\tc2\t30\t255");
+    fs::write(dir.join("in.sam"), input)?;
+    ntools(
+        dir,
+        &["view", "-C", "-T", "ref.fa", "-o", "in.cram", "in.sam"],
+    )?;
+    let all = ntools(dir, &["view", "-T", "ref.fa", "in.cram"])?;
+    let selected: Vec<_> = all
+        .lines()
+        .filter(|line| !line.starts_with("r0_1\t") && !line.starts_with("r1_2\t"))
+        .collect();
+    assert_eq!(selected.len(), 7);
+    let expected = selected.join("\n") + "\n";
+    for workers in ["0", "1", "4"] {
+        let mut args = vec![
+            "view", "-@", workers, "-F", "16", "-q", "60", "-T", "ref.fa", "in.cram",
+        ];
+        assert_eq!(ntools(dir, &args)?, expected);
+        args.splice(1..1, ["--save-counts", "counts.json"]);
+        assert_eq!(ntools(dir, &args)?, expected);
+        let counts = fs::read_to_string(dir.join("counts.json"))?;
+        assert!(counts.contains("\"records_processed\" : 9"), "{counts}");
+        assert!(
+            counts.contains("\"records_filter_accepted\" : 7"),
+            "{counts}"
+        );
+        assert!(
+            counts.contains("\"records_filter_rejected\" : 2"),
+            "{counts}"
+        );
+    }
+    Ok(())
+}
