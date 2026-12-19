@@ -897,6 +897,9 @@ fn serial_tail(
     mut selection: Selection,
 ) -> Result<(), ViewError> {
     let mut buffer: VecDeque<Entry> = VecDeque::new();
+    // An undeclared contig or tag may force a serial tail from the
+    // first line. Reuse the record released by the previous write.
+    let mut spare: Option<Box<Record>> = None;
     let max_unpack = writer.encoding().max_unpack();
     let mut scratch = Vec::new();
     let mut off = 0usize;
@@ -913,13 +916,14 @@ fn serial_tail(
             && buffer.front().map(|e| e.position().1) != buffer.back().map(|e| e.position().1);
         if !full {
             while !eof {
-                let mut rec = Box::new(Record::new());
+                let mut rec = spare.take().unwrap_or_default();
                 rec.set_max_unpack(max_unpack);
                 if !source.next(reader, &mut rec)? {
                     eof = true;
                     break;
                 }
                 if !selection.stream.matches(&mut rec) {
+                    spare = Some(rec);
                     continue;
                 }
                 buffer.push_back(Entry::Parsed(rec));
@@ -941,6 +945,7 @@ fn serial_tail(
                 if selection.passes(reader.header(), &mut rec)? {
                     writer.write_record(reader.header(), &mut rec, &mut scratch)?;
                 }
+                spare = Some(rec);
             }
         }
     }
