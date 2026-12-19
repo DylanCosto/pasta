@@ -1,6 +1,7 @@
 //! Record utilities from HTSlib's `vcfutils.c`: allele counts, genotype types, and allele
 //! removal.
 
+mod count;
 mod remove_alleles;
 
 pub use self::remove_alleles::{remove_allele_set, remove_alleles, trim_alleles};
@@ -78,9 +79,6 @@ fn gt_value(data: &[u8], ty: u8, i: usize) -> Option<i32> {
     })
 }
 
-/// The most alleles [`calc_ac`] counts in a pass each; past it, values are counted one by one.
-const MAX_COUNTED_ALLELES: usize = 16;
-
 /// Counts alleles (HTSlib's `bcf_calc_ac`): `ac[i]` for allele `i`, from INFO/AC and AN or
 /// from the genotypes. Returns whether counts were found.
 ///
@@ -108,10 +106,13 @@ pub fn calc_ac(
         let mut ac_field = None;
         if let (Some(an_id), Some(ac_id)) = (an_id, ac_id) {
             for f in line.info_fields() {
+                if f.is_removed() {
+                    continue;
+                }
                 if f.key() == an_id as i32 {
                     an = f.int_value();
                 } else if f.key() == ac_id as i32 {
-                    ac_field = Some(f.clone());
+                    ac_field = Some(f);
                 }
             }
         }
@@ -132,7 +133,7 @@ pub fn calc_ac(
                 );
                 return Ok(false);
             }
-            let data = line.info_data(&f);
+            let data = line.info_data(f);
             let mut nac: i64 = 0;
             for i in 0..f.len() {
                 let v = match f.type_code() {
@@ -169,8 +170,7 @@ pub fn calc_ac(
         let Some(gt) = line
             .format_fields()
             .iter()
-            .find(|f| f.id() == gt_id as i32)
-            .cloned()
+            .find(|f| f.id() == gt_id as i32 && !f.is_removed())
         else {
             return Ok(false);
         };
@@ -190,23 +190,17 @@ pub fn calc_ac(
         };
         if gt.type_code() == 1 && n > 0 {
             // The usual 8-bit genotypes, read straight from the field's block.
-            let data = line.format_data(&gt);
+            let data = line.format_data(gt);
             let data = &data[..data.len().min(n * line.sample_count())];
-            // When every value is an allele or missing (no vector end, nothing out of range),
-            // count each allele in a pass of its own, which the compiler vectorizes; adding to
-            // `ac` value by value waits on the previous addition to the same count.
-            let max_allele = i32::try_from(n_allele).unwrap_or(i32::MAX);
-            let plain = data.iter().fold(true, |ok, &b| {
-                let allele = i32::from(b as i8) >> 1;
-                ok & (allele >= 0) & (allele <= max_allele)
-            });
-            if plain && n_allele <= MAX_COUNTED_ALLELES {
-                for (k, count) in (1..=max_allele).zip(ac.iter_mut()) {
-                    *count = data
-                        .iter()
-                        .map(|&b| i32::from(i32::from(b as i8) >> 1 == k))
-                        .sum();
+            if n_allele == 2 {
+                if let Some([reference, alternate]) = count::biallelic(data, n) {
+                    ac[0] = reference;
+                    ac[1] = alternate;
+                    return Ok(true);
                 }
+            } else if n_allele > 0
+                && count::dense(data.as_chunks::<1>().0, ac, |[b]| i32::from(b as i8))
+            {
                 return Ok(true);
             }
             for (i, p) in data.chunks_exact(n).take(line.sample_count()).enumerate() {
@@ -227,8 +221,25 @@ pub fn calc_ac(
             }
             return Ok(true);
         }
+        if n_allele > 0 && n > 0 && matches!(gt.type_code(), 2 | 3) {
+            let data = line.format_data(gt);
+            if let Some(data) = data.get(..gt.size() * line.sample_count()) {
+                let counted = match gt.type_code() {
+                    2 if gt.size() == 2 * n => count::dense(data.as_chunks::<2>().0, ac, |v| {
+                        i32::from(i16::from_le_bytes(v))
+                    }),
+                    3 if gt.size() == 4 * n => {
+                        count::dense(data.as_chunks::<4>().0, ac, i32::from_le_bytes)
+                    }
+                    _ => false,
+                };
+                if counted {
+                    return Ok(true);
+                }
+            }
+        }
         for i in 0..line.sample_count() {
-            let p = line.format_sample_data(&gt, i);
+            let p = line.format_sample_data(gt, i);
             for ial in 0..n {
                 let Some(val) = gt_value(p, gt.type_code(), ial) else {
                     log::error(
@@ -335,6 +346,72 @@ pub fn gt_field(header: &Header, rec: &mut Record) -> Option<FormatField> {
 mod tests {
     use super::*;
     use crate::variant::vcf;
+
+    #[test]
+    fn count_updated_wide_fields_padding_and_deletions() {
+        let mut header = Header::parse(
+            b"##fileformat=VCFv4.3\n##contig=<ID=1>\n\
+            ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"AC\">\n\
+            ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"AN\">\n\
+            ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n",
+        )
+        .unwrap();
+        let mut record = Record::new();
+        let mut line = b"1\t1\t.\tC\tT\t.\t.\tAC=1;AN=4\tGT\t0/0\t0/0\t1/1".to_vec();
+        vcf::parse(&mut header, &mut line, &mut record).unwrap();
+        let mut counts = Vec::new();
+        assert!(
+            calc_ac(
+                &header,
+                &mut record,
+                &mut counts,
+                AcSource::InfoThenGenotypes
+            )
+            .unwrap()
+        );
+        assert_eq!(counts, [3, 1]);
+        record.remove_info(&header, b"AC").unwrap();
+        assert!(!calc_ac(&header, &mut record, &mut counts, AcSource::Info).unwrap());
+        assert!(
+            calc_ac(
+                &header,
+                &mut record,
+                &mut counts,
+                AcSource::InfoThenGenotypes
+            )
+            .unwrap()
+        );
+        assert_eq!(counts, [4, 2]);
+        for (alleles, ty) in [(2, 1), (65, 2), (16_385, 3)] {
+            let mut names = vec![b"A"; alleles];
+            names[0] = b"C";
+            record.update_alleles(&header, &names);
+            let last = (alleles as i32) * 2;
+            for (values, reference, alt) in [
+                ([last, last + 1, 0, 1, 2, 3], 2, 2),
+                ([last, INT32_VECTOR_END, 2, 3, 1, last], 2, 2),
+                ([INT32_VECTOR_END, last + 2, 0, 2, last, last + 1], 1, 2),
+            ] {
+                record.update_genotypes(&header, &values).unwrap();
+                assert!(calc_ac(&header, &mut record, &mut counts, AcSource::Genotypes).unwrap());
+                assert_eq!(record.format_fields()[0].type_code(), ty);
+                assert_eq!(counts.len(), alleles);
+                assert_eq!((counts[0], counts[alleles - 1]), (reference, alt));
+                assert_eq!(counts.iter().sum::<i32>(), reference + alt);
+            }
+            record
+                .update_genotypes(&header, &[last, 2, last + 2, 1, 0, 2])
+                .unwrap();
+            let (result, _) =
+                log::capture(|| calc_ac(&header, &mut record, &mut counts, AcSource::Genotypes));
+            assert!(result.is_err());
+            // A late invalid allele still leaves the same valid prefix.
+            assert_eq!(counts.iter().sum::<i32>(), 2);
+            record.remove_format(&header, b"GT").unwrap();
+            assert!(!calc_ac(&header, &mut record, &mut counts, AcSource::Genotypes).unwrap());
+        }
+    }
 
     /// `calc_ac` from the genotypes of each record of `text`, or `None` for an error.
     fn genotype_counts(text: &str) -> Vec<Option<Vec<i32>>> {
