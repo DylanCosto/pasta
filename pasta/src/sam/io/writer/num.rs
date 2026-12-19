@@ -31,9 +31,26 @@ static U8_ITEMS: [([u8; 4], u8); 256] = {
 };
 
 #[inline]
-pub(crate) fn u8_item(n: u8) -> &'static [u8] {
+fn u8_item(n: u8) -> &'static [u8] {
     let (buf, len) = &U8_ITEMS[usize::from(n)];
     &buf[..usize::from(*len)]
+}
+
+/// Write `,N` using overlapping four-byte stores. Starting each item
+/// at the end of the preceding digits overwrites any unused bytes.
+pub(crate) fn append_u8_array(dst: &mut Vec<u8>, values: &[u8]) -> Option<()> {
+    // The final store also needs all four bytes, even for a single digit.
+    let mut end = dst.len();
+    let size = values.len().checked_mul(4)?;
+    dst.try_reserve(size).ok()?;
+    dst.resize(end + size, 0);
+    for &n in values {
+        let (digits, len) = U8_ITEMS[usize::from(n)];
+        dst[end..end + 4].copy_from_slice(&digits);
+        end += usize::from(len);
+    }
+    dst.truncate(end);
+    Some(())
 }
 
 #[inline]
@@ -216,6 +233,23 @@ mod tests {
             assert_eq!(u8_item(n), format!(",{n}").as_bytes());
         }
         Ok(())
+    }
+
+    #[test]
+    fn byte_array_preserves_prefix_and_only_keeps_the_used_digits() {
+        let mut out = b"ML:B:C".to_vec();
+        let mut expected = out.clone();
+        for values in [
+            &[][..],
+            &[0, 255, 10, 9, 99],
+            &(0..=255).rev().collect::<Vec<_>>(),
+        ] {
+            append_u8_array(&mut out, values).unwrap();
+            for &v in values {
+                expected.extend_from_slice(format!(",{v}").as_bytes());
+            }
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]

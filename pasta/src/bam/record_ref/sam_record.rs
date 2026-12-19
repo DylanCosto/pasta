@@ -330,12 +330,7 @@ fn write_array(dst: &mut Vec<u8>, src: &[u8]) -> Option<usize> {
     dst.push(subtype);
 
     if subtype == b'C' {
-        dst.reserve(values.len() * 4);
-
-        for &n in values {
-            dst.extend_from_slice(num::u8_item(n));
-        }
-
+        num::append_u8_array(dst, values)?;
         return Some(5 + len);
     }
 
