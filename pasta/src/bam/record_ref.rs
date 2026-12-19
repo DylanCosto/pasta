@@ -326,6 +326,18 @@ impl sam::alignment::Record for RecordRef<'_> {
         Box::new(self.cigar())
     }
 
+    // The default implementation boxes the CIGAR. The BAM iterator can
+    // compute the span directly, including a long CIGAR in the CG tag.
+    fn alignment_span(&self) -> Option<io::Result<usize>> {
+        use sam::alignment::record::Cigar as _;
+
+        match self.cigar().alignment_span() {
+            Ok(0) => None,
+            Ok(span) => Some(Ok(span)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     fn mate_reference_sequence_id<'r, 'h: 'r>(
         &'r self,
         _: &'h sam::Header,
@@ -570,6 +582,12 @@ mod tests {
         let src = placeholder_record(&data);
         let record = RecordRef::new_unchecked(&src);
 
+        assert_eq!(
+            sam::alignment::Record::alignment_span(&record)
+                .unwrap()
+                .unwrap(),
+            4
+        );
         assert_eq!(record.cigar().as_ref(), [0x40, 0x00, 0x00, 0x00]);
         assert!(record.data().get(b"CG").is_none());
     }

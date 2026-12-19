@@ -336,13 +336,7 @@ impl sam::alignment::Record for Record {
     }
 
     fn alignment_span(&self) -> Option<io::Result<usize>> {
-        use sam::alignment::record::Cigar as _;
-
-        match self.cigar().alignment_span() {
-            Ok(0) => None,
-            Ok(span) => Some(Ok(span)),
-            Err(e) => Some(Err(e)),
-        }
+        self.as_record_ref().alignment_span()
     }
 
     fn cigar_ref(&self) -> sam::alignment::record::CigarRef<'_> {
