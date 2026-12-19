@@ -279,6 +279,8 @@ mod tests {
             let mut seen = Vec::new();
             reader.for_each_record_while(|r| {
                 assert!(r.flags().is_unmapped());
+                let expected = &src[seen.len() * unmapped_record().len()..];
+                assert_eq!(r.as_ref(), &expected[4..unmapped_record().len()]);
                 seen.push(r.mapping_quality().map(u8::from));
                 Ok::<_, io::Error>(seen.len() != 2)
             })?;

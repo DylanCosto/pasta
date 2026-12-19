@@ -187,16 +187,13 @@ impl Drop for ParallelSamWriter {
 }
 
 fn format_batches(header: &sam::Header, work: &Receiver<Batch>, done: &Sender<Formatted>) {
-    let mut record = bam::Record::default();
     let names = Names::new(header);
 
     for (id, batch) in work {
         // A panic still sends a result: a batch that never arrives would leave the writer waiting
         // for it, and the reader for permits, forever.
-        let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            format_batch(header, &names, &batch, &mut record)
-        }))
-        .unwrap_or_else(|_| Err(io::Error::other("SAM formatting thread panicked")));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| format_batch(header, &names, &batch)))
+            .unwrap_or_else(|_| Err(io::Error::other("SAM formatting thread panicked")));
 
         if done.send((id, result)).is_err() {
             return;
@@ -204,21 +201,17 @@ fn format_batches(header: &sam::Header, work: &Receiver<Batch>, done: &Sender<Fo
     }
 }
 
-fn format_batch(
-    header: &sam::Header,
-    names: &Names,
-    batch: &[u8],
-    record: &mut bam::Record,
-) -> io::Result<Vec<u8>> {
+fn format_batch(header: &sam::Header, names: &Names, batch: &[u8]) -> io::Result<Vec<u8>> {
     // SAM text is usually about twice the size of the raw BAM record.
     let mut writer = sam::io::Writer::new(Vec::with_capacity(batch.len() * 2));
     let mut reader = bam::io::Reader::from(batch);
 
-    while reader.read_record(record)? != 0 {
+    reader.for_each_record(|record| {
         if !bam_sam::format_record(names, record.as_ref(), writer.get_mut()) {
-            writer.write_alignment_record(header, &*record)?;
+            writer.write_alignment_record(header, record)?;
         }
-    }
+        Ok::<_, io::Error>(())
+    })?;
 
     Ok(writer.into_inner())
 }

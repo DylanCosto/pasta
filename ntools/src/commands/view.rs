@@ -574,6 +574,24 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
                 kind,
                 &mut writer,
             )?;
+        } else if let AlignmentReader::Bam(bam) = &mut reader
+            && parallel_kind.is_some()
+            && matches!(traversal, Traversal::All)
+            && output_edits.is_none()
+            && edits.is_none()
+            && args.unselected_output.is_none()
+            && filter.fixed_fields_only()
+        {
+            bam.for_each_record(|record| {
+                counts.processed += 1;
+                if filter.matches_flags(record.flags())
+                    && filter.matches_mapq(record.mapping_quality().map(u8::from))
+                {
+                    counts.accepted += 1;
+                    writer.write_bam_ref(&header, record)?;
+                }
+                Ok::<_, io::Error>(())
+            })?;
         } else if args.threads == 0
             && format.is_sam()
             && matches!(traversal, Traversal::All)
@@ -1358,11 +1376,10 @@ fn count(
 
     // The common whole-file BAM count only needs the fixed fields. In particular,
     // no record has to be copied out of its BGZF block to check FLAG and MAPQ.
-    use cram::io::reader::Fields;
     if let AlignmentReader::Bam(bam) = &mut *reader
         && matches!(traversal, Traversal::All)
         && selector.edits.is_none()
-        && (Fields::FLAGS | Fields::MAPPING_QUALITY).contains(selector.filter.required_fields().0)
+        && selector.filter.fixed_fields_only()
     {
         let filter = selector.filter;
         bam.for_each_record(|record| {

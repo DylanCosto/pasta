@@ -249,6 +249,17 @@ impl AlignmentWriter {
         self.writer.preformatted_kind()
     }
 
+    /// Write a checked, borrowed BAM record without taking ownership of its bytes.
+    pub fn write_bam_ref(
+        &mut self,
+        header: &sam::Header,
+        record: &bam::RecordRef<'_>,
+    ) -> io::Result<()> {
+        self.writer.write_bam(header, record.as_ref(), record)?;
+        self.keep();
+        Ok(())
+    }
+
     /// Writes one fully decoded CRAM record on the serial SAM output path.
     pub fn write_cram_as_sam(
         &mut self,
@@ -746,39 +757,49 @@ impl FormatWriter {
         }
     }
 
+    /// Accepts either an owned or a borrowed BAM record. The generic
+    /// view is needed only when the fast SAM formatter declines a record.
+    fn write_bam(
+        &mut self,
+        header: &sam::Header,
+        raw: &[u8],
+        record: &dyn sam::alignment::Record,
+    ) -> io::Result<()> {
+        match self {
+            Self::Bam(w) => write_raw_record(w.get_mut(), raw),
+            Self::ParallelSam { writer, .. } => writer.push(raw),
+            Self::Sam {
+                writer,
+                names,
+                line,
+            } => {
+                line.clear();
+                if bam_sam::format_record(names, raw, line) {
+                    writer.get_mut().write_all(line)
+                } else {
+                    writer.write_alignment_record(header, record)
+                }
+            }
+            Self::Cram(..) => self.write(header, &Rec::Dyn(record)),
+        }
+    }
+
     /// Writes a record. BAM records going to BAM output are forwarded without re-encoding, so
     /// `header` must have the same reference sequences as the header the record was read with.
     fn write(&mut self, header: &sam::Header, record: &Rec<'_>) -> io::Result<()> {
         match (self, record) {
-            (Self::Bam(w), Rec::Bam(r)) => write_raw_record(w.get_mut(), r.as_ref()),
-            (Self::ParallelSam { writer, .. }, Rec::Bam(r)) => writer.push(r.as_ref()),
+            (Self::Cram(w, reference), Rec::Bam(r)) => {
+                reference.warn_if_unavailable(header, record.as_dyn())?;
+                w.write_bam_record(header, r)
+            }
+            (w, Rec::Bam(r)) => w.write_bam(header, r.as_ref(), *r),
             (Self::ParallelSam { writer, encoder }, _) => {
                 encoder.get_mut().clear();
                 encoder.write_alignment_record(header, record.as_dyn())?;
                 writer.push(&encoder.get_ref()[size_of::<u32>()..])
             }
-            (
-                Self::Sam {
-                    writer,
-                    names,
-                    line,
-                },
-                Rec::Bam(r),
-            ) => {
-                line.clear();
-
-                if bam_sam::format_record(names, r.as_ref(), line) {
-                    writer.get_mut().write_all(line)
-                } else {
-                    writer.write_alignment_record(header, record.as_dyn())
-                }
-            }
             (Self::Sam { writer, .. }, _) => writer.write_alignment_record(header, record.as_dyn()),
             (Self::Bam(w), _) => w.write_alignment_record(header, record.as_dyn()),
-            (Self::Cram(w, reference), Rec::Bam(r)) => {
-                reference.warn_if_unavailable(header, record.as_dyn())?;
-                w.write_bam_record(header, r)
-            }
             (Self::Cram(w, reference), _) => {
                 reference.warn_if_unavailable(header, record.as_dyn())?;
                 w.write_alignment_record(header, record.as_dyn())

@@ -166,6 +166,11 @@ impl Filter {
         })
     }
 
+    /// Whether the decision depends only on FLAG and MAPQ (or neither).
+    pub fn fixed_fields_only(&self) -> bool {
+        (Fields::FLAGS | Fields::MAPPING_QUALITY).contains(self.required_fields().0)
+    }
+
     /// Whether the flags alone pass all four flag tests.
     #[inline]
     pub fn matches_flags(&self, flags: Flags) -> bool {

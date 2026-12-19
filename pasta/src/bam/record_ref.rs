@@ -26,26 +26,24 @@ const HEAD_SIZE: usize = TEMPLATE_LENGTH_RANGE.end;
 /// An immutable view over a BAM record.
 pub struct RecordRef<'a> {
     head: &'a [u8; HEAD_SIZE],
-    rest: &'a [u8],
+    src: &'a [u8],
 }
 
 impl<'a> RecordRef<'a> {
-    /// Creates an immutable view over a a BAM record.
+    /// Creates an immutable view over a BAM record.
     ///
     /// The input must be at minimum 32 bytes; otherwise, `None` is returned. It is the
     /// responsibility of the caller to ensure the input is record-like.
     pub fn new(src: &'a [u8]) -> Option<Self> {
-        src.split_first_chunk()
-            .map(|(head, rest)| Self { head, rest })
+        src.first_chunk().map(|head| Self { head, src })
     }
 
     pub(crate) fn new_unchecked(src: &'a [u8]) -> Self {
-        let (head, rest) = src.split_at(HEAD_SIZE);
+        Self::new(src).expect("a checked BAM record contains the fixed fields")
+    }
 
-        Self {
-            head: head.try_into().unwrap(),
-            rest,
-        }
+    fn rest(&self) -> &'a [u8] {
+        &self.src[HEAD_SIZE..]
     }
 
     /// Returns the reference sequence ID.
@@ -122,7 +120,7 @@ impl<'a> RecordRef<'a> {
 
         let end = self.name_length();
 
-        match &self.rest[..end] {
+        match &self.rest()[..end] {
             MISSING => None,
             buf => Some(buf.strip_suffix(&[NUL]).unwrap_or(buf).as_bstr()),
         }
@@ -143,7 +141,7 @@ impl<'a> RecordRef<'a> {
     fn raw_cigar(&self) -> &'a [u8] {
         let start = self.name_length();
         let end = start + (self.cigar_op_count() * mem::size_of::<u32>());
-        &self.rest[start..end]
+        &self.rest()[start..end]
     }
 
     /// The operations of a CIGAR held in a `CG` field, if the stored CIGAR is the `kSmN`
@@ -187,7 +185,7 @@ impl<'a> RecordRef<'a> {
         let sequence_len = base_count.div_ceil(2);
         let end = start + sequence_len;
 
-        (&self.rest[start..end], base_count)
+        (&self.rest()[start..end], base_count)
     }
 
     /// Returns the quality scores.
@@ -206,7 +204,7 @@ impl<'a> RecordRef<'a> {
 
         let end = start + base_count;
 
-        let src = &self.rest[start..end];
+        let src = &self.rest()[start..end];
 
         // § 4.2.3 "SEQ and QUAL encoding" (2024-11-06): "When base quality are omitted but the
         // sequence is not, `qual` is filled with `0xFF` bytes (to length `l_seq`)."
@@ -234,7 +232,45 @@ impl<'a> RecordRef<'a> {
             + base_count.div_ceil(2)
             + base_count;
 
-        &self.rest[start..]
+        &self.rest()[start..]
+    }
+
+    pub(super) fn encoded_cigar(&self) -> sam::alignment::record::CigarRef<'a> {
+        let src = self.cigar().as_bytes();
+        sam::alignment::record::CigarRef::FourBytePacked(src)
+    }
+
+    pub(super) fn encoded_sequence(&self) -> sam::alignment::record::SequenceRef<'a> {
+        use sam::alignment::record::sequence_ref::FourBitPacked;
+
+        let sequence = self.sequence();
+        let src = sequence.as_bytes();
+        let base_count = sequence.len();
+        sam::alignment::record::SequenceRef::FourBitPacked(FourBitPacked::new(src, base_count))
+    }
+
+    pub(super) fn encoded_quality_scores(&self) -> sam::alignment::record::QualityScoresRef<'a> {
+        let src = self.quality_scores().as_bytes();
+        sam::alignment::record::QualityScoresRef::Raw(src)
+    }
+
+    pub(super) fn encoded_data(&self) -> sam::alignment::record::DataRef<'a> {
+        let data = self.data();
+
+        // Raw data is used as is unless it holds the CIGAR.
+        if data.holds_cigar() {
+            sam::alignment::record::DataRef::Data(Box::new(data))
+        } else {
+            sam::alignment::record::DataRef::TypedMapEncoded(data.as_bytes())
+        }
+    }
+}
+
+/// Returns this record's encoded bytes, excluding the leading `block_size`.
+/// Like the owned record's bytes, reference IDs are relative to the input header.
+impl AsRef<[u8]> for RecordRef<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.src
     }
 }
 
@@ -313,6 +349,22 @@ impl sam::alignment::Record for RecordRef<'_> {
 
     fn data(&self) -> Box<dyn sam::alignment::record::Data<'_> + '_> {
         Box::new(self.data())
+    }
+
+    fn cigar_ref(&self) -> sam::alignment::record::CigarRef<'_> {
+        self.encoded_cigar()
+    }
+
+    fn sequence_ref(&self) -> sam::alignment::record::SequenceRef<'_> {
+        self.encoded_sequence()
+    }
+
+    fn quality_scores_ref(&self) -> sam::alignment::record::QualityScoresRef<'_> {
+        self.encoded_quality_scores()
+    }
+
+    fn data_ref(&self) -> sam::alignment::record::DataRef<'_> {
+        self.encoded_data()
     }
 }
 

@@ -194,3 +194,24 @@ fn test_double_tags_are_read_and_written() {
     let line = stdout(&output).lines().nth(1).expect("a second column");
     assert!(line.ends_with("\t0.125,-1e+300\t1,2"), "{line}");
 }
+
+#[test]
+fn view_borrowed_bam_keeps_the_order_flags_and_missing_mapq() {
+    let sam = b"@SQ\tSN:c1\tLN:1000\n\
+        r1\t0\tc1\t1\t30\t1M\t*\t0\t0\tA\tI\tNM:i:0\n\
+        r2\t16\tc1\t2\t255\t1M\t*\t0\t0\tC\t*\n\
+        r3\t256\tc1\t3\t42\t1M\t*\t0\t0\tG\tI\n\
+        r4\t0\tc1\t4\t29\t1M\t*\t0\t0\tT\tI\n";
+    let input = ntools(&["view", "-b", "--no-PG", "-"], sam).stdout;
+    let expected = b"r1\t0\tc1\t1\t30\t1M\t*\t0\t0\tA\tI\tNM:i:0\n\
+        r2\t16\tc1\t2\t255\t1M\t*\t0\t0\tC\t*\n";
+    for threads in ["0", "1", "4"] {
+        let mut args = vec!["view", "-@", threads, "--no-PG", "-F", "256", "-q", "30"];
+        let output = ntools(&args, &input);
+        assert_eq!(output.stdout, expected);
+        args.push("-b");
+        let selected = ntools(&args, &input);
+        let output = ntools(&["view", "-"], &selected.stdout);
+        assert_eq!(output.stdout, expected);
+    }
+}
