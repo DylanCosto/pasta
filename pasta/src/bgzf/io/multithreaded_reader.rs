@@ -640,13 +640,25 @@ where
             }
 
             let (buffered_tx, buffered_rx) = crossbeam_channel::bounded(1);
-            work_tx
-                .send((buffer, buffered_tx))
-                .expect("the queue's receiver lives on this thread");
-            // This job runs after the frame was queued, so the frame is decoded by it or by a
-            // job that ran before it.
-            let work_rx = work_rx.clone();
-            pool.spawn(move || decode_queued(&work_rx, max_batch));
+            if max_batch == 1 {
+                // No other job can help with this frame. Pass it to the
+                // worker directly, avoiding a second queue and batch vectors.
+                pool.spawn(move || {
+                    let result = worker::catch(|| {
+                        super::reader::frame::parse_block(&buffer.buf, &mut buffer.block)?;
+                        worker::panic_if_marked(buffer.block.data().as_ref());
+                        Ok(buffer)
+                    });
+                    let _ = buffered_tx.send(result);
+                });
+            } else {
+                work_tx
+                    .send((buffer, buffered_tx))
+                    .expect("the queue's receiver lives on this thread");
+                // A job running before this one may take the frame into its batch.
+                let work_rx = work_rx.clone();
+                pool.spawn(move || decode_queued(&work_rx, max_batch));
+            }
 
             if read_tx.send(buffered_rx).is_err() {
                 break;
