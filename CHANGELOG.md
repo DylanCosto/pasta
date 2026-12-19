@@ -39,6 +39,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - Synchronized variant readers drain long groups of records at a single
   position in linear time. The serial fallback in `vtools` reuses records
   when an undeclared field requires a header update.
+- BCF validation checks common field descriptors and known short IDs
+  together. Sparse dictionaries and unusual encodings retain the full checks.
 - `calc_ac` counts packed genotypes, including wide and mixed-ploidy
   records. The biallelic byte path uses AVX2 where available.
 - Faster numeric FORMAT extraction, diploid GT input and output,

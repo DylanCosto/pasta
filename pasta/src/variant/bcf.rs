@@ -316,6 +316,56 @@ fn type_name(t: u8) -> &'static str {
 
 static RLEN_WARNED: AtomicBool = AtomicBool::new(false);
 
+const fn valid_field_type(ty: u8, num: i32) -> bool {
+    matches!(ty, 1..=3 | 5 | 7) || (ty == 0 && num == 0)
+}
+
+// The largest valid inline payload is 14 four-byte values. Anything
+// else, including extended lengths and invalid types, needs more checks.
+const INLINE_BYTES: [u8; 256] = {
+    let mut sizes = [u8::MAX; 256];
+    let mut i = 0;
+    while i < 0xf0 {
+        let ty = i & 15;
+        let count = i >> 4;
+        if valid_field_type(ty as u8, count as i32) {
+            sizes[i] = (count << encoding::TYPE_SHIFT[ty]) as u8;
+        }
+        i += 1;
+    }
+    sizes
+};
+
+#[inline]
+fn inline_bytes(desc: u8) -> Option<usize> {
+    let bytes = INLINE_BYTES[usize::from(desc)];
+    (bytes != u8::MAX).then_some(usize::from(bytes))
+}
+
+// Both INFO and FORMAT start with a typed key and a descriptor. The
+// common case uses a single Int8 key, consuming three bytes in all.
+#[inline]
+fn short_field_header(src: &[u8], id_limit: u8) -> Option<(u8, u8)> {
+    let &[0x11, key, desc] = src.first_chunk()? else {
+        return None;
+    };
+    (key < id_limit).then_some((key, desc))
+}
+
+#[inline]
+fn common_info_len(src: &[u8], id_limit: u8) -> Option<usize> {
+    let (_, desc) = short_field_header(src, id_limit)?;
+    if let Some(bytes) = inline_bytes(desc) {
+        return Some(3 + bytes);
+    }
+    // A string with a typed length still has one byte per character.
+    if desc == 0xf7 {
+        let (n, _, used) = encoding::dec_size_safe(&src[2..])?;
+        return Some(2 + used + n as usize);
+    }
+    None
+}
+
 /// Validates a record read from BCF against the header (HTSlib's `bcf_record_check`),
 /// warning about bad IDs and types, fixing GT phasing for pre-4.4 headers, and repairing a
 /// negative `rlen`.
@@ -328,9 +378,12 @@ pub fn check_record(header: Option<&Header>, rec: &mut Record) -> Result<(), Rec
     let mut err = RecordError::empty();
     let max_id = header.map_or(0, |h| h.id_count() as i64);
     let ids = header.map(|h| &h.ids[..]);
-    // Whether a FILTER/INFO/FORMAT ID is unknown (always false without a header).
+    // A negative key is invalid even without a header.
     let bad_id =
         |key: i64| key < 0 || ids.is_some_and(|ids| key >= max_id || ids[key as usize].is_none());
+    // An Int8 key is signed. Restrict this shortcut to nonnegative
+    // keys that cannot land on a hole in the header's ID dictionary.
+    let id_limit = header.map_or(128, |h| h.dense_id_count().min(128) as u8);
     let idgt = header
         .filter(|h| h.version() < VCF44)
         .and_then(|h| h.special_id(crate::variant::header::SpecialTag::Gt))
@@ -384,110 +437,129 @@ pub fn check_record(header: Option<&Header>, rec: &mut Record) -> Result<(), Rec
     }
 
     let shared = &rec.shared;
-    let mut p = 0usize;
-    // ID
-    let Some((num, ty, used)) = encoding::dec_size_safe(&shared[p..]) else {
-        return Err(bad_shared(rec));
-    };
-    p += used;
-    if ty != 7 {
-        log::warn(
-            "bcf_record_check",
-            format_args!(
-                "Bad BCF record at {}: Invalid ID type {ty} ({})",
-                loc(rec),
-                type_name(ty)
-            ),
-        );
-        err |= RecordError::TAG_INVALID;
-    }
-    let bytes = (num as usize) << type_shift(ty);
-    if shared.len() - p < bytes {
-        return Err(bad_shared(rec));
-    }
-    p += bytes;
-
-    // REF and ALT
-    if rec.n_allele < 1 {
-        log::warn(
-            "bcf_record_check",
-            format_args!("Bad BCF record at {}: No REF allele", loc(rec)),
-        );
-        err |= RecordError::TAG_UNDEF;
-    }
-    let mut reports = 0;
-    for _ in 0..rec.n_allele {
+    // Empty ID, two single-base alleles and one filter ID.
+    let mut p = if rec.n_allele == 2
+        && let [0x07, 0x17, _, 0x17, _, 0x11, key, ..] = &shared[..]
+        && *key < id_limit
+    {
+        7
+    } else {
+        let mut p = 0usize;
+        // ID
         let Some((num, ty, used)) = encoding::dec_size_safe(&shared[p..]) else {
             return Err(bad_shared(rec));
         };
         p += used;
         if ty != 7 {
-            if reports == 0 || log::verbosity() >= 5 {
-                log::warn(
-                    "bcf_record_check",
-                    format_args!(
-                        "Bad BCF record at {}: Invalid REF/ALT type {ty} ({})",
-                        loc(rec),
-                        type_name(ty)
-                    ),
-                );
-            }
-            reports += 1;
-            err |= RecordError::CHAR;
+            log::warn(
+                "bcf_record_check",
+                format_args!(
+                    "Bad BCF record at {}: Invalid ID type {ty} ({})",
+                    loc(rec),
+                    type_name(ty)
+                ),
+            );
+            err |= RecordError::TAG_INVALID;
         }
         let bytes = (num as usize) << type_shift(ty);
         if shared.len() - p < bytes {
             return Err(bad_shared(rec));
         }
         p += bytes;
-    }
 
-    // FILTER
-    let mut reports = 0;
-    let Some((num, ty, used)) = encoding::dec_size_safe(&shared[p..]) else {
-        return Err(bad_shared(rec));
-    };
-    p += used;
-    if num > 0 {
-        let bytes = (num as usize) << type_shift(ty);
-        if !matches!(ty, 1..=3) {
+        // REF and ALT
+        if rec.n_allele < 1 {
             log::warn(
                 "bcf_record_check",
-                format_args!(
-                    "Bad BCF record at {}: Invalid FILTER type {ty} ({})",
-                    loc(rec),
-                    type_name(ty)
-                ),
+                format_args!("Bad BCF record at {}: No REF allele", loc(rec)),
             );
-            err |= RecordError::TAG_INVALID;
+            err |= RecordError::TAG_UNDEF;
+        }
+        let mut reports = 0;
+        for _ in 0..rec.n_allele {
+            let Some((num, ty, used)) = encoding::dec_size_safe(&shared[p..]) else {
+                return Err(bad_shared(rec));
+            };
+            p += used;
+            if ty != 7 {
+                if reports == 0 || log::verbosity() >= 5 {
+                    log::warn(
+                        "bcf_record_check",
+                        format_args!(
+                            "Bad BCF record at {}: Invalid REF/ALT type {ty} ({})",
+                            loc(rec),
+                            type_name(ty)
+                        ),
+                    );
+                }
+                reports += 1;
+                err |= RecordError::CHAR;
+            }
+            let bytes = (num as usize) << type_shift(ty);
             if shared.len() - p < bytes {
                 return Err(bad_shared(rec));
             }
             p += bytes;
-        } else {
-            if shared.len() - p < bytes {
-                return Err(bad_shared(rec));
-            }
-            for _ in 0..num {
-                let (key, used) = encoding::dec_int1(&shared[p..], ty);
-                p += used;
-                if bad_id(key) {
-                    if reports == 0 || log::verbosity() >= 5 {
-                        log::warn(
-                            "bcf_record_check",
-                            format_args!("Bad BCF record at {}: Invalid FILTER id {key}", loc(rec)),
-                        );
+        }
+
+        // FILTER
+        let mut reports = 0;
+        let Some((num, ty, used)) = encoding::dec_size_safe(&shared[p..]) else {
+            return Err(bad_shared(rec));
+        };
+        p += used;
+        if num > 0 {
+            let bytes = (num as usize) << type_shift(ty);
+            if !matches!(ty, 1..=3) {
+                log::warn(
+                    "bcf_record_check",
+                    format_args!(
+                        "Bad BCF record at {}: Invalid FILTER type {ty} ({})",
+                        loc(rec),
+                        type_name(ty)
+                    ),
+                );
+                err |= RecordError::TAG_INVALID;
+                if shared.len() - p < bytes {
+                    return Err(bad_shared(rec));
+                }
+                p += bytes;
+            } else {
+                if shared.len() - p < bytes {
+                    return Err(bad_shared(rec));
+                }
+                for _ in 0..num {
+                    let (key, used) = encoding::dec_int1(&shared[p..], ty);
+                    p += used;
+                    if bad_id(key) {
+                        if reports == 0 || log::verbosity() >= 5 {
+                            log::warn(
+                                "bcf_record_check",
+                                format_args!(
+                                    "Bad BCF record at {}: Invalid FILTER id {key}",
+                                    loc(rec)
+                                ),
+                            );
+                        }
+                        reports += 1;
+                        err |= RecordError::TAG_UNDEF;
                     }
-                    reports += 1;
-                    err |= RecordError::TAG_UNDEF;
                 }
             }
         }
-    }
+
+        p
+    };
 
     // INFO
     let mut reports = 0;
     for _ in 0..rec.n_info {
+        if let Some(n) = common_info_len(&shared[p..], id_limit)
+            && n <= shared.len() - p
+        {
+            p += n;
+            continue;
+        }
         let Some((key, used)) = encoding::dec_typed_int1_safe(&shared[p..]) else {
             return Err(bad_shared(rec));
         };
@@ -507,7 +579,7 @@ pub fn check_record(header: Option<&Header>, rec: &mut Record) -> Result<(), Rec
             return Err(bad_shared(rec));
         };
         p += used;
-        if !matches!(ty, 0..=3 | 5 | 7) || (ty == 0 && num > 0) {
+        if !valid_field_type(ty, num) {
             if reports == 0 || log::verbosity() >= 5 {
                 log::warn(
                     "bcf_record_check",
@@ -542,36 +614,52 @@ pub fn check_record(header: Option<&Header>, rec: &mut Record) -> Result<(), Rec
         *reports += 1;
     };
     for _ in 0..rec.n_fmt {
-        let indiv = &rec.indiv;
-        let Some((key, used)) = encoding::dec_typed_int1_safe(&indiv[p..]) else {
-            return Err(bad_indiv(rec));
+        // BCF uses 24 bits for the sample count, so even the largest
+        // inline field times this many samples fits in an i32.
+        let (key, num, ty, bytes) = if let Some((key, desc)) =
+            short_field_header(&rec.indiv[p..], id_limit)
+            && let Some(size) = inline_bytes(desc)
+            && n_sample <= 0x00ff_ffff
+        {
+            p += 3;
+            (
+                i64::from(key),
+                i32::from(desc >> 4),
+                desc & 15,
+                size * n_sample,
+            )
+        } else {
+            let indiv = &rec.indiv;
+            let Some((key, used)) = encoding::dec_typed_int1_safe(&indiv[p..]) else {
+                return Err(bad_indiv(rec));
+            };
+            p += used;
+            let key = i64::from(key);
+            if bad_id(key) {
+                fmt_err(rec, "id", key, &mut reports);
+                err |= RecordError::TAG_UNDEF;
+            }
+            let Some((num, ty, used)) = encoding::dec_size_safe(&rec.indiv[p..]) else {
+                return Err(bad_indiv(rec));
+            };
+            p += used;
+            if !valid_field_type(ty, num) {
+                fmt_err(rec, "type", i64::from(ty), &mut reports);
+                err |= RecordError::TAG_INVALID;
+            }
+            let ndata = num as u64 * n_sample as u64;
+            if ndata > (i32::MAX as u64 >> type_shift(ty)) {
+                log::error(
+                    "bcf_record_check",
+                    format_args!(
+                        "Bad BCF record at {} - individuals section data too large",
+                        loc(rec)
+                    ),
+                );
+                return Err(RecordError::empty());
+            }
+            (key, num, ty, (ndata as usize) << type_shift(ty))
         };
-        p += used;
-        let key = i64::from(key);
-        if bad_id(key) {
-            fmt_err(rec, "id", key, &mut reports);
-            err |= RecordError::TAG_UNDEF;
-        }
-        let Some((num, ty, used)) = encoding::dec_size_safe(&rec.indiv[p..]) else {
-            return Err(bad_indiv(rec));
-        };
-        p += used;
-        if !matches!(ty, 0..=3 | 5 | 7) || (ty == 0 && num > 0) {
-            fmt_err(rec, "type", i64::from(ty), &mut reports);
-            err |= RecordError::TAG_INVALID;
-        }
-        let ndata = num as u64 * n_sample as u64;
-        if ndata > (i32::MAX as u64 >> type_shift(ty)) {
-            log::error(
-                "bcf_record_check",
-                format_args!(
-                    "Bad BCF record at {} - individuals section data too large",
-                    loc(rec)
-                ),
-            );
-            return Err(RecordError::empty());
-        }
-        let bytes = (ndata as usize) << type_shift(ty);
         if rec.indiv.len() - p < bytes {
             return Err(bad_indiv(rec));
         }
@@ -884,6 +972,101 @@ pub fn encode_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_payload_sizes_match_the_wire_encoding() {
+        for desc in 0..=255 {
+            let expected = match (desc >> 4, desc & 15) {
+                (15, _) => None,
+                (0, 0) => Some(0),
+                (n, 1 | 7) => Some(usize::from(n)),
+                (n, 2) => Some(2 * usize::from(n)),
+                (n, 3 | 5) => Some(4 * usize::from(n)),
+                _ => None,
+            };
+            assert_eq!(inline_bytes(desc), expected, "descriptor {desc:#04x}");
+        }
+    }
+
+    fn check_header(minor: u8, gt: u8) -> Header {
+        let text = format!(
+            "##fileformat=VCFv4.{minor}\n\
+             ##contig=<ID=1>\n\
+             ##INFO=<ID=X,Number=1,Type=String,Description=\"x\",IDX=1>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\",IDX={gt}>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n"
+        );
+        Header::parse(text.as_bytes()).unwrap()
+    }
+
+    fn short_record() -> Record {
+        let mut rec = Record::new();
+        rec.rid = 0;
+        rec.pos = 0;
+        rec.rlen = 1;
+        rec.n_allele = 2;
+        rec.n_sample = 2;
+        rec.n_fmt = 1;
+        rec.shared
+            .extend_from_slice(&[0x07, 0x17, b'A', 0x17, b'C', 0x11, 0]);
+        rec.indiv.extend_from_slice(&[0x11, 2, 0x21, 2, 5, 4, 2]);
+        rec
+    }
+
+    #[test]
+    fn short_fields_check_ids_and_apply_the_headers_phasing_rule() {
+        let dense = check_header(3, 2);
+        let mut rec = short_record();
+        check_record(Some(&dense), &mut rec).unwrap();
+        assert_eq!(&rec.indiv[3..], &[3, 5, 4, 2]);
+        let mut rec = short_record();
+        check_record(Some(&check_header(4, 2)), &mut rec).unwrap();
+        assert_eq!(&rec.indiv[3..], &[2, 5, 4, 2]);
+
+        let sparse = check_header(3, 3); // GT has moved, slot 2 is empty.
+        for (header, key) in [(Some(&sparse), 2), (Some(&dense), 3), (None, 0xff)] {
+            for column in 0..3 {
+                let mut rec = short_record();
+                match column {
+                    0 => rec.shared[6] = key,
+                    1 => {
+                        rec.n_info = 1;
+                        rec.shared.extend_from_slice(&[0x11, key, 0x00]);
+                    }
+                    _ => rec.indiv[1] = key,
+                }
+                let (status, _) = log::capture(|| check_record(header, &mut rec));
+                assert_eq!(status, Err(RecordError::TAG_UNDEF));
+                assert_eq!(rec.errors(), RecordError::TAG_UNDEF);
+            }
+        }
+    }
+
+    #[test]
+    fn long_info_strings_leave_the_next_field_on_its_boundary() {
+        let h = check_header(4, 2);
+        for len in [15, 127, 128, 32767, 32768] {
+            let mut rec = short_record();
+            rec.n_info = 2;
+            rec.shared.extend_from_slice(&[0x11, 1]);
+            encoding::enc_size(&mut rec.shared, len, 7);
+            rec.shared.resize(rec.shared.len() + len, b'X');
+            rec.shared.extend_from_slice(&[0x11, 1, 0x17, b'Y']);
+            check_record(Some(&h), &mut rec).unwrap();
+
+            for cut in [1, 4, 5] {
+                let mut short = short_record();
+                short.n_info = 2;
+                short.shared = rec.shared[..rec.shared.len() - cut].to_vec();
+                let (status, _) = log::capture(|| check_record(Some(&h), &mut short));
+                assert_eq!(status, Err(RecordError::empty()));
+            }
+        }
+        let mut truncated = short_record();
+        truncated.indiv.pop();
+        let (status, _) = log::capture(|| check_record(Some(&h), &mut truncated));
+        assert_eq!(status, Err(RecordError::empty()));
+    }
 
     #[test]
     fn packed_records_round_trip() {
