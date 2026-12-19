@@ -21,7 +21,7 @@ def memory_tool():
         return [], None, 1
     if sys.platform == "darwin":
         return [path, "-l"], rb"(\d+)\s+maximum resident set size", 1
-    version = subprocess.run([path, "--version"], capture_output=True)
+    version = subprocess.run([path, "--version"], capture_output=True, check=False)
     if b"GNU" in version.stdout + version.stderr:
         return [path, "-f", r"\nbench_rss=%M"], rb"bench_rss=(\d+)", 1024
     return [], None, 1

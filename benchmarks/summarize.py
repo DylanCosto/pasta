@@ -10,7 +10,6 @@ from statistics import median
 
 from measure import mad, regression
 
-
 COLUMNS = [
     "suite", "case", "method", "rounds", "median_wall_s", "mad_wall_s",
     "median_cpu_s", "rss_bytes", "first_output_s", "input_bytes", "output_bytes",

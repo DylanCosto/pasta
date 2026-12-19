@@ -53,7 +53,8 @@ class TestSummary(unittest.TestCase):
     def test_summary_keeps_verification_separate(self):
         from summarize import summarize
         rows = [
-            dict(method=m, round=i, case="read", wall_s=v, cpu_s=i, output_bytes=42, sha256="ok")
+            {"method": m, "round": i, "case": "read", "wall_s": v, "cpu_s": i,
+             "output_bytes": 42, "sha256": "ok"}
             for m, values in [("pasta", [150, 1, 3]), ("before", [200, 4, 4])]
             for i, v in enumerate(values)
         ]
@@ -71,7 +72,7 @@ class TestSummary(unittest.TestCase):
 
     def test_write_and_verification_only(self):
         from summarize import summarize
-        rows = [dict(method="pasta", level=5, round=0, input_bytes=8, output_bytes=12)]
+        rows = [{"method": "pasta", "level": 5, "round": 0, "input_bytes": 8, "output_bytes": 12}]
         result = next(summarize(rows, "compression"))
         self.assertEqual(result["output_bytes"], 12)
         self.assertIsNone(result["median_wall_s"])
