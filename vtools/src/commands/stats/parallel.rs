@@ -32,7 +32,7 @@ use super::{
     process, read_error,
 };
 use crate::{
-    pipeline::{LastLineCr, next_line, read_vcf_batch},
+    pipeline::{LastLineCr, next_line},
     workers::{self, ReportPanic},
 };
 
@@ -430,7 +430,6 @@ impl Driver<'_, '_> {
         let mut version = header_version(self.reader.header());
         let mut spare_records: Vec<Vec<Record>> = Vec::new();
         let mut spare_bufs: Vec<Vec<u8>> = Vec::new();
-        let mut carry = Vec::new();
         // The messages of reading each record of the batches not yet replayed.
         let mut read_messages: BTreeMap<u64, Vec<(usize, Vec<Message>)>> = BTreeMap::new();
         let mut window = Window::new(self.threads * 2);
@@ -470,12 +469,14 @@ impl Driver<'_, '_> {
                     buf.clear();
                     match format {
                         InputFormat::Vcf => {
-                            match read_vcf_batch(self.reader, &mut carry, &mut buf) {
+                            match self
+                                .reader
+                                .reader_mut()
+                                .read_vcf_batch(&mut buf, BATCH_BYTES)
+                            {
                                 Ok(more) => eof = !more,
                                 Err(_) => {
                                     // Whole lines read before the error are still collected.
-                                    let keep = memchr::memrchr(b'\n', &buf).map_or(0, |i| i + 1);
-                                    buf.truncate(keep);
                                     read_err = Some(read_error(&SyncedError::BcfRead));
                                     eof = true;
                                 }

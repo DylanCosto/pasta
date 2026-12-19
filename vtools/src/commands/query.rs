@@ -203,7 +203,7 @@ pub struct Args {
     #[arg(long = "verbosity", value_name = "INT", allow_hyphen_values = true)]
     verbosity: Option<String>,
 
-    /// Use multithreading with INT worker threads for decompression [0] (a vtools extension).
+    /// Use INT workers for decompression and eligible site queries [0] (a vtools extension).
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -380,6 +380,7 @@ pub fn run(mut args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
 
     let selection = selection(&args, matches)?;
     let query = Query {
+        threads: selection.threads,
         format_str: &format_str,
         filter_expr,
         samples,
@@ -523,6 +524,7 @@ fn open_inputs(
 
 /// The per-input settings of a query.
 struct Query<'a> {
+    threads: usize,
     format_str: &'a str,
     filter_expr: Option<(&'a str, FilterLogic)>,
     samples: Option<(&'a str, ListSource)>,
@@ -647,6 +649,23 @@ impl Query<'_> {
             conv.header_line(reader.header(), &mut str);
             self.write(out, &str)?;
         }
+        // Only independent site fields can bypass the general converter.
+        // Keep the synced reader for multiple files, regions and targets.
+        let projection = conv.site_format();
+        if self.threads > 0
+            && self.samples.is_none()
+            && filter.is_none()
+            && let Some(format) = projection.as_ref()
+            && let Some(input) = reader.batch_input()
+            && crate::pipeline::stream_query(input, self.threads, format.clone(), |data| {
+                self.write(out, data)
+            })? == crate::pipeline::Streamed::Done
+        {
+            if let Some(e) = reader.take_pending_error() {
+                bail!("Error: {e}");
+            }
+            return Ok(());
+        }
         let scope =
             if conv.max_unpack().contains(Unpack::FMT) || filter_unpack.contains(Unpack::FMT) {
                 Scope::Samples
@@ -677,12 +696,17 @@ impl Query<'_> {
                     continue;
                 }
             }
-            conv.line(
-                header,
-                &mut rec,
-                have_mask.then_some(&smpl_pass[..]),
-                &mut str,
-            )?;
+            if let Some(format) = &projection {
+                str.clear();
+                format.append(header, &mut rec, &mut str);
+            } else {
+                conv.line(
+                    header,
+                    &mut rec,
+                    have_mask.then_some(&smpl_pass[..]),
+                    &mut str,
+                )?;
+            }
             if !str.is_empty() {
                 self.write(out, &str)?;
             }

@@ -8,6 +8,9 @@
 
 mod hap;
 mod kfunc;
+mod site;
+
+pub(crate) use site::SiteFormat;
 mod variantkey;
 
 use std::io::Write;
@@ -1144,26 +1147,21 @@ fn process(
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
     match f.kind {
-        Kind::Chrom => out.extend_from_slice(rec.chrom_safe(header)),
-        Kind::Pos => push_int(out, rec.pos() + 1),
-        Kind::Pos0 => push_int(out, rec.pos()),
-        Kind::End => push_int(out, rec.pos() + rec.rlen()),
-        Kind::End0 => push_int(out, rec.pos() + rec.rlen() - 1),
-        Kind::Id => out.extend_from_slice(rec.id()),
-        Kind::Ref => out.extend_from_slice(allele0(rec)),
-        Kind::Alt => process_alt(f, rec, out),
-        Kind::FirstAlt => {
-            if rec.allele_count() <= 1 {
-                out.push(b'.');
-            } else {
-                out.extend_from_slice(rec.allele(1));
-            }
+        Kind::Chrom
+        | Kind::Pos
+        | Kind::Pos0
+        | Kind::End
+        | Kind::End0
+        | Kind::Id
+        | Kind::Ref
+        | Kind::Alt
+        | Kind::FirstAlt
+        | Kind::Qual
+        | Kind::Filter => {
+            site::Column::new(f)
+                .expect("a fixed column")
+                .write(header, rec, out);
         }
-        Kind::Qual => match rec.qual() {
-            None => out.push(b'.'),
-            Some(q) => push_double(out, f64::from(q)),
-        },
-        Kind::Filter => process_filter(header, rec, out),
         Kind::Info => process_info(f, header, rec, out)?,
         Kind::Format => {
             if f.key.is_some() {
@@ -1370,14 +1368,14 @@ fn acgt2int(c: u8) -> i32 {
     }
 }
 
-fn process_alt(f: &Field, rec: &Record, out: &mut Vec<u8>) {
+fn process_alt(subscript: i32, rec: &Record, out: &mut Vec<u8>) {
     let n = rec.allele_count();
     if n <= 1 {
         out.push(b'.');
         return;
     }
-    if f.subscript >= 0 {
-        let i = f.subscript as usize + 1;
+    if subscript >= 0 {
+        let i = subscript as usize + 1;
         if n > i {
             out.extend_from_slice(rec.allele(i));
         } else {

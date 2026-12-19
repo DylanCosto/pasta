@@ -122,6 +122,23 @@ impl Inputs {
         }
     }
 
+    /// A single input for parallel batches before the first call to `next_record_boxed`.
+    pub(super) fn batch_input(&mut self) -> Option<&mut SyncedReader> {
+        let [lane] = self.lanes.as_mut_slice() else {
+            return None;
+        };
+        // For very wide VCF rows, let the streaming reader discard
+        // the tail after QUAL instead of copying thousands of samples
+        // into worker buffers. BGZF decompression is still parallel.
+        if lane.vcf
+            && self.max_unpack == Unpack::STR
+            && lane.reader.header().samples().len() >= 2048
+        {
+            return None;
+        }
+        lane.reader.is_plain_stream().then_some(&mut lane.reader)
+    }
+
     /// Returns the first input's header.
     pub fn header(&self) -> &Header {
         self.lanes[0].reader.header()
