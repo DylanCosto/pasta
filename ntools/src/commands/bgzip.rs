@@ -33,7 +33,7 @@ use crate::{
     output,
 };
 
-/// Arguments, parsed as HTSlib's `bgzip` parses them (see [`parse`]).
+// Arguments, parsed as HTSlib's `bgzip` parses them (see [`parse`]).
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Options and files, as for `bgzip`.

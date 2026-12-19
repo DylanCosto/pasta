@@ -60,6 +60,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 enum Command {
     /// Convert, filter, count, and query SAM/BAM/CRAM.
     View(Box<commands::view::Args>),
@@ -307,14 +308,22 @@ fn allow_negative_values(cli: clap::Command) -> clap::Command {
 fn main() -> ExitCode {
     let args = expand_output_format(std::env::args_os());
 
-    // Only bare commands can print usage before parsing. For an ordinary
-    // invocation clap builds just the selected subcommand as it parses it.
-    let mut parser = allow_negative_values(Cli::command());
+    // Build only the chosen command before inspecting its deferred
+    // arguments. Bare commands use the complete tree for usage text.
+    let mut parser = Cli::command();
     if args.len() == 2 {
         parser.build();
-        if let Some(status) = print_usage(&parser, &args, None) {
-            return status;
-        }
+    } else if let Some(command) = args
+        .get(1)
+        .and_then(|name| parser.find_subcommand_mut(name))
+    {
+        command.build();
+    }
+    let mut parser = allow_negative_values(parser);
+    if args.len() == 2
+        && let Some(status) = print_usage(&parser, &args, None)
+    {
+        return status;
     }
 
     let matches = parser
@@ -486,6 +495,21 @@ mod tests {
     #[test]
     fn test_cli() {
         allow_negative_values(Cli::command()).debug_assert();
+    }
+
+    #[test]
+    fn building_flattened_options_preserves_the_command_summaries() {
+        let mut parser = Cli::command();
+        let summaries = parser
+            .get_subcommands()
+            .filter_map(|cmd| Some((cmd.get_name().to_owned(), cmd.get_about()?.to_string())))
+            .collect::<Vec<_>>();
+        assert!(summaries.iter().any(|(name, _)| name == "view"));
+        parser.build();
+        for (name, before) in summaries {
+            let cmd = parser.find_subcommand(&name).unwrap();
+            assert_eq!(cmd.get_about().unwrap().to_string(), before, "{name}");
+        }
     }
 
     #[test]

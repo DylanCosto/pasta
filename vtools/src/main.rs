@@ -77,6 +77,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 enum Command {
     /// Convert, subset, and filter VCF/BCF files.
     View(Box<commands::view::Args>),

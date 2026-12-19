@@ -18,8 +18,10 @@ use crate::{
     output::{OutputFormat, split_index_path},
 };
 
-/// `--verbosity`, HTSlib's logging level. It changes only diagnostics, so it is accepted and
-/// ignored.
+// Keep descriptions on the individual flags. When clap flattens an Args
+// type into a deferred command, a struct doc comment replaces its summary.
+// `--verbosity`, HTSlib's logging level. It changes only diagnostics, so it is accepted and
+// ignored.
 #[derive(Debug, clap::Args)]
 pub struct Verbosity {
     /// Ignored (HTSlib's logging level).
@@ -27,8 +29,8 @@ pub struct Verbosity {
     verbosity: Option<i32>,
 }
 
-/// `--write-index` for commands that, like their samtools counterparts, write no output to
-/// index: samtools accepts and ignores it.
+// `--write-index` for commands that, like their samtools counterparts, write no output to
+// index: samtools accepts and ignores it.
 #[derive(Debug, clap::Args)]
 pub struct IgnoredWriteIndex {
     /// Ignored, as in samtools: there is no alignment output to index.
@@ -36,7 +38,7 @@ pub struct IgnoredWriteIndex {
     write_index: bool,
 }
 
-/// `--input-fmt-option OPT[=VAL]`, HTSlib's input format options.
+// `--input-fmt-option OPT[=VAL]`, HTSlib's input format options.
 #[derive(Debug, Default, clap::Args)]
 pub struct InputFormatOptions {
     /// Input format option: `decode_md=0` keeps CRAM MD/NM tags as stored, `reference=FILE` is
@@ -140,7 +142,7 @@ impl InputOption {
     }
 }
 
-/// `--output-fmt-option OPT[=VAL]`, HTSlib's output format options.
+// `--output-fmt-option OPT[=VAL]`, HTSlib's output format options.
 #[derive(Debug, Default, clap::Args)]
 pub struct OutputFormatOptions {
     /// Output format option: `level=N` (compression level); for CRAM, also `version=3.0|3.1`,
