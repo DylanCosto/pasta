@@ -81,7 +81,7 @@ pub(super) fn parse_format<H: HeaderAccess>(
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let fmt = &mut scratch.fmt;
-        let n_fmt = dict2(h, s, v, p, fmt)?;
+        let n_fmt = dict2(h, s, v, p, q, fmt)?;
         let fmt = &mut fmt[..n_fmt];
         if let [gt] = &*fmt
             && gt.is_gt
@@ -90,6 +90,14 @@ pub(super) fn parse_format<H: HeaderAccess>(
             && diploid_gt_only(&s[q + 1..end], nsamples, gt.key, v)
         {
             return Ok(());
+        }
+        if nsamples == 1 && h.get().keep_samples.is_none() && fmt.len() > 1 {
+            let start = v.indiv.len();
+            if single_integer_sample(&s[q + 1..end], fmt, &mut v.indiv) {
+                v.n_sample = 1;
+                return Ok(());
+            }
+            v.indiv.truncate(start);
         }
         max3(h, s, end, v, q, fmt)?;
         alloc4(h, v, fmt)?;
@@ -119,6 +127,75 @@ fn diploid_gt_only(samples: &[u8], nsamples: usize, key: i32, v: &mut Record) ->
     true
 }
 
+/// With only one sample a field's width is known as soon as it has
+/// been read. Encode short integer vectors and diploid calls directly
+/// without measuring every field first. The caller discards the result
+/// on any mismatch, leaving all diagnostics to the general parser.
+fn single_integer_sample(sample: &[u8], fields: &[FmtAux], dst: &mut Vec<u8>) -> bool {
+    let mut seen = 0u128;
+    let mut pos = 0;
+    for (i, f) in fields.iter().enumerate() {
+        // Distinct small keys need neither a duplicate check afterwards
+        // nor a wider integer for the key. Larger IDs take the usual path.
+        if !(0..128).contains(&f.key) || seen & (1 << f.key) != 0 {
+            return false;
+        }
+        seen |= 1 << f.key;
+        if i > 0 {
+            if sample.get(pos) != Some(&b':') {
+                return false;
+            }
+            pos += 1;
+        }
+        enc_int1(dst, f.key);
+        if f.is_gt && f.htype() == 3 {
+            let Some(gt) = sample[pos..].get(..3) else {
+                return false;
+            };
+            let mut pair = [0; 2];
+            if !super::diploid::parse(gt, &mut pair) {
+                return false;
+            }
+            enc_size(dst, 2, BcfType::Int8 as u8);
+            dst.extend_from_slice(&pair);
+            pos += 3;
+        } else if !f.is_gt && f.htype() == 1 {
+            let mut values = [0; 8];
+            let mut n = 0;
+            loop {
+                let Some(value) = values.get_mut(n) else {
+                    return false;
+                };
+                let Some(&byte) = sample.get(pos) else {
+                    return false;
+                };
+                if byte == b'.' {
+                    *value = INT32_MISSING;
+                    pos += 1;
+                } else if byte.is_ascii_digit() {
+                    let (v, end, overflow) = number::str2int(sample, pos, 64);
+                    if overflow || v > i64::from(MAX_INT32) {
+                        return false;
+                    }
+                    *value = v as i32;
+                    pos = end;
+                } else {
+                    return false;
+                }
+                n += 1;
+                if sample.get(pos) != Some(&b',') {
+                    break;
+                }
+                pos += 1;
+            }
+            enc_vint(dst, &values[..n], None);
+        } else {
+            return false;
+        }
+    }
+    pos == sample.len()
+}
+
 /// Looks up the FORMAT keys, defining missing ones (HTSlib's `vcf_parse_format_dict2`).
 /// Returns the number of fields.
 fn dict2<H: HeaderAccess>(
@@ -126,12 +203,13 @@ fn dict2<H: HeaderAccess>(
     s: &mut [u8],
     v: &mut Record,
     p: usize,
+    end: usize,
     fmt: &mut Vec<FmtAux>,
 ) -> Result<usize, ParseError> {
     let mut j = 0usize;
     let mut t = p;
     loop {
-        let e = t + memchr::memchr2(b':', 0, &s[t..]).unwrap_or(s.len() - t);
+        let e = t + s[t..end].iter().position(|&b| b == b':').unwrap_or(end - t);
         let last = s[e] == 0;
         if j >= MAX_N_FMT {
             v.errcode |= RecordError::LIMITS;

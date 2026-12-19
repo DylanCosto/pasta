@@ -181,8 +181,8 @@ fn parse_fields<H: HeaderAccess>(
     };
 
     // CHROM
-    let (p, _) = tok.next(s).ok_or(ParseError::Invalid)?;
-    let chrom = cstr(s, p);
+    let (p, q) = tok.next(s).ok_or(ParseError::Invalid)?;
+    let chrom = &s[p..q];
     v.rid = match cached_contig(h.get(), chrom) {
         Some(id) => id as i32,
         None => {
@@ -395,8 +395,12 @@ fn parse_filter<H: HeaderAccess>(
     p: usize,
     q: usize,
 ) -> Result<(), ParseError> {
-    if q > 0 && s[q - 1] == b';' {
-        s[q - 1] = 0;
+    // Tokens already found the field boundary. A trailing semicolon
+    // is ignored, including when it is the entire field.
+    let q = trim_semicolon(s, p, q);
+    if &s[p..q] == b"PASS" && h.get().id_name(0) == Some(b"PASS") {
+        enc_int1(&mut v.shared, 0);
+        return Ok(());
     }
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
@@ -404,7 +408,7 @@ fn parse_filter<H: HeaderAccess>(
         flt.clear();
         let mut t = p;
         loop {
-            let end = t + memchr::memchr2(b';', 0, &s[t..]).unwrap_or(s.len() - t);
+            let end = t + memchr::memchr(b';', &s[t..q]).unwrap_or(q - t);
             let last = s[end] == 0;
             s[end] = 0;
             let name = &s[t..end];
@@ -429,6 +433,15 @@ fn parse_filter<H: HeaderAccess>(
     })
 }
 
+fn trim_semicolon(s: &mut [u8], start: usize, end: usize) -> usize {
+    if end > start && s[end - 1] == b';' {
+        s[end - 1] = 0;
+        end - 1
+    } else {
+        end
+    }
+}
+
 static EXTREME_INT_WARNED: AtomicBool = AtomicBool::new(false);
 static NEGATIVE_RLEN_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -440,13 +453,11 @@ fn parse_info<H: HeaderAccess>(
     q: usize,
 ) -> Result<(), ParseError> {
     v.n_info = 0;
-    if q > 0 && s[q - 1] == b';' {
-        s[q - 1] = 0;
-    }
+    let q = trim_semicolon(s, p, q);
     let mut key = p;
     let mut r = p;
     loop {
-        r += memchr::memchr3(b';', b'=', 0, &s[r..]).unwrap_or(s.len() - r);
+        r += memchr::memchr2(b';', b'=', &s[r..q]).unwrap_or(q - r);
         if v.n_info == u32::from(u16::MAX) {
             log::error(
                 "vcf_parse_info",
@@ -460,7 +471,7 @@ fn parse_info<H: HeaderAccess>(
         s[r] = 0;
         let (val, end) = if c == b'=' {
             let vstart = r + 1;
-            let e = vstart + memchr::memchr2(b';', 0, &s[vstart..]).unwrap_or(s.len() - vstart);
+            let e = vstart + memchr::memchr(b';', &s[vstart..q]).unwrap_or(q - vstart);
             c = s[e];
             s[e] = 0;
             (Some(vstart), e)

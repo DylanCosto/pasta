@@ -241,3 +241,89 @@ fn cohort_calls_match_the_general_parser_and_round_trip() {
         }
     }
 }
+
+#[test]
+fn single_sample_integer_fields_match_the_general_parser() {
+    use pasta::variant::readlist::ListSource;
+    let header_text = b"##fileformat=VCFv4.4\n##contig=<ID=1>\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+        ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Depths\">\n\
+        ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
+        ##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"Fraction\">\n\
+        ##FORMAT=<ID=T,Number=1,Type=String,Description=\"Text\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n";
+    let mut header = Header::parse(header_text).expect("header");
+    let mut general = header.clone();
+    general
+        .set_samples(Some(b"S"), ListSource::Inline)
+        .expect("samples");
+    let mut rows = Vec::new();
+    for dp in [
+        ".",
+        "0",
+        "01",
+        "127",
+        "128",
+        "32767",
+        "32768",
+        "2147483647",
+        "-10",
+        "+1",
+    ] {
+        for gt in ["0/1", ".|.", "9|9", "0/.", "1", "10/2", "0/1/2", "|1/2"] {
+            rows.push(format!("GT:DP:AD:GQ\t{gt}:{dp}:.,0,12,128:99"));
+        }
+    }
+    rows.extend(
+        [
+            "DP:AD\t0:1,2,3,4,5,6,7,8",
+            "DP:AD\t0:1,2,3,4,5,6,7,8,9",
+            "GT:DP:AD\t1/0:12",
+            "GT:DP:DP\t1/0:12:21",
+            "GT:DP:AF\t0/1:6:0.75",
+            "GT:DP:T\t0|0:.:text",
+            "DP:AD\t2000:0,2147483647,.",
+            "DP:AD\t2147483648:.,0",
+            "DP:AD\t1:.",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    for row in rows {
+        let line = format!("1\t1\t.\tA\tC\t.\tPASS\t.\t{row}");
+        let actual = parse_all(&mut header, &[&line]).remove(0);
+        let expected = parse_all(&mut general, &[&line]).remove(0);
+        assert_eq!(actual.indiv_bytes(), expected.indiv_bytes(), "{line}");
+        assert_eq!(actual.sample_count(), expected.sample_count(), "{line}");
+        assert_eq!(actual.errors(), expected.errors(), "{line}");
+    }
+}
+
+#[test]
+fn bounded_field_scans_stop_at_the_first_terminator() {
+    let header_text = b"##fileformat=VCFv4.4\n##contig=<ID=1>\n\
+        ##FILTER=<ID=Low,Description=\"Low\">\n\
+        ##INFO=<ID=X,Number=1,Type=Integer,Description=\"Value\">\n\
+        ##INFO=<ID=Y,Number=0,Type=Flag,Description=\"Flag\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let mut header = Header::parse(header_text).expect("header");
+    for (filter, info, expected_filter, expected_info) in [
+        ("PASS;", "X=3;;Y;", "PASS", "X=3;Y"),
+        ("Low;PASS;", "Y;X=3", "Low;PASS", "Y;X=3"),
+        ("PASS", ";", "PASS", "."),
+        ("PASS", ";;", "PASS", "."),
+        ("PASS", "X=3\0;Y", "PASS", "X=3"),
+        ("PASS", "X=3;\0Y", "PASS", "X=3"),
+    ] {
+        let prefix = "1\t1\t.\tA\tC\t.\t";
+        let line = format!("{prefix}{filter}\t{info}");
+        let rec = parse_all(&mut header, &[&line]).remove(0);
+        let mut out = Vec::new();
+        vcf::format_record(&header, &rec, &mut out).expect("format record");
+        assert_eq!(
+            out,
+            format!("{prefix}{expected_filter}\t{expected_info}\n").as_bytes()
+        );
+    }
+}
