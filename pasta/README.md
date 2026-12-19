@@ -22,6 +22,37 @@ Add [pasta-hts](https://crates.io/crates/pasta-hts) to `Cargo.toml` and import i
 pasta = { package = "pasta-hts", version = "0.10.0" }
 ```
 
+## Choosing a scan
+
+The APIs below are in the source checkout, pending release. Run the
+[scan example](examples/scan.rs) from the workspace root.
+
+```sh
+cargo run --release -p pasta-hts --example scan -- bam sample.bam
+cargo run --release -p pasta-hts --example scan -- cram sample.cram
+cargo run --release -p pasta-hts --example scan -- sites cohort.vcf.gz
+cargo run --release -p pasta-hts --example scan -- gt cohort.bcf
+```
+
+| To compute | Use | What the reader does |
+|---|---|---|
+| A FLAG or MAPQ count on BAM | `bam::io::Reader::for_each_record` | Borrows a `RecordRef` from the input buffer and reuses scratch space for records that cross a buffer boundary. |
+| The same count on CRAM | `set_required_fields(Fields::FLAGS \| Fields::MAPPING_QUALITY)`, then `for_each_record` | Decodes the requested fields and their dependencies. Use `set_required_tags` for a tag subset. |
+| A summary per CRAM container | `fold_records` | Decodes containers on workers and merges the results in file order. Put ordered output in the merge callback. Use `for_each_slice` to work on borrowed batches serially. |
+| Site positions and alleles in VCF or BCF | `variant::io::Reader::for_each_record` with `Unpack::STR` | Stops parsing VCF after QUAL. BCF still reads and checks both blocks. |
+| Genotypes or a single FORMAT field | `Unpack::empty()` with `get_genotypes` or `format_column` | Parses complete rows. Reuse a `Vec<i32>` for widened GT values or borrow the encoded column, including its per-sample padding. |
+| SAM output from BAM or CRAM | `append_sam_record` on a complete record | Appends a newline-terminated record to a reusable byte buffer. Configure the CRAM reference repository when needed. |
+
+A VCF projection skips validation of the omitted columns. Use `Unpack::ALL`
+for a complete decode, particularly if overlap depends on INFO/END, SVLEN
+or FORMAT/LEN. A CRAM projection can leave other fields at their defaults.
+Request all the fields you intend to read or write before decoding.
+
+A record borrow lasts for the callback. Copy the values you retain, or use
+the owned iterator for whole records. To stop early, use `for_each_record_while`.
+BAM and variant scans resume at the next record. CRAM resumes at the next
+container, skipping the rest of the one already read.
+
 ## Performance
 
 Against noodles 0.119.0 (noodles-bam 0.98, -cram 0.102, -vcf 0.96, -bcf 0.94, -bgzf 0.52) on a
