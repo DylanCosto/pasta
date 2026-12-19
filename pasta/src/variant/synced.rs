@@ -1467,6 +1467,25 @@ impl std::fmt::Debug for SyncedReader {
     }
 }
 
+/// The FILTER test for a sequential stream of complete VCF or BCF records.
+///
+/// A reader resolves FILTER IDs in the original header once. Keeping that set
+/// fixed also preserves the behavior for labels first defined later in the file.
+#[derive(Clone, Debug)]
+pub struct StreamFilter {
+    ids: Option<Vec<i32>>,
+}
+
+impl StreamFilter {
+    /// Returns whether a complete record passes the reader's FILTER selection.
+    /// Apply this before grouping records at the same position.
+    pub fn matches(&self, record: &mut Record) -> bool {
+        self.ids
+            .as_deref()
+            .is_none_or(|ids| record.has_filter_in(ids))
+    }
+}
+
 impl SyncedReader {
     /// Opens an input and reads its header (HTSlib's `bcf_sr_add_reader`). With regions, the
     /// input must be BGZF-compressed and indexed (`FILE##idx##INDEX` names the index).
@@ -1529,6 +1548,19 @@ impl SyncedReader {
     #[must_use]
     pub fn is_plain_stream(&self) -> bool {
         self.inner.is_plain_stream(0)
+    }
+
+    /// Returns the FILTER selection when all input records can be read sequentially.
+    ///
+    /// For callers reading batches from [`Self::reader_mut`] before consuming any
+    /// records. Returns `None` for indexed regions or targets, which need the
+    /// synced reader's traversal. Without a FILTER restriction, every record passes.
+    #[must_use]
+    pub fn stream_filter(&self) -> Option<StreamFilter> {
+        let r = &self.inner.readers[0];
+        (matches!(r.access, Access::Stream) && self.inner.targets.is_none()).then(|| StreamFilter {
+            ids: r.filter_ids.clone(),
+        })
     }
 
     /// Takes the error to report after reading everything (a missing BGZF EOF marker, which

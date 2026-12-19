@@ -143,7 +143,7 @@ impl Subsetter {
         hdr: &Header,
         hsub: Option<&Header>,
         line: &mut Record,
-        filter: &mut Option<(Box<dyn RecordFilter + Send>, FilterLogic)>,
+        filter: &mut Option<(crate::filter::Filter, FilterLogic)>,
     ) -> anyhow::Result<bool> {
         let n_allele = line.allele_count() as i64;
         if self.min_alleles != 0 && n_allele < self.min_alleles {

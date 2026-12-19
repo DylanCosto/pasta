@@ -173,6 +173,48 @@ impl Filter {
         parse::compile(header, expr, ErrorMode::Exit)
     }
 
+    /// A numeric expression that can be evaluated independently on each record.
+    /// Check the compiled tokens so sample files, regexes, external values, and
+    /// functions with cross-record state stay with the serial evaluator.
+    pub(crate) fn is_record_local_numeric(&self) -> bool {
+        use token::{Op, Setter};
+
+        !self.expr.contains('@')
+            && self.tokens.iter().all(|t| {
+                t.comparator.is_none()
+                    && t.iext == 0
+                    && !t.is_str
+                    && match t.op {
+                        Op::Val => {
+                            t.is_constant
+                                || matches!(
+                                    t.setter,
+                                    Some(
+                                        Setter::Qual
+                                            | Setter::Pos
+                                            | Setter::NAlt
+                                            | Setter::Info
+                                            | Setter::InfoFlag
+                                            | Setter::FormatInt
+                                            | Setter::FormatFloat
+                                    )
+                                ) && t.idx != -3
+                        }
+                        Op::Le
+                        | Op::Lt
+                        | Op::Eq
+                        | Op::Bt
+                        | Op::Be
+                        | Op::Ne
+                        | Op::And
+                        | Op::Or
+                        | Op::AndVec
+                        | Op::OrVec => true,
+                        _ => false,
+                    }
+            })
+    }
+
     /// Compiles an expression, recording unknown tags and unparseable expressions in
     /// [`Self::status`] instead of failing (bcftools' `filter_parse`).
     ///

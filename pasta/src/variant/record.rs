@@ -898,6 +898,10 @@ impl Record {
         let shared = &self.shared;
         let mut p = self.encoded_filter_offset();
         let mut n = 0;
+        // A VCF projection ending at STR has no encoded FILTER field.
+        if p >= shared.len() {
+            return false;
+        }
         if shared[p] >> 4 != 0 {
             let (len, ty, used) = encoding::dec_size(&shared[p..]);
             p += used;

@@ -940,7 +940,7 @@ fn write_records(
     sub.sample_subset = !sample_names.is_empty();
 
     let mut filter = match filter_expr {
-        Some((expr, logic)) => Some((filter::init(header, expr)?, logic)),
+        Some((expr, logic)) => Some((filter::Filter::init(header, expr)?, logic)),
         None => None,
     };
 
@@ -971,9 +971,22 @@ fn write_records(
     let hsub_ref = hsub.as_ref();
     let hnull_ref = hnull.as_ref();
     let subset_mode = hnull.is_some() || hsub.is_some();
-    let plain = filter.is_none() && !sub.is_active() && reader.is_plain_stream() && !subset_mode;
-    let streamed = if plain && threads > 0 {
-        pipeline::stream(reader, writer, threads)
+    let streamed = if threads > 0
+        && !sub.is_active()
+        && !subset_mode
+        && filter
+            .as_ref()
+            .is_none_or(|(f, _)| f.is_record_local_numeric())
+        && let Some(stream_filter) = reader.stream_filter()
+    {
+        pipeline::stream(
+            reader,
+            writer,
+            threads,
+            stream_filter,
+            filter_expr,
+            &mut filter,
+        )
     } else {
         Ok(pipeline::Streamed::NoThreads)
     };
@@ -1038,7 +1051,7 @@ fn serial(
     reader: &mut SyncedReader,
     writer: &mut Writer,
     sub: &mut Subsetter,
-    filter: &mut Option<(Box<dyn filter::RecordFilter + Send>, FilterLogic)>,
+    filter: &mut Option<(filter::Filter, FilterLogic)>,
     hsub: Option<&Header>,
     hnull: Option<&Header>,
 ) -> Result<(), ViewError> {
