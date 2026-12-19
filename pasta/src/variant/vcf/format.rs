@@ -756,6 +756,14 @@ fn format_samples_with(
     if descs.len() == 1 && gt_i == Some(0) {
         let f = descs[0];
         let data = data_of(&f);
+        if n_sample >= 16 && f.ty == 1 && f.n == 2 && data.len() == 2 * n_sample {
+            let offset = s.len();
+            s.resize(offset + 4 * n_sample, 0);
+            if super::diploid::format(data, &mut s[offset..], version) {
+                return Ok(());
+            }
+            s.truncate(offset);
+        }
         for j in 0..n_sample {
             s.push(b'\t');
             format_gt(s, version, f.ty, f.n, &data[j * f.size..]).inspect_err(|_| gt_error(0))?;

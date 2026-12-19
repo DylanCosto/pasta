@@ -149,7 +149,7 @@ fn diploid_gt_only_lines_encode_like_the_general_parser() {
         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n";
     let mut header = Header::parse(header_text.as_bytes()).expect("the header parses");
-    // The first line takes the one-pass path; the others fall back to the general steps.
+    // The first two use the fixed-width path. The rest need the general parser.
     let lines = [
         "1\t1\t.\tA\tC\t.\t.\t.\tGT\t0|1\t1/0\t9|9",
         "1\t2\t.\tA\tC\t.\t.\t.\tGT\t0|1\t./.\t9|9",
@@ -177,4 +177,67 @@ fn diploid_gt_only_lines_encode_like_the_general_parser() {
     let mut buf = lines[4].as_bytes().to_vec();
     let (result, _) = log::capture(|| vcf::parse(&mut header, &mut buf, &mut rec));
     assert!(result.is_err());
+}
+
+#[test]
+fn cohort_calls_match_the_general_parser_and_round_trip() {
+    use pasta::variant::readlist::ListSource;
+
+    let mut calls = Vec::new();
+    for a in "0123456789.".chars() {
+        for b in "0123456789.".chars() {
+            for sep in ['/', '|'] {
+                calls.push(format!("{a}{sep}{b}"));
+            }
+        }
+    }
+    for n in [1, 15, 16, 31, 32, 33, 65, calls.len()] {
+        let names = (0..n).map(|i| format!("S{i}")).collect::<Vec<_>>();
+        for version in ["4.2", "4.4"] {
+            let text = format!(
+                "##fileformat=VCFv{version}\n##contig=<ID=1>\n\
+                ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{}\n",
+                names.join("\t")
+            );
+            let mut header = Header::parse(text.as_bytes()).expect("header");
+            // An explicit selection of all samples forces the general parser.
+            let mut selected = header.clone();
+            assert_eq!(
+                selected
+                    .set_samples(Some(names.join(",").as_bytes()), ListSource::Inline)
+                    .expect("samples"),
+                0
+            );
+            let mut genotypes = calls[..n].to_vec();
+            for last in [
+                None,
+                Some("10|1"),
+                Some("."),
+                Some("1"),
+                Some("0/1/2"),
+                Some("|0/1"),
+                Some("/1|1"),
+            ] {
+                if let Some(last) = last {
+                    if version == "4.2" && (last.starts_with('|') || last.starts_with('/')) {
+                        continue;
+                    }
+                    genotypes[n - 1] = last.to_string();
+                }
+                let line = format!("1\t1\t.\tA\tC\t.\t.\t.\tGT\t{}", genotypes.join("\t"));
+                let mut rec = parse_all(&mut header, &[&line]).remove(0);
+                let general = parse_all(&mut selected, &[&line]).remove(0);
+                assert_eq!(rec.indiv_bytes(), general.indiv_bytes(), "{line}");
+                for unpack in [false, true] {
+                    if unpack {
+                        rec.unpack(Unpack::ALL);
+                    }
+                    let mut out = Vec::new();
+                    vcf::format_record(&header, &rec, &mut out).expect("format");
+                    assert_eq!(String::from_utf8_lossy(&out), format!("{line}\n"));
+                }
+            }
+        }
+    }
 }

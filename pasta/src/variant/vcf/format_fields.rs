@@ -99,32 +99,21 @@ pub(super) fn parse_format<H: HeaderAccess>(
     })
 }
 
-/// The common case of a FORMAT of only GT whose samples are all unprefixed diploid genotypes of
-/// single digits (`0|1`, `1/0`): encodes the sample block in one pass, exactly as the general
-/// steps (`max3` to `gt6`) would, as two int8 values per sample. Returns `false`, leaving the
-/// record as it was, for anything else.
+/// A GT-only row of unprefixed diploid calls. Leave the record unchanged
+/// and let the general parser handle every other layout.
 fn diploid_gt_only(samples: &[u8], nsamples: usize, key: i32, v: &mut Record) -> bool {
-    // "a|b" per sample with a tab between samples; `alloc4`'s memory limit.
-    if samples.len() + 1 != 4 * nsamples || 8 * nsamples as u64 > i32::MAX as u64 {
+    // Three bytes per genotype, plus intervening tabs. Respect `alloc4`'s memory limit.
+    if 8 * nsamples as u64 > i32::MAX as u64 || samples.len() + 1 != 4 * nsamples {
         return false;
     }
     let start = v.indiv.len();
     enc_int1(&mut v.indiv, key);
     enc_size(&mut v.indiv, 2, BcfType::Int8 as u8);
-    v.indiv.reserve(2 * nsamples);
-    for gt in samples.chunks(4) {
-        let (a, sep, b) = (gt[0], gt[1], gt[2]);
-        let phased = u8::from(sep == b'|');
-        if !(a.is_ascii_digit()
-            && b.is_ascii_digit()
-            && (phased == 1 || sep == b'/')
-            && gt.get(3).is_none_or(|&c| c == b'\t'))
-        {
-            v.indiv.truncate(start);
-            return false;
-        }
-        v.indiv.push(((a - b'0' + 1) << 1) | phased);
-        v.indiv.push(((b - b'0' + 1) << 1) | phased);
+    let offset = v.indiv.len();
+    v.indiv.resize(offset + 2 * nsamples, 0);
+    if !super::diploid::parse(samples, &mut v.indiv[offset..]) {
+        v.indiv.truncate(start);
+        return false;
     }
     v.n_sample = nsamples as u32;
     true
