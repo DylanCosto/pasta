@@ -64,7 +64,7 @@ for the filter tests. Find thresholds that keep both many and few records.
 
 ```sh
 python3 benchmarks/run.py --csv benchmarks/results/read.csv \
-    --bam sorted.bam --regions chr20:30000001-30004000 chr20:30003001-30008000 \
+    --bam sorted.bam --bai sorted.bam.bai --regions chr20:30000001-30004000 chr20:30003001-30008000 \
     --cram sorted.cram --reference reference.fa --pipe \
     --workers 0 1 4 16 --cli target/release --hts /path/to/hts/bin
 python3 benchmarks/run.py --csv benchmarks/results/sites.csv \
@@ -95,6 +95,7 @@ cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --l
 | `bam-count`, `cram-count`, `bam-pipe`, `cram-pipe` | Run view with FLAG 4 excluded and MAPQ at least 30, from a file or a cat pipe. |
 | `bam-sam`, `cram-sam` | Convert every record to headerless SAM text. CRAM needs the indexed reference. |
 | `bam-sam-filter`, `cram-sam-filter` | Convert records that pass the count filter. Check the complete text including tags, not just the count. |
+| `bam-regions` | Supply `--bai` and `--regions`. Compare eight extra BGZF blocks with the default on one open reader, including the header and index reads. Check the order of positions, flags and MAPQ. |
 | `regions` | Count an ordered list of regions in an indexed BAM. Overlaps can report a record multiple times. |
 | `query` | Print CHROM, POS, REF and ALT. The bcftools comparison is serial since its query has no worker option. |
 | `view`, `select` | Print all VCF body lines or only those passing `-f PASS -i EXPR`. Verify the entire output. |

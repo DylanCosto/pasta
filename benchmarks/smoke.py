@@ -49,6 +49,12 @@ def smoke(d, cli, bench):
         records, accepted, _ = subprocess.check_output([probe, op, src], cwd=d).split()
         if (int(records), int(accepted)) != (2048, expected):
             raise RuntimeError(f"unexpected counts in {src}")
+    # t:1-70 includes 18 records, t:60-100 includes 25. Count the first
+    # region twice, preserving every overlap in request order.
+    for op in ("regions", "regions-default"):
+        cmd = [probe, op, "t.bam", "2", "t.bam.bai", "t:1-70", "t:60-100", "t:1-70"]
+        if int(subprocess.check_output(cmd, cwd=d).split()[0]) != 61:
+            raise RuntimeError(f"unexpected indexed count in {op}")
     for src in ["t.bcf", "t.vcf.gz"]:
         gt = subprocess.check_output([probe, "gt", src], cwd=d).split()
         if int(gt[0]) != 640 or int(gt[1]) != sum(2 + 31 * (i % 7 != 0) for i in range(640)):
@@ -57,7 +63,7 @@ def smoke(d, cli, bench):
                 "--bench", bench, "--cli", cli, "--csv", src + ".csv",
                 "--variants", src, "--gt", "--filter", "FMT/DP>40"]
         if src == "t.bcf":
-            args.extend(["--bam", "t.bam", "--regions", "t:1-70", "t:60-100",
+            args.extend(["--bam", "t.bam", "--bai", "t.bam.bai", "--regions", "t:1-70", "t:60-100",
                          "--cram", "t.cram", "--reference", "t.fa", "--pipe"])
         subprocess.run(args, check=True, cwd=d)
     subprocess.run(

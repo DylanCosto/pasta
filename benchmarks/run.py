@@ -29,6 +29,7 @@ def arguments():
     p.add_argument("--evict", action="store_true", help="advise eviction of the input before runs")
     p.add_argument("--pipe", action="store_true", help="also stream the alignment inputs on stdin")
     p.add_argument("--bam", type=Path)
+    p.add_argument("--bai", type=Path, help="also run indexed library queries with --regions")
     p.add_argument("--regions", nargs="+", help="regions in an indexed BAM")
     p.add_argument("--cram", type=Path)
     p.add_argument("--reference", type=Path, help="indexed FASTA for full CRAM decode")
@@ -54,8 +55,10 @@ def arguments():
         p.error("use --gate with --before and at least seven paired rounds")
     if a.evict and not all(hasattr(os, attr) for attr in ("posix_fadvise", "POSIX_FADV_DONTNEED")):
         p.error("this system lacks posix_fadvise")
-    if (a.hts or a.pipe or a.regions or a.filter) and not a.cli:
+    if (a.hts or a.pipe or (a.regions and not a.bai) or a.filter) and not a.cli:
         p.error("CLI comparisons require --cli")
+    if a.bai and not a.regions:
+        p.error("--bai needs --regions")
     if a.regions and not a.bam:
         p.error("regions need an indexed --bam")
     if (a.gt or a.filter) and not a.variants:
@@ -118,6 +121,9 @@ def cases(suite, a):
             api("bam-scan", a.bam, n, "scan", compare=["reuse", "noodles"])
             api("bam-iter", a.bam, n, "iter", compare=["reuse"])
             api("bam-decode", a.bam, n, "decode", compare=["reuse"])
+            if a.bai:
+                api("bam-regions", a.bam, n, "regions", a.bai, *a.regions,
+                    compare=["regions-default"])
         if a.variants:
             api("sites", a.variants, n, "sites", compare=["sites-full"])
             if a.gt:

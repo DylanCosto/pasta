@@ -111,6 +111,31 @@ fn noodles<R: BufRead>(src: R) -> Result<Check> {
     Ok(check)
 }
 
+// Keep the same reader and BAI for the whole request. A read returned
+// for two requested intervals must contribute twice, in order.
+fn query_bam<R: bgzf::io::BufRead + bgzf::io::Seek>(
+    src: R,
+    index: &bam::bai::Index,
+    regions: impl Iterator<Item = String>,
+) -> Result<Check> {
+    let mut reader = bam::io::Reader::from(src);
+    let header = reader.read_header()?;
+    let mut record = bam::Record::default();
+    let mut check = Check::default();
+    for text in regions {
+        let mut query = reader.query(&header, index, &text.parse()?)?;
+        while query.read_record(&mut record)? != 0 {
+            check.alignment(
+                record.flags().bits(),
+                record.mapping_quality().map_or(255, u8::from),
+            );
+            // Mix the encoded reference ID and alignment start into the checksum.
+            check.digest ^= u64::from_le_bytes(record.as_ref()[..8].try_into()?);
+        }
+    }
+    Ok(check)
+}
+
 fn pasta_bam<R: BufRead>(src: R, mode: &str) -> Result<Check> {
     let mut reader = bam::io::Reader::from(src);
     let header = reader.read_header()?;
@@ -313,6 +338,40 @@ fn main() -> Result<()> {
         "sites" | "sites-full" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
         "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" => {
             pasta_cram(&path, &mode, workers, args.next().as_deref())?
+        }
+        "regions" | "regions-default" => {
+            let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
+            if args.len() == 0 {
+                return Err("provide at least one region".into());
+            }
+            let src = open(&path)?;
+            // With the legacy feature set both modes use the unmodified API.
+            match workers {
+                Some(n) => {
+                    let reader = bgzf::io::MultithreadedReader::with_worker_count(n, src);
+                    #[cfg(feature = "scans")]
+                    let reader = {
+                        let mut reader = reader;
+                        if mode == "regions" {
+                            reader.set_seek_cache_capacity(8);
+                        }
+                        reader
+                    };
+                    query_bam(reader, &index, args)?
+                }
+                None => {
+                    let reader = bgzf::io::Reader::new(src);
+                    #[cfg(feature = "scans")]
+                    let reader = {
+                        let mut reader = reader;
+                        if mode == "regions" {
+                            reader.set_seek_cache_capacity(8);
+                        }
+                        reader
+                    };
+                    query_bam(reader, &index, args)?
+                }
+            }
         }
         "verify-inflate" => {
             match workers {
