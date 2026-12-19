@@ -9,6 +9,18 @@ pub struct Data {
 }
 
 impl Data {
+    /// Copy a complete request without advancing on a short block.
+    #[inline]
+    pub(crate) fn try_read_exact(&mut self, dst: &mut [u8]) -> bool {
+        let Some(src) = self.as_ref().get(..dst.len()) else {
+            return false;
+        };
+
+        dst.copy_from_slice(src);
+        self.pos += dst.len();
+        true
+    }
+
     pub fn has_remaining(&self) -> bool {
         self.pos < self.len
     }
@@ -59,6 +71,22 @@ impl AsMut<[u8]> for Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_read_is_all_or_nothing() {
+        let mut data = Data::default();
+        data.resize(4);
+        data.as_mut().copy_from_slice(b"ACGT");
+        data.consume(1);
+        let mut dst = [0; 4];
+        assert!(!data.try_read_exact(&mut dst));
+        assert_eq!(data.position(), 1);
+        assert_eq!(dst, [0; 4]);
+        assert!(data.try_read_exact(&mut dst[..3]));
+        assert_eq!(&dst[..3], b"CGT");
+        assert!(data.try_read_exact(&mut []));
+        assert!(!data.has_remaining());
+    }
 
     #[test]
     fn test_has_remaining() {

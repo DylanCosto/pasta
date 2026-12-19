@@ -530,19 +530,23 @@ impl<R> Read for MultithreadedReader<R>
 where
     R: Read + Send + 'static,
 {
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.buffer.block.data_mut().try_read_exact(buf) {
+            return Ok(buf.len());
+        }
+
         let mut src = self.fill_buf()?;
         let amt = src.read(buf)?;
         self.consume(amt);
         Ok(amt)
     }
 
+    #[inline]
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         use super::reader::default_read_exact;
 
-        if let Some(src) = self.buffer.block.data().as_ref().get(..buf.len()) {
-            buf.copy_from_slice(src);
-            self.consume(src.len());
+        if self.buffer.block.data_mut().try_read_exact(buf) {
             Ok(())
         } else {
             default_read_exact(self, buf)
