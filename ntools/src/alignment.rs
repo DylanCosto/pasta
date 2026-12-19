@@ -142,14 +142,8 @@ pub enum AlignmentReader {
     /// A SAM reader and the input's name (`-` for stdin), which its errors name.
     Sam(sam::io::Reader<Box<dyn BufRead + Send>>, String),
     Bam(BamReader),
-    /// A CRAM reader, the reference repository it decodes with, where the reference comes
-    /// from, and how many worker threads decode its containers (0 for none).
-    Cram(
-        cram::io::Reader<BufReader<Stream>>,
-        fasta::Repository,
-        ReferenceSource,
-        usize,
-    ),
+    /// A CRAM reader, its reference source and the number of decoder workers.
+    Cram(cram::io::Reader<BufReader<Stream>>, ReferenceSource, usize),
 }
 
 /// Where a CRAM reader's reference sequences come from.
@@ -256,9 +250,8 @@ impl AlignmentReader {
 
                 Self::Cram(
                     cram::io::reader::Builder::default()
-                        .set_reference_sequence_repository(repository.clone())
+                        .set_reference_sequence_repository(repository)
                         .build_from_reader(reader),
-                    repository,
                     source,
                     options.threads,
                 )
@@ -315,14 +308,14 @@ impl AlignmentReader {
             Self::Cram(r, ..) => r.read_header().context("reading header"),
         }?;
 
-        if let Self::Cram(r, repository, ReferenceSource::Header(input), _) = self {
+        if let Self::Cram(r, ReferenceSource::Header(input), _) = self {
             let adapter = header_references(&header)?;
-            *repository = fasta::Repository::new(ExplainedReference {
+            let repository = fasta::Repository::new(ExplainedReference {
                 adapter: adapter.map(|a| Box::new(a) as Box<dyn fasta::repository::Adapter>),
                 input: input.clone(),
                 tried: Tried::Header(header_uris(&header)),
             });
-            r.set_reference_sequence_repository(repository.clone());
+            r.set_reference_sequence_repository(repository);
         }
 
         Ok(header)
@@ -363,10 +356,8 @@ impl AlignmentReader {
                     }
                 }
             }
-            Self::Cram(reader, repository, _, threads)
-                if *threads > 0 && reader.required_fields().is_all() =>
-            {
-                return for_each_in_parallel(reader, repository, header, *threads, f);
+            Self::Cram(reader, _, threads) if *threads > 0 && reader.required_fields().is_all() => {
+                return for_each_in_parallel(reader, header, *threads, f);
             }
             Self::Cram(reader, ..) => {
                 // Only a complete record has a BAM representation. Pass a projection
@@ -543,7 +534,6 @@ impl AlignmentReader {
 /// BAM, and calls `f` with the records in file order until it returns `false`.
 fn for_each_in_parallel<F>(
     reader: &mut cram::io::Reader<BufReader<Stream>>,
-    repository: &fasta::Repository,
     header: &sam::Header,
     threads: usize,
     mut f: F,
@@ -565,7 +555,6 @@ where
     let result = parallel_cram::decode(
         reader,
         header,
-        repository,
         parallel_cram::Source::All,
         threads,
         |encoded: &mut Encoded, record| {

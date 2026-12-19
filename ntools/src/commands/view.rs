@@ -13,7 +13,6 @@ use anyhow::{Context, bail};
 use bstr::BString;
 use pasta::bam;
 use pasta::cram;
-use pasta::fasta;
 use pasta::sam::{
     self as sam,
     alignment::{io::Write as _, record::Flags},
@@ -564,15 +563,11 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     if !args.header_only {
         let parallel_kind = writer.preformatted_kind();
 
-        if let (
-            AlignmentReader::Cram(cram_reader, repository, ..),
-            Decoding::Parallel(workers),
-            Some(kind),
-        ) = (&mut reader, decoding, parallel_kind)
+        if let (AlignmentReader::Cram(cram_reader, ..), Decoding::Parallel(workers), Some(kind)) =
+            (&mut reader, decoding, parallel_kind)
         {
             write_cram_in_parallel(
                 cram_reader,
-                repository,
                 &input_header,
                 &filter,
                 workers,
@@ -1385,7 +1380,7 @@ fn count(
         });
     }
 
-    if let (AlignmentReader::Cram(cram_reader, repository, ..), Decoding::Parallel(workers)) =
+    if let (AlignmentReader::Cram(cram_reader, ..), Decoding::Parallel(workers)) =
         (&mut *reader, decoding)
     {
         let filter = selector.filter;
@@ -1393,7 +1388,6 @@ fn count(
         parallel_cram::decode(
             cram_reader,
             header,
-            repository,
             workers.source,
             workers.threads,
             |count: &mut u64, record| {
@@ -1571,7 +1565,6 @@ struct BamChunk {
 /// Decodes CRAM records on worker threads, formatting them there as SAM or BAM.
 fn write_cram_in_parallel<R>(
     reader: &mut cram::io::Reader<R>,
-    repository: &fasta::Repository,
     header: &sam::Header,
     filter: &Filter,
     workers: Workers<'_, '_>,
@@ -1589,7 +1582,6 @@ where
             parallel_cram::decode(
                 reader,
                 header,
-                repository,
                 workers.source,
                 workers.threads,
                 |chunk: &mut SamChunk, record| {
@@ -1613,7 +1605,6 @@ where
         OutputFormat::Bam => parallel_cram::decode(
             reader,
             header,
-            repository,
             workers.source,
             workers.threads,
             |chunk: &mut BamChunk, record| {

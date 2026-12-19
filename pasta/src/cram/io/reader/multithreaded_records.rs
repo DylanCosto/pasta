@@ -14,7 +14,7 @@ use std::{
 
 use crossbeam_channel::Receiver;
 
-use super::{Container, Fields, MdNm, Reader, Tags, query::parallel::IN_FLIGHT_PER_WORKER};
+use super::{Container, Fields, MdNm, Reader, Tags, ordered::IN_FLIGHT_PER_WORKER};
 use crate::bgzf::io::worker;
 use crate::cram;
 use crate::fasta;

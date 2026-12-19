@@ -84,6 +84,9 @@ fn test_samtools_records_match_single_threaded() -> Result<(), Box<dyn Error>> {
         for workers in WORKER_COUNTS {
             let actual = read(&src, &repository, Some(workers))?;
             assert_eq!(actual, expected, "{name} {workers} workers");
+            let (actual, error) = folded(&src, &repository, workers)?;
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(actual, expected, "{name} {workers} fold workers");
         }
     }
 
@@ -99,6 +102,28 @@ fn test_samtools_records_match_single_threaded() -> Result<(), Box<dyn Error>> {
     }
 
     assert_eq!(most_slices, 4);
+
+    let mut reader = cram_reader(&src, &repository);
+    let header = reader.read_header()?;
+    let mut slices = Vec::new();
+    reader.for_each_slice(&header, |records| {
+        slices.push(records.len());
+        Ok::<_, io::Error>(())
+    })?;
+    assert_eq!(slices.iter().sum::<usize>(), 72);
+    assert_eq!(&slices[..4], &[7; 4]);
+
+    let mut reader = cram_reader(&src, &repository);
+    reader.read_header()?;
+    let mut visits = 0;
+    reader.for_each_slice_while(&header, |_| {
+        visits += 1;
+        Ok::<_, io::Error>(false)
+    })?;
+    assert_eq!(visits, 1);
+    let mut next = cram::io::reader::Container::default();
+    reader.read_container(&mut next)?;
+    assert_eq!(next.header().record_counter(), 28);
 
     Ok(())
 }
@@ -128,6 +153,16 @@ fn test_truncated_input_ends_with_the_error_after_the_same_records() -> Result<(
         let expected = read_until_error(truncated, &repository, None)?;
 
         for workers in WORKER_COUNTS {
+            let (before_error, error) = folded(truncated, &repository, workers)?;
+            assert_eq!(before_error, expected.0);
+            if let Some(err) = &error {
+                assert!(err.to_string().contains("reading CRAM containers"), "{err}");
+            }
+            assert_eq!(
+                error.as_ref().map(io::Error::kind),
+                expected.1.as_ref().map(io::Error::kind)
+            );
+
             let actual = read_until_error(truncated, &repository, Some(workers))?;
             assert_eq!(actual.0, expected.0, "{len} bytes, {workers} workers");
             assert_eq!(
@@ -184,6 +219,20 @@ fn test_corrupt_slice_is_an_error_after_the_slices_before_it() -> Result<(), Box
     assert!(!expected.0.is_empty());
 
     for workers in WORKER_COUNTS {
+        let (before_error, error) = folded(&src, &repository, workers)?;
+        assert_eq!(before_error, expected.0);
+        assert!(
+            error
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("decoding CRAM container")
+        );
+        assert_eq!(
+            error.as_ref().map(io::Error::kind),
+            expected.1.as_ref().map(io::Error::kind)
+        );
+
         let actual = read_until_error(&src, &repository, Some(workers))?;
         assert_eq!(actual.0, expected.0, "{workers} workers");
         assert_eq!(
@@ -232,6 +281,72 @@ fn test_dropping_the_records_early_leaves_the_reader_usable() -> Result<(), Box<
     );
 
     Ok(())
+}
+
+#[test]
+fn test_parallel_fold_failure_is_ordered() -> Result<(), Box<dyn Error>> {
+    use pasta::sam::alignment::Record as _;
+    use std::panic::{self, AssertUnwindSafe};
+
+    let src = fs::read(data_path("cram_multislice/multislice-3.0.cram"))?;
+    for failure in ["worker error", "worker panic", "merge error"] {
+        // Only names are requested. The reference is deliberately unavailable.
+        let mut reader = cram::io::Reader::new(&src[..]);
+        let header = reader.read_header()?;
+        reader.set_required_fields(cram::io::reader::Fields::NAME);
+        let mut counts = Vec::new();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            reader.fold_records(
+                &header,
+                NonZero::new(3).unwrap(),
+                |acc: &mut usize, record| {
+                    if record.name().is_some_and(|n| n == b"m29") {
+                        assert_ne!(failure, "worker panic", "worker panic");
+                        return Err(io::Error::other("worker error"));
+                    }
+                    *acc += 1;
+                    Ok(())
+                },
+                |acc| {
+                    counts.push(acc);
+                    if failure == "merge error" {
+                        return Err(io::Error::other("merge error"));
+                    }
+                    Ok(())
+                },
+            )
+        }));
+        assert_eq!(counts, [28]);
+        if failure == "worker panic" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().unwrap_err().to_string(), failure);
+        }
+    }
+    Ok(())
+}
+
+fn folded(
+    src: &[u8],
+    repository: &fasta::Repository,
+    workers: usize,
+) -> io::Result<(Vec<RecordBuf>, Option<io::Error>)> {
+    let mut reader = cram_reader(src, repository);
+    let header = reader.read_header()?;
+    let mut records = Vec::new();
+    let result = reader.fold_records(
+        &header,
+        NonZero::new(workers).unwrap(),
+        |batch: &mut Vec<RecordBuf>, record| {
+            batch.push(RecordBuf::try_from_alignment_record(&header, record)?);
+            Ok(())
+        },
+        |batch| {
+            records.extend(batch);
+            Ok::<_, io::Error>(())
+        },
+    );
+    Ok((records, result.err()))
 }
 
 fn data_path(name: &str) -> PathBuf {

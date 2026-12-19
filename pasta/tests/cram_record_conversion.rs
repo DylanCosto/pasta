@@ -207,6 +207,21 @@ fn test_for_each_record_matches_owned_records() -> Result<(), Box<dyn Error>> {
             Ok::<_, io::Error>(())
         })?;
         assert_eq!(actual, expected);
+
+        let mut batches = Vec::new();
+        open()?.fold_records(
+            &header,
+            std::num::NonZero::new(2).unwrap(),
+            |batch: &mut Vec<RecordBuf>, record| {
+                batch.push(RecordBuf::try_from_alignment_record(&header, record)?);
+                Ok(())
+            },
+            |batch| {
+                batches.extend(batch);
+                Ok::<_, io::Error>(())
+            },
+        )?;
+        assert_eq!(batches, expected);
     }
 
     Ok(())

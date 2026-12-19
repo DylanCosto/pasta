@@ -8,8 +8,10 @@ pub mod header;
 mod md_nm;
 mod multithreaded_records;
 pub(crate) mod num;
+pub(crate) mod ordered;
 pub(crate) mod query;
 mod records;
+mod scan;
 
 use std::{
     io::{self, Read, Seek, SeekFrom},
@@ -418,37 +420,14 @@ where
         F: FnMut(&crate::cram::Record<'_>) -> Result<bool, E>,
         E: From<io::Error>,
     {
-        let mut container = Container::default();
-        let fields = self.required_fields();
-
-        while self.read_container(&mut container)? != 0 {
-            let compression_header = container.compression_header()?;
-            let tags = self.required_tags();
-
-            for result in container.slices() {
-                let slice = result?;
-                let (core, external) =
-                    slice.decode_blocks_for(&compression_header, fields, tags)?;
-                let records = slice.records_with_fields(
-                    self.reference_sequence_repository.clone(),
-                    header,
-                    &compression_header,
-                    &core,
-                    &external,
-                    self.md_nm(),
-                    fields,
-                    tags,
-                )?;
-
-                for record in &records {
-                    if !f(record)? {
-                        return Ok(());
-                    }
+        self.for_each_slice_while(header, |records| {
+            for record in records {
+                if !f(record)? {
+                    return Ok(false);
                 }
             }
-        }
-
-        Ok(())
+            Ok(true)
+        })
     }
 
     /// Returns an iterator over records starting from the current stream position that decodes
