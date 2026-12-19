@@ -62,19 +62,88 @@ where
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn read_record(&mut self, record: &mut Record) -> io::Result<usize> {
+        self.scan(record, |dst, bytes| {
+            if let Some(src) = bytes {
+                dst.0.clear();
+                dst.0.extend_from_slice(src);
+            }
+            Ok(false)
+        })
+    }
+
+    /// Visits matching records in query order. Complete records are borrowed
+    /// from the current block. Split records share one reusable buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, record or callback error.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, io};
+    /// use pasta::bam;
+    ///
+    /// let mut reader = bam::io::Reader::new(File::open("sample.bam")?);
+    /// let header = reader.read_header()?;
+    /// let index = bam::fs::read_associated_index("sample.bam")?;
+    /// let mut query = reader.query(&header, &index, &"sq0:8-13".parse()?)?;
+    /// let mut mapped = 0_u64;
+    /// query.for_each_record(|r| {
+    ///     mapped += u64::from(!r.flags().is_unmapped());
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn for_each_record<F, E>(&mut self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&RecordRef<'_>) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.for_each_record_while(|r| f(r).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_record`], stopping when `f` returns `Ok(false)`.
+    /// After a stop or callback error the next read continues after that hit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, record or callback error.
+    pub fn for_each_record_while<F, E>(&mut self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&RecordRef<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        self.scan(&mut Record(Vec::new()), |record, bytes| {
+            let view = match bytes {
+                Some(data) => RecordRef::new_unchecked(data),
+                None => record.as_record_ref(),
+            };
+            f(&view)
+        })
+        .map(|_| ())
+    }
+
+    // For hits within a block, give the caller the source bytes. On the
+    // slow path the data is already in `record`. This lets read_record
+    // retain its single copy even for a hit spanning several blocks.
+    fn scan<F, E>(&mut self, record: &mut Record, mut visit: F) -> Result<usize, E>
+    where
+        F: FnMut(&mut Record, Option<&[u8]>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
         use super::record::{check_fixed_fields, split_record};
         use std::io::BufRead;
 
-        loop {
-            // Inspect a complete record in place. Only hits need a copy.
-            // A split record, invalid size or chunk transition goes through
-            // the usual read path with its allocation and error checks.
+        'read: loop {
             let reader = self.inner.get_mut();
             let src = match reader.buffered_chunk() {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 result => result?,
             };
-            if let Some((bytes, _)) = split_record(src) {
+            let mut rest = src;
+            while let Some((bytes, next)) = split_record(rest) {
+                rest = next;
                 let len = bytes.len();
                 let result = check_fixed_fields(bytes, len).and_then(|()| {
                     classify_record(
@@ -83,31 +152,45 @@ where
                         self.interval,
                     )
                 });
-                if matches!(result, Ok(RecordMatch::Include)) {
-                    record.0.clear();
-                    record.0.extend_from_slice(bytes);
+                match result {
+                    Ok(RecordMatch::Skip) => {}
+                    Ok(RecordMatch::Include) => {
+                        let keep = visit(record, Some(bytes));
+                        if !matches!(keep, Ok(true)) {
+                            let used = src.len() - rest.len();
+                            reader.consume(used);
+                            return keep.map(|_| len);
+                        }
+                    }
+                    other => {
+                        // Consume through a bad record, too. An unsorted
+                        // index can still have hits in subsequent chunks.
+                        let used = src.len() - rest.len();
+                        reader.consume(used);
+                        reader.accept(other?);
+                        continue 'read;
+                    }
                 }
-                // Consume the prefix and body on a field error too, as
-                // read_record would before reporting the error.
-                reader.consume(4 + len);
-                if reader.accept(result?) {
-                    return Ok(len);
-                }
+            }
+
+            let used = src.len() - rest.len();
+            if used != 0 {
+                reader.consume(used);
                 continue;
             }
-            let n = self.inner.read_record(record)?;
 
+            // Split records, invalid sizes and chunk transitions need the
+            // usual read path with its allocation bounds and error handling.
+            let n = self.inner.read_record(record)?;
             if n == 0 {
                 return Ok(0);
             }
-
-            let record_match = classify_record(
+            let class = classify_record(
                 &record.as_record_ref(),
                 self.reference_sequence_id,
                 self.interval,
             )?;
-
-            if self.inner.get_mut().accept(record_match) {
+            if self.inner.get_mut().accept(class) && !visit(record, None)? {
                 return Ok(n);
             }
         }
@@ -521,6 +604,13 @@ mod tests {
             Chunk::new(positions[0], positions[3]),
         ];
         let mut reader = bgzf::io::Reader::new(Cursor::new(writer.finish()?));
+        let mut query = Query::new(&mut reader, chunks.clone(), 0, (..).into());
+        let mut visits = Vec::new();
+        query.for_each_record(|record| {
+            visits.push(usize::from(record.alignment_start().unwrap()?));
+            Ok::<_, io::Error>(())
+        })?;
+        assert_eq!(visits, [3, 4, 5, 1, 2, 3]);
         let mut query = Query::new(&mut reader, chunks, 0, (..).into());
         let mut record = Record::default();
         for pos in [3, 4, 5, 1, 2, 3] {
@@ -528,6 +618,43 @@ mod tests {
             assert_eq!(record.alignment_start().transpose()?, Position::new(pos));
         }
         assert_eq!(query.read_record(&mut record)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_queries_match_reads_and_resume_after_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (header, data, index) = mapped(8100)?;
+        let mut reader = crate::bam::io::Reader::new(Cursor::new(data));
+        let region = "sq0:101-7999".parse()?;
+        let mut query = reader.query(&header, &index, &region)?;
+        let mut expected = Vec::new();
+        let mut record = Record::default();
+        while query.read_record(&mut record)? != 0 {
+            expected.push(record.as_ref().to_vec());
+        }
+        let mut query = reader.query(&header, &index, &region)?;
+        let mut seen = Vec::new();
+        query.for_each_record_while(|record| {
+            seen.push(record.as_ref().to_vec());
+            Ok::<_, io::Error>(seen.len() != 7)
+        })?;
+        assert_eq!(seen.len(), 7);
+        assert_ne!(query.read_record(&mut record)?, 0);
+        seen.push(record.as_ref().to_vec());
+        let error = query
+            .for_each_record(|record| {
+                seen.push(record.as_ref().to_vec());
+                Err(io::Error::other("stop at nine"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "stop at nine");
+        let suspended = query.suspend();
+        Query::resume(&mut reader, suspended).for_each_record(|record| {
+            seen.push(record.as_ref().to_vec());
+            Ok::<_, io::Error>(())
+        })?;
+        assert_eq!(seen, expected);
         Ok(())
     }
 
@@ -547,7 +674,20 @@ mod tests {
         let chunk = Chunk::new(bgzf::VirtualPosition::MIN, writer.virtual_position());
         let mut reader = bgzf::io::Reader::new(Cursor::new(writer.finish()?));
         let mut query = Query::new(&mut reader, vec![chunk], 0, (..).into());
+        let mut seen = 0;
+        let err = query
+            .for_each_record(|_| {
+                seen += 1;
+                Ok::<_, io::Error>(())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(seen, 1);
         let mut record = Record::default();
+        assert_eq!(query.read_record(&mut record)?, 34);
+        assert_eq!(query.read_record(&mut record)?, 0);
+
+        let mut query = Query::new(&mut reader, vec![chunk], 0, (..).into());
         assert_eq!(query.read_record(&mut record)?, 34);
         assert_eq!(
             query.read_record(&mut record).unwrap_err().kind(),
