@@ -289,6 +289,15 @@ fn format_words<T: Copy>(
     match TypedValues::new(field.ty, &[]) {
         TypedValues::Int8(_) => {
             out.clear();
+            // Dense fields such as diploid GT often contain only nonnegative bytes.
+            // With no signed sentinels, widen the requested samples in one flat loop.
+            if size == n && nsmpl * n >= 32 {
+                let values = &data[..nsmpl * n];
+                if values.iter().fold(0u8, |bits, &b| bits | b) < 0x80 {
+                    out.extend(values.iter().map(|&b| word(u32::from(b))));
+                    return Ok(values.len());
+                }
+            }
             let dec = |b: &[u8]| {
                 let v = i32::from(b[0] as i8);
                 widen(v, i32::from(INT8_MISSING), i32::from(INT8_VECTOR_END)) as u32
@@ -803,6 +812,35 @@ mod tests {
 
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|f| f.to_bits()).collect()
+    }
+
+    #[test]
+    fn dense_int8_format_words_respect_sample_count_and_sentinels() {
+        let mut data: Vec<u8> = (0..=127).collect();
+        let read = |data: &[u8], samples, out: &mut Vec<i32>| {
+            let field = FormatView {
+                ty: 1,
+                n: 2,
+                size: 2,
+                data,
+            };
+            format_words(&field, samples, out, |w| w as i32)
+        };
+        let mut out = vec![-1; 256];
+        assert_eq!(read(&data, 64, &mut out), Ok(128));
+        assert!(out.iter().copied().eq(0..128));
+        assert_eq!(read(&data, 63, &mut out), Ok(126));
+        assert!(out.iter().copied().eq(0..126));
+        assert_eq!(read(&data, 65, &mut out), Err(GetError::TooFewSamples));
+        assert!(out.iter().copied().eq(0..126));
+
+        data[60..64].copy_from_slice(&[INT8_MISSING as u8, 255, INT8_VECTOR_END as u8, 7]);
+        assert_eq!(read(&data, 64, &mut out), Ok(128));
+        assert_eq!(
+            &out[60..64],
+            &[INT32_MISSING, -1, INT32_VECTOR_END, INT32_VECTOR_END]
+        );
+        assert_eq!(out[64], 64);
     }
 
     #[test]
