@@ -250,9 +250,14 @@ impl<'c> Slice<'c> {
 
         let substitution_matrix = compression_header.preservation_map().substitution_matrix();
 
-        let mut records: Vec<Record<'c>> = vec![Record::default(); self.header.record_count()];
+        let count = self.header.record_count();
+        // Initialize each record as it is decoded. Cap the initial reservation
+        // because the count comes from the slice header.
+        let mut records = Vec::with_capacity(count.min(1 << 16));
 
-        for record in &mut records {
+        for _ in 0..count {
+            records.push(Record::default());
+            let record = records.last_mut().expect("just pushed");
             reader.read_record(record)?;
 
             record.header = Some(header);

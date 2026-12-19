@@ -27,10 +27,19 @@ pub fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
 
     let mut b = decode_token_byte_streams(&mut src, compression_method, name_count)?;
 
+    // Each non-duplicate name reads a four-byte distance from Diff.
+    // Position 0 holds that distance and the final position holds End.
+    // Bound the estimate, since both the lengths and the widths can vary.
+    let diffs = b
+        .first()
+        .map_or(0, |reader| reader.streams[usize::from(Type::Diff)].len / 4);
+    let tokens = diffs
+        .min(name_count)
+        .saturating_mul(b.len().saturating_sub(2));
     let mut decoder = NameDecoder {
         dst: Vec::with_capacity(uncompressed_size.min(MAX_INITIAL_CAPACITY)),
         names: Vec::with_capacity(name_count.min(MAX_INITIAL_CAPACITY)),
-        tokens: Vec::new(),
+        tokens: Vec::with_capacity(tokens.min(1 << 17)),
     };
 
     for n in 0..name_count {

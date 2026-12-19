@@ -187,7 +187,13 @@ fn calculate(record: &Record<'_>, with_md: bool) -> Option<(Vec<u8>, u32)> {
         .iter()
         .map(|feature| (usize::from(feature.position()), Step::from(feature)));
 
-    let mut md = Vec::new();
+    // A substitution needs a match distance and a reference base.
+    // Keep the initial guess small even for long, feature-rich reads.
+    let mut md = if with_md {
+        Vec::with_capacity(4 * (1 + record.features.len().min(15)))
+    } else {
+        Vec::new()
+    };
 
     let nm = calculate_from_steps(
         &reference,
