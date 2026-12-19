@@ -1,0 +1,28 @@
+[package]
+name = "pasta-io-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+# Keep benchmark-only dependencies, features and profiles out of the published crates.
+[workspace]
+resolver = "3"
+
+[features]
+# Omit for the unmodified 0.10.0 API, e.g. when measuring a historical checkout.
+default = ["scans", "libdeflate"]
+scans = []
+libdeflate = ["noodles-bgzf/libdeflate", "dep:libdeflater"]
+
+[dependencies]
+pasta = { package = "pasta-hts", path = "../pasta" }
+noodles-bam = "=0.101.0"
+noodles-bgzf = "=0.55.0"
+libdeflater = { version = "=1.27.1", optional = true }
+
+# --release deliberately uses Cargo's downstream defaults.
+[profile.lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

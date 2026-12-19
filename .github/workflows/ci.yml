@@ -31,6 +31,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
+      # Build the benchmark as a downstream crate. Check correctness here.
+      # Paired performance gates belong on a quiet, fixed machine.
+      - run: cargo fmt --manifest-path benchmarks/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path benchmarks/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo build --manifest-path benchmarks/Cargo.toml --locked
+      - run: python3 -m unittest discover -s benchmarks
+      - run: python3 benchmarks/smoke.py
       - run: cargo package --workspace --locked
       - run: python3 scripts/check-packages.py
 

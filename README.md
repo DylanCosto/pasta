@@ -81,6 +81,11 @@ CRAM references come from.
 
 ## Performance
 
+The [I/O benchmarks](benchmarks/README.md) exercise the library from a separate
+Cargo workspace and compare both CLIs with matched outputs. The
+[scan example](pasta/README.md#choosing-a-scan) shows how to select fields and
+reuse buffers in a downstream application.
+
 The largest speedups, as wall time on a 24-vCPU Intel Xeon VM: ntools and vtools against samtools
 and bcftools 1.24, with the same threads in both tools, and the pasta library against
 [noodles](https://github.com/zaeleus/noodles) 0.119.0, single-threaded. The ntools rows were

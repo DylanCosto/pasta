@@ -1,0 +1,146 @@
+# I/O benchmarks
+
+This is a standalone downstream crate. Its Cargo lockfile, features and profiles do
+not change the three release packages. Run these commands from the repository
+root with Python 3.10 or later on Linux or macOS. The smoke test needs no
+downloaded fixtures, HTS tools or network once the dependencies are built.
+
+```sh
+cargo build --locked -p ntools -p vtools
+cargo build --locked --manifest-path benchmarks/Cargo.toml
+python3 -m unittest discover -s benchmarks
+python3 benchmarks/smoke.py
+```
+
+## Build the configurations separately
+
+The release probes use Cargo's ordinary downstream release profile. The CLI
+workspace already sets fat LTO and one codegen unit. Use `--profile lto` and
+`--bench benchmarks/target/lto` for a matching probe. Keep build flags and
+the target CPU identical across paired runs.
+
+```sh
+cargo build --release --locked -p ntools -p vtools
+cargo build --release --locked --manifest-path benchmarks/Cargo.toml
+cargo build --release --locked --manifest-path benchmarks/Cargo.toml \
+    --no-default-features --features scans --target-dir benchmarks/target/pure
+```
+
+The default comparison uses noodles-bam 0.101.0, noodles-bgzf 0.55.0 and
+libdeflater 1.27.1. The second probe uses noodles' default codec. Run it with
+`--bench benchmarks/target/pure/release`. Both use the same Pasta source.
+The benchmark lockfile resolves zflate 1.0.1. The CLI lockfile pins 1.0.0.
+
+To test a local zflate checkout with the same dependencies, run both builds
+with a Cargo path override. Pass the **absolute** source directory. Check
+the resolved path and version in the tree. Local overrides are never published.
+
+```sh
+zflate=$(cd ../zflate && pwd)
+cargo --config "paths=['$zflate']" tree --locked -i zflate
+cargo --config "paths=['$zflate']" build --locked --release -p ntools -p vtools
+cargo --config "paths=['$zflate']" build --locked --release --manifest-path benchmarks/Cargo.toml
+```
+
+For a baseline, copy this benchmark directory without `target/` to the other
+checkout. Compile the same way and put `pasta-io-bench`, `write_check`,
+`ntools` and `vtools` in one directory. If the baseline predates the new scans
+(e.g. 0.10.0), build its probe with `--no-default-features --features libdeflate`
+and pass `--legacy` with `--before`. This compares BAM scans with reusable records
+and CRAM scans with owned records on that baseline. The selected field sets
+and reductions stay identical. Legacy sites already use the VCF unpack limit.
+
+## Inputs and runs
+
+For public cohort data, `benchmarks/cohort.sh benchmarks/results/cohort` makes
+the first 200,000 chr22 rows from the [1000 Genomes high coverage panel](https://www.internationalgenome.org/announcements/3202-samples-at-high-coverage-from-NYGC/)
+with 3,202 samples. It needs curl, sha256sum, bgzip and bcftools. Choose a
+fresh destination or reuse a previously downloaded byte range through
+`IGSR_PREFIX=/path/to/chr22.head`. The script checks the prefix SHA-256 before
+using it and preserves complete source BGZF blocks. Pin and record the
+bgzip and bcftools versions because the final block and BCF bytes can vary.
+Use a separate single-sample VCF and BCF with a declared integer FORMAT/DP
+for the filter tests. Find thresholds that keep both many and few records.
+
+```sh
+python3 benchmarks/run.py --csv benchmarks/results/read.csv \
+    --bam sorted.bam --regions chr20:30000001-30004000 chr20:30003001-30008000 \
+    --cram sorted.cram --reference reference.fa --pipe \
+    --workers 0 1 4 16 --cli target/release --hts /path/to/hts/bin
+python3 benchmarks/run.py --csv benchmarks/results/sites.csv \
+    --variants benchmarks/results/cohort/kg.bcf --gt --cli target/release \
+    --workers 0 4 --only sites gt query
+python3 benchmarks/run.py --csv benchmarks/results/select.csv \
+    --variants sample.vcf.gz --filter 'FMT/DP>40' --cli target/release \
+    --before /path/to/baseline --legacy --gate --rounds 9 --only select
+python3 benchmarks/write.py sorted.bam --levels 5 6 7 --csv benchmarks/results/write.csv
+```
+
+Use unique CSV paths. Set `--rounds 0` for correctness only. Add
+`--hts-gt /path/to/hts_gt` for an independent serial C genotype comparison,
+compiled against the desired HTSlib installation.
+
+```sh
+cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --libs htslib)
+```
+
+| Case for `--only` | Measured work |
+|---|---|
+| `bgzf` | Inflate the entire BAM byte stream. A separate pass compares every byte to noodles. |
+| `bam-first` | Start the process, open the file, read its header and first record, then shut down. |
+| `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. All reduce flags and MAPQ. |
+| `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
+| `sites` | Reduce contig, position and every allele byte. Compare the STR projection with ALL. Use well-formed inputs since the projection skips later VCF validation. |
+| `gt` | Materialize the GT words and count called and non-reference alleles. A separate pass compares every word against the packed FORMAT column, including vector ends. |
+| `bam-count`, `cram-count`, `bam-pipe`, `cram-pipe` | Run view with FLAG 4 excluded and MAPQ at least 30, from a file or a cat pipe. |
+| `bam-sam`, `cram-sam` | Convert every record to headerless SAM text. CRAM needs the indexed reference. |
+| `bam-sam-filter`, `cram-sam-filter` | Convert records that pass the count filter. Check the complete text including tags, not just the count. |
+| `regions` | Count an ordered list of regions in an indexed BAM. Overlaps can report a record multiple times. |
+| `query` | Print CHROM, POS, REF and ALT. The bcftools comparison is serial since its query has no worker option. |
+| `view`, `select` | Print all VCF body lines or only those passing `-f PASS -i EXPR`. Verify the entire output. |
+
+Worker count zero selects the serial reader. A positive count requests that
+many workers and may also need a reader, writer or caller thread. Run
+`write.py` on each input and report output bytes beside elapsed time. It
+inflates up to 64 MiB, times BGZF writing to memory including finish, then
+checks every byte with the opposite reader. Header and block layout can
+differ between implementations. Compare only levels supported by both.
+
+## Interpreting a run
+
+Combine the raw CSVs from `run.py` and `write.py` without mixing their
+workloads or counting verification rounds in the timing statistics.
+
+```sh
+python3 benchmarks/summarize.py results/scan.csv results/write.csv > summary.csv
+```
+
+Speedup divides the baseline median by the method's median. A blank
+regression column means the case lacked seven timings or a matching
+baseline, or that the method is a comparator. A compression result reports
+input and output bytes. Its wall time covers only the in-memory write.
+
+- Round zero verifies stdout SHA-256 against every method in a case. Library
+  commands print a deterministic reduction. CLI commands stream their full
+  output into the digest. The alignment check includes record count, the
+  number passing the filter and a polynomial checksum of flags and MAPQ.
+  A mismatch or unsuccessful child stops the run.
+- The verification round also samples first stdout and the program's peak RSS
+  with GNU or macOS `/usr/bin/time` if available. First stdout includes output
+  buffering. A count prints only at EOF. Use `bam-first` for startup latency.
+  Leave RSS blank if a suitable timer is unavailable.
+- Timed rounds send stdout to the null device and randomize method order with a
+  fixed seed. CPU is user plus system time of the child including its threads.
+  Pipe wall time includes starting and feeding cat. Child CPU excludes cat.
+- Report warm-cache medians and variability. On Linux, `--evict` asks the OS
+  to evict the named input before each run. This is advisory and leaves indexes,
+  references and system caches alone. Label such results separately. Avoid
+  shared inputs for eviction tests.
+- Record the git revisions, Cargo lockfile and input checksums, compiler,
+  flags, CPU model, affinity and installed tool and codec versions. Repeat on
+  x86-64 and Arm64. Use the same CPU set for every method in a case.
+- On dedicated hardware, `--gate --before DIR` requires seven or more paired
+  rounds. It flags a slowdown when the median wall time and the median paired
+  ratio both increase by more than 5% and the latter change exceeds three
+  median absolute deviations of the paired ratios. Investigate individual
+  losses, including memory and compression ratio. CI runs correctness only.
