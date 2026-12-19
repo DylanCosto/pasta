@@ -1,6 +1,7 @@
 //! BAM reader.
 
 mod builder;
+mod fold;
 pub mod header;
 pub(crate) mod num;
 pub(crate) mod query;
