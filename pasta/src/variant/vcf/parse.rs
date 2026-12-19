@@ -9,9 +9,9 @@ use crate::variant::{
         self, BcfType, INT32_MISSING, MAX_INT32, MIN_INT32, enc_int1, enc_size, enc_vchar,
         enc_vfloat, enc_vint,
     },
-    header::{ParsedLine, parse_line as parse_header_line},
+    header::{ParsedLine, SpecialTag, parse_line as parse_header_line},
     log, number,
-    record::{IS_64BIT, RecordError, rlen::get_rlen},
+    record::{FILTER_SKIPPED, IS_64BIT, RecordError, rlen::get_rlen},
 };
 
 /// An error parsing a VCF line.
@@ -126,7 +126,15 @@ impl Tokens {
             return None;
         }
         let start = self.next;
-        let end = start + memchr::memchr2(b'\t', 0, &s[start..]).unwrap_or(s.len() - start);
+        // Single-byte tokens are common in REF, ALT and missing fields.
+        // parse_with pads the line with four NUL bytes.
+        let end = if matches!(s[start], b'\t' | 0) {
+            start
+        } else if matches!(s[start + 1], b'\t' | 0) {
+            start + 1
+        } else {
+            start + 2 + memchr::memchr2(b'\t', 0, &s[start + 2..]).unwrap()
+        };
         if s[end] == 0 {
             self.finished = true;
         }
@@ -282,14 +290,11 @@ fn parse_fields<H: HeaderAccess>(
     }
 
     // QUAL
-    let (p, _) = tok.next(s).ok_or(ParseError::Invalid)?;
-    if not_dot(s, p) {
-        v.qual = number::strtod(s, p).0 as f32;
-    } else {
-        v.qual = encoding::float_missing();
-    }
+    let (p, q) = tok.next(s).ok_or(ParseError::Invalid)?;
+    v.qual = parse_qual(s, p, q);
     let max_unpack = v.max_unpack.bits();
     if max_unpack != 0 && max_unpack >> 1 == 0 {
+        v.unpacked |= FILTER_SKIPPED;
         return finish(h, v);
     }
 
@@ -320,9 +325,42 @@ fn parse_fields<H: HeaderAccess>(
     finish(h, v)
 }
 
+/// At most nine decimal digits fit in u32 and are exact as f64. Other
+/// forms use the general C-style number parser, including valid prefixes.
+#[inline]
+fn parse_qual(s: &[u8], p: usize, q: usize) -> f32 {
+    if !not_dot(s, p) {
+        return encoding::float_missing();
+    }
+    if q - p <= 9 {
+        let mut value = 0u32;
+        for &c in &s[p..q] {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return number::strtod(s, p).0 as f32;
+            }
+            value = 10 * value + u32::from(d);
+        }
+        return value as f32;
+    }
+    number::strtod(s, p).0 as f32
+}
+
 #[inline]
 fn finish<H: HeaderAccess>(h: &H, v: &mut Record) -> Result<(), ParseError> {
-    v.rlen = get_rlen(h.get(), v);
+    // REF already supplied the length. Only INFO/END, INFO/SVLEN or
+    // FORMAT/LEN can extend it. Look at the current header since parsing
+    // can introduce a new definition on this very line.
+    let header = h.get();
+    let info = v.n_info != 0
+        && (header.special_id(SpecialTag::End).is_some()
+            || header.special_id(SpecialTag::Svlen).is_some());
+    let format = v.n_fmt != 0 && header.special_id(SpecialTag::Len).is_some();
+    v.rlen = if info || format {
+        get_rlen(header, v)
+    } else {
+        v.rlen.max(1)
+    };
     Ok(())
 }
 
@@ -688,4 +726,55 @@ fn cached_contig(header: &Header, name: &[u8]) -> Option<u32> {
 #[inline]
 pub(super) fn cached_format_id(header: &Header, pos: usize, name: &[u8]) -> Option<u32> {
     cached_id(header, CacheSlot::Format, pos, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_qual_and_fallback_agree_with_strtod() {
+        let check = |token: &str| {
+            let s = format!("prefix{token}\0\0\0\0");
+            let expected = if token == "." {
+                encoding::float_missing()
+            } else {
+                number::strtod(s.as_bytes(), 6).0 as f32
+            };
+            assert_eq!(
+                parse_qual(s.as_bytes(), 6, 6 + token.len()).to_bits(),
+                expected.to_bits(),
+                "{token}"
+            );
+        };
+        for token in [
+            "",
+            ".",
+            "0",
+            "00009",
+            "16777215",
+            "16777216",
+            "16777217",
+            "999999999",
+            "1000000000",
+            "1.2",
+            ".3",
+            "1e-8",
+            "1e9999",
+            "-0",
+            "-99",
+            "+8",
+            "1x",
+            "NaN",
+            "Inf",
+            "0x4p1",
+            " 44",
+            "42:9",
+        ] {
+            check(token);
+        }
+        for i in 0..1000u32 {
+            check(&(i.wrapping_mul(17005297) % 1000000000).to_string());
+        }
+    }
 }

@@ -278,8 +278,12 @@ pub fn push_floats(s: &mut Vec<u8>, a: &[f32]) {
 /// Appends a typed character vector (HTSlib's `bcf_enc_vchar`).
 #[inline]
 pub fn enc_vchar(s: &mut Vec<u8>, a: &[u8]) {
-    enc_size(s, a.len(), BcfType::Char as u8);
-    s.extend_from_slice(a);
+    if let [c] = *a {
+        s.extend_from_slice(&[0x10 | BcfType::Char as u8, c]);
+    } else {
+        enc_size(s, a.len(), BcfType::Char as u8);
+        s.extend_from_slice(a);
+    }
 }
 
 /// Decodes one integer of raw type `ty` at `p[0..]` (HTSlib's `bcf_dec_int1`), returning the

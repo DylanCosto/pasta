@@ -114,6 +114,8 @@ impl RecordError {
 
 /// Set in `unpacked` when a value needs 64 bits (HTSlib's `BCF_IS_64BIT`).
 pub(crate) const IS_64BIT: u32 = 1 << 30;
+/// A VCF projection stopped before FILTER. The packed block ends at ALT.
+pub(crate) const FILTER_SKIPPED: u32 = 1 << 29;
 
 pub(crate) const DIRTY_ID: u8 = 1;
 pub(crate) const DIRTY_ALS: u8 = 2;
@@ -792,8 +794,21 @@ impl Record {
 
     // ---- unpacking ----
 
+    // A VCF scan limited to STR has no encoded FILTER. If a caller later
+    // needs the remaining fields or a complete BCF block, represent the
+    // unavailable value with the normal empty descriptor.
+    #[inline]
+    fn complete_filter(&mut self) {
+        if self.unpacked & FILTER_SKIPPED != 0 {
+            enc_vint(&mut self.shared, &[], None);
+            self.unpacked &= !FILTER_SKIPPED;
+        }
+    }
+
     /// Decodes parts of the record (HTSlib's `bcf_unpack`). Unpacking FILTER implies the
     /// alleles, and INFO all site fields. Already decoded parts are not redone.
+    /// This cannot recover fields skipped by a VCF projection. Skipped
+    /// fields are empty even if the original line contained values.
     pub fn unpack(&mut self, which: Unpack) {
         if self.shared.is_empty() {
             return;
@@ -822,6 +837,7 @@ impl Record {
             self.unpacked |= Unpack::STR.bits();
         }
         if which & Unpack::FLT.bits() != 0 && self.unpacked & Unpack::FLT.bits() == 0 {
+            self.complete_filter();
             let mut p = self.unpack_size[0] + self.unpack_size[1];
             let start = p;
             self.d.flt.clear();
@@ -922,6 +938,7 @@ impl Record {
     /// Re-encodes edited parts into the BCF blocks (HTSlib's `bcf1_sync`), dropping fields
     /// marked for removal. Called before writing BCF and by [`Self::copy_from`].
     pub fn sync(&mut self) {
+        self.complete_filter();
         let shared_rebuilt = if self.shared.is_empty() {
             // A record built through the API: encode everything.
             let mut tmp = std::mem::take(&mut self.shared);
@@ -1188,6 +1205,19 @@ impl Record {
 /// Appends a sized typed array as text, as HTSlib's `bcf_fmt_sized_array` does for ID and
 /// alleles, returning the position after it.
 pub(crate) fn fmt_sized_array_into(out: &mut Vec<u8>, data: &[u8], p: usize) -> usize {
+    // A zero-length ID and single-byte REF or ALT are common.
+    if data[p] == BcfType::Char as u8 {
+        out.push(b'.');
+        return p + 1;
+    }
+    if data[p] == 0x10 | BcfType::Char as u8 {
+        if let Some(&c) = data.get(p + 1)
+            && c != 0
+        {
+            out.push(c);
+        }
+        return p + 2;
+    }
     let (n, ty, used) = encoding::dec_size(&data[p..]);
     let start = p + used;
     let n = n.max(0) as usize;
@@ -1332,6 +1362,49 @@ mod tests {
             let again: Vec<Vec<u8>> = rec.peek_alleles().map(<[u8]>::to_vec).collect();
             assert_eq!(again, decoded, "{alts}");
         }
+    }
+
+    #[test]
+    fn skipped_vcf_fields_stay_empty_on_unpack_and_sync() -> std::io::Result<()> {
+        use crate::variant::{bcf, vcf};
+        let mut header = Header::parse(
+            b"##fileformat=VCFv4.3\n##contig=<ID=1>\n\
+              ##FILTER=<ID=q,Description=\"low\">\n\
+              ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"depth\">\n\
+              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        )
+        .expect("valid header");
+        let mut record = Record::new();
+        for edit in [false, true] {
+            let mut line = b"1\t5\t.\tAA\tC\t30\tq\tDP=77".to_vec();
+            record.set_max_unpack(Unpack::STR);
+            vcf::parse(&mut header, &mut line, &mut record).expect("valid VCF");
+            record.unpack(Unpack::STR);
+            assert!(!record.has_filter_in(&[-1, 0, 1]));
+            record.remove_all_info(&header);
+            record.set_max_unpack(Unpack::ALL);
+            if edit {
+                record.unpack(Unpack::ALL);
+                assert!(record.filters().is_empty());
+                assert_eq!(record.n_info, 0);
+                assert!(record.add_filter(0));
+                record
+                    .update_info_i32(&header, b"DP", &[11])
+                    .expect("new DP");
+            }
+            let mut packed = Vec::new();
+            bcf::encode_record(&header, &mut record, &mut packed).expect("encode");
+            let mut decoded = Record::new();
+            bcf::read_record(&mut packed.as_slice(), &header, &mut decoded)?;
+            let mut text = Vec::new();
+            vcf::format_record(&header, &decoded, &mut text).expect("format");
+            if edit {
+                assert_eq!(text, b"1\t5\t.\tAA\tC\t30\tPASS\tDP=11\n");
+            } else {
+                assert_eq!(text, b"1\t5\t.\tAA\tC\t30\t.\t.\n");
+            }
+        }
+        Ok(())
     }
 
     #[test]

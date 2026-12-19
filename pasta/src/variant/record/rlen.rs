@@ -91,7 +91,15 @@ pub(crate) fn get_rlen(header: &Header, v: &Record) -> i64 {
     let e = shared.len();
     let mut f = 0usize;
     let n_allele = v.n_allele as usize;
-    let mut svlenals = vec![0u8; 1 + n_allele / 8];
+    // One bit per allele. Use a small local buffer for common sites.
+    let mut local = [0u8; 8];
+    let mut extra;
+    let svlenals: &mut [u8] = if n_allele < local.len() * 8 {
+        &mut local
+    } else {
+        extra = vec![0; 1 + n_allele / 8];
+        &mut extra
+    };
     let mut use_svlen = false;
     let mut gvcf = false;
     let mut len_ref: i64 = 0;
@@ -332,6 +340,47 @@ mod tests {
     }
 
     #[test]
+    fn vcf_lengths_match_packed_lengths_across_header_changes() {
+        let mut header = Header::parse(
+            b"##fileformat=VCFv4.3\n##contig=<ID=1>\n\
+            ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"depth\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        )
+        .unwrap();
+        for (line, len) in [
+            ("1\t0\t.\tA\t.\t.\t.\t.", 1),
+            ("1\t20\t.\tACG\tC\t.\t.\tDP=0", 3),
+            ("1\t21\t.\tAC\t<DEL>\t.\t.\tDP=12", 2),
+            ("1\t22\t.\t\tC\t.\t.\t.", 1),
+        ] {
+            assert_eq!(rlens(&mut header, line), (len, len), "{line}");
+        }
+        let mut header = Header::parse(
+            b"##fileformat=VCFv4.3\n##contig=<ID=1>\n\
+            ##INFO=<ID=END,Number=1,Type=Integer,Description=\"end\">\n\
+            ##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"length\">\n\
+            ##FORMAT=<ID=LEN,Number=1,Type=Integer,Description=\"length\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n",
+        )
+        .unwrap();
+        for (line, len) in [
+            ("1\t30\t.\tAC\tC\t.\t.\t.\tLEN\t.\t20", 2),
+            ("1\t31\t.\tAC\t<*>\t.\t.\t.\tLEN\t5\t20", 20),
+            ("1\t32\t.\tC\t<NON_REF>\t.\t.\tEND=51\tLEN\t.\t.", 20),
+            ("1\t33\t.\tC\t<DEL>\t.\t.\tSVLEN=-50\tLEN\t.\t.", 51),
+            ("1\t34\t.\tA\t<DEL>\t.\t.\tEND=.\tLEN\t.\t.", 1),
+        ] {
+            assert_eq!(rlens(&mut header, line), (len, len), "{line}");
+            let mut rec = Record::new();
+            rec.set_max_unpack(Unpack::STR);
+            crate::variant::vcf::parse_shared(&header, &mut line.as_bytes().to_vec(), &mut rec)
+                .unwrap();
+            assert_eq!(rec.rlen, get_rlen(&header, &rec));
+            assert!(rec.rlen <= 2);
+        }
+    }
+
+    #[test]
     fn svlen_counts_only_svlen_on_ref_alleles_at_every_alt_index() {
         let mut header = Header::parse(
             b"##fileformat=VCFv4.2\n##contig=<ID=1,length=100000>\n\
@@ -346,6 +395,15 @@ mod tests {
         }
         // The SVLEN of an `<INS>` at ALT 16 is not on REF, even with a `<DEL>` at ALT 8.
         lines.push(sv_line(16, &[(8, "<DEL>", "-50"), (16, "<INS>", "1000")]));
+        for n in [62, 63, 64, 65, 129] {
+            let mut alt = (1..n).map(|i| format!("<INS:{i}>")).collect::<Vec<_>>();
+            alt.push("<DEL>".to_owned());
+            lines.push(format!(
+                "1\t100\t.\tA\t{}\t.\t.\tSVLEN={}-50",
+                alt.join(","),
+                ".,".repeat(n - 1)
+            ));
+        }
         for line in lines {
             assert_eq!(rlens(&mut header, &line), (51, 51), "{line}");
         }
