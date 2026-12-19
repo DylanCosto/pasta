@@ -39,9 +39,24 @@ pub struct Reader<R> {
     // Only an absolute seek establishes the compressed origin. The inner
     // reader may have been at an arbitrary offset when we received it.
     can_rewind: bool,
+    history: super::block::History,
 }
 
 impl<R> Reader<R> {
+    /// Sets how many extra decoded blocks to retain for overlapping seeks.
+    ///
+    /// The default is zero. After the first absolute seek, up to `blocks`
+    /// previous blocks can be revisited without reading or inflating them
+    /// again. Each holds up to 64 KiB of decoded data. Blocks are retained
+    /// only as they are read. A seek outside the window discards its contents.
+    ///
+    /// While replaying earlier data, the underlying reader is ahead of the
+    /// logical position. Reducing the capacity preserves any pending blocks
+    /// until they are consumed. Use this only on streams whose bytes do not change.
+    pub fn set_seek_cache_capacity(&mut self, blocks: usize) {
+        self.history.set_capacity(blocks);
+    }
+
     /// Returns a reference to the underlying reader.
     ///
     /// # Examples
@@ -58,6 +73,9 @@ impl<R> Reader<R> {
 
     /// Returns a mutable reference to the underlying reader.
     ///
+    /// Pending cached blocks, if any, are read before consuming more from
+    /// this stream. Seeking invalidates the cache after mutable access.
+    ///
     /// # Examples
     ///
     /// ```
@@ -71,7 +89,10 @@ impl<R> Reader<R> {
         &mut self.inner
     }
 
-    /// Unwraps and returns the underlying writer.
+    /// Unwraps and returns the underlying reader.
+    ///
+    /// The inner cursor can be ahead while replaying cached blocks. See
+    /// [`Self::set_seek_cache_capacity`].
     ///
     /// # Examples
     ///
@@ -169,6 +190,14 @@ where
 
     fn read_block(&mut self) -> io::Result<usize> {
         use self::frame::parse_block;
+        if let Some(end) = self
+            .history
+            .advance(&mut self.block, self.can_rewind, self.position)
+        {
+            self.position = end;
+            self.data_end = end;
+            return Ok(self.block.data().len());
+        }
         // Keep the known position only on success. An error can consume an
         // unknown number of bytes, so the next seek must reposition the stream.
         let can_rewind = std::mem::take(&mut self.can_rewind);
@@ -191,10 +220,10 @@ where
 {
     /// Seeks the stream to the given virtual position.
     ///
-    /// After a successful seek, another seek within the buffered block only
-    /// moves its cursor. For another block the reader seeks to the compressed
-    /// offset, decompresses the block and moves its cursor to the requested byte.
-    /// Calling [`Self::get_mut`] disables reuse of the current block.
+    /// After a successful seek, positions in the current block and the optional
+    /// [seek cache](Self::set_seek_cache_capacity) can be reached without
+    /// reading the underlying stream. Calling [`Self::get_mut`] forces the
+    /// next seek to reposition the underlying stream.
     ///
     /// # Examples
     ///
@@ -209,10 +238,18 @@ where
         if self.can_rewind && self.block.seek_within(pos) {
             return Ok(pos);
         }
+        if self.can_rewind
+            && let Some(end) = self.history.seek(&mut self.block, pos)
+        {
+            self.position = end;
+            self.data_end = end;
+            return Ok(pos);
+        }
         self.can_rewind = false;
         let (cpos, upos) = pos.into();
 
         self.inner.seek(SeekFrom::Start(cpos))?;
+        self.history.clear();
         self.position = cpos;
         self.data_end = cpos;
 
@@ -267,7 +304,10 @@ where
         // If a new block is about to be read and the given buffer is guaranteed to be larger than
         // the next block, reading to the block buffer can be skipped. The uncompressed data is
         // decoded into the given buffer to avoid having to subsequently recopy it from the block.
-        if !self.block.data().has_remaining() && buf.len() >= BGZF_MAX_ISIZE {
+        if !self.block.data().has_remaining()
+            && buf.len() >= BGZF_MAX_ISIZE
+            && self.history.can_read_directly(self.can_rewind)
+        {
             self.read_block_into_buf(buf)
         } else {
             let mut src = self.fill_buf()?;

@@ -53,6 +53,13 @@ the owned iterator for whole records. To stop early, use `for_each_record_while`
 BAM and variant scans resume at the next record. CRAM resumes at the next
 container, skipping the rest of the one already read.
 
+For nearby indexed BAM queries, keep one reader open. After a seek, both
+BGZF readers can reuse the current block. To keep more blocks, call
+`reader.get_mut().set_seek_cache_capacity(8)` on a `bam::io::Reader`
+created with `Reader::new(file)`. The argument counts extra decoded blocks
+(up to 64 KiB of data each). Set it to zero for widely spaced requests.
+Use a stable input file and avoid moving the inner cursor between queries.
+
 ## Performance
 
 Against noodles 0.119.0 (noodles-bam 0.98, -cram 0.102, -vcf 0.96, -bcf 0.94, -bgzf 0.52) on a

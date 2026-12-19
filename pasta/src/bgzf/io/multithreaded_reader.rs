@@ -77,9 +77,15 @@ pub struct MultithreadedReader<R> {
     buffer: Buffer,
     // An absolute seek establishes the compressed origin of buffered data.
     can_rewind: bool,
+    history: super::block::History,
     /// The blocks the reader thread had read ahead when it was paused, which are read before the
     /// inner reader is read again.
     read_ahead: VecDeque<Buffered>,
+    // Reuse the read-ahead buffers discarded by an indexed seek.
+    spares: Vec<Buffer>,
+    // Prefetch fewer frames immediately after a seek. Expand to the
+    // normal limit once the query has consumed a full window.
+    expand_after: usize,
     /// Whether the reader thread could not be started, so that blocks are read and inflated on
     /// the calling thread from then on.
     serial: bool,
@@ -88,6 +94,20 @@ pub struct MultithreadedReader<R> {
 }
 
 impl<R> MultithreadedReader<R> {
+    /// Sets how many extra decoded blocks to retain for overlapping seeks.
+    ///
+    /// The default is zero. After the first absolute seek, up to `blocks`
+    /// previous blocks can be revisited without reading or inflating them
+    /// again. Each holds up to 64 KiB of decoded data. Blocks are retained
+    /// only as they are read. A seek outside the window discards its contents.
+    ///
+    /// While replaying earlier data, the underlying reader is ahead of the
+    /// logical position. Reducing the capacity preserves any pending blocks
+    /// until they are consumed. Use this only on streams whose bytes do not change.
+    pub fn set_seek_cache_capacity(&mut self, blocks: usize) {
+        self.history.set_capacity(blocks);
+    }
+
     /// Returns the current position of the stream.
     ///
     /// # Examples
@@ -242,7 +262,10 @@ where
             data_end: 0,
             buffer: Buffer::default(),
             can_rewind: false,
+            history: Default::default(),
             read_ahead: VecDeque::new(),
+            spares: Vec::new(),
+            expand_after: 0,
             serial: false,
             max_batch: MAX_BATCH,
         })
@@ -294,8 +317,15 @@ where
         let (read_tx, read_rx) = crossbeam_channel::bounded(buffer_count);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(buffer_count);
 
-        for _ in 0..buffer_count {
-            recycle_tx.send(Buffer::default()).unwrap();
+        let initial = if self.expand_after != 0 {
+            self.worker_count.get() + NON_WORKER_COUNT
+        } else {
+            buffer_count
+        };
+        for _ in 0..initial {
+            recycle_tx
+                .send(self.spares.pop().unwrap_or_default())
+                .unwrap();
         }
 
         // The reader and the pool go to the thread once it runs, so that they stay here when it
@@ -342,7 +372,7 @@ where
 
         // Without buffers, the reader thread reads no more frames and ends.
         drop(recycle_tx);
-        recycle_rx.try_iter().for_each(drop);
+        self.spares.extend(recycle_rx.try_iter());
 
         // The blocks read ahead (and their errors and panics) are kept, to be read in order.
         while let Ok(buffered_rx) = read_rx.recv() {
@@ -359,7 +389,35 @@ where
         self.state = State::Paused((inner, pool));
     }
 
+    fn recycle(&mut self, buffer: Buffer) {
+        let State::Running { recycle_tx, .. } = &self.state else {
+            return;
+        };
+        let _ = recycle_tx.send(buffer);
+        if self.expand_after == 0 {
+            return;
+        }
+        self.expand_after -= 1;
+        if self.expand_after == 0 {
+            let initial = self.worker_count.get() + NON_WORKER_COUNT;
+            let full = buffer_count(self.worker_count.get(), self.max_batch);
+            // The channel has capacity for `full` buffers. An indexed seek
+            // only started `initial` of them. Release the remainder once.
+            for _ in initial..full {
+                let _ = recycle_tx.send(self.spares.pop().unwrap_or_default());
+            }
+        }
+    }
+
     fn read_block(&mut self) -> io::Result<()> {
+        if let Some(end) =
+            self.history
+                .advance(&mut self.buffer.block, self.can_rewind, self.position)
+        {
+            self.position = end;
+            self.data_end = end;
+            return Ok(());
+        }
         // Leave reuse disabled on errors, where the next frame's position
         // is not necessarily known.
         let can_rewind = mem::take(&mut self.can_rewind);
@@ -388,9 +446,7 @@ where
                 self.position += buffer.block.size();
 
                 let prev_buffer = mem::replace(&mut self.buffer, buffer);
-                if let State::Running { recycle_tx, .. } = &self.state {
-                    recycle_tx.send(prev_buffer).ok();
-                }
+                self.recycle(prev_buffer);
 
                 if self.buffer.block.data().len() > 0 {
                     self.data_end = self.position;
@@ -532,10 +588,23 @@ where
         if self.can_rewind && self.buffer.block.seek_within(pos) {
             return Ok(pos);
         }
+        if self.can_rewind
+            && let Some(end) = self.history.seek(&mut self.buffer.block, pos)
+        {
+            self.position = end;
+            self.data_end = end;
+            return Ok(pos);
+        }
         let (cpos, upos) = pos.into();
 
         self.get_mut().seek(SeekFrom::Start(cpos))?;
-        self.read_ahead.clear();
+        self.spares.extend(
+            self.read_ahead
+                .drain(..)
+                .filter_map(|entry| entry.ok()?.ok()),
+        );
+        self.history.clear();
+        self.expand_after = buffer_count(self.worker_count.get(), self.max_batch);
         self.position = cpos;
         self.data_end = cpos;
 

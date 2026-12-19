@@ -468,6 +468,17 @@ impl AlignmentReader {
 
         match (self, index) {
             (Self::Bam(reader), AlignmentIndex::Bam(index)) => {
+                // Nearby queries can revisit several BGZF blocks. Keep their
+                // bytes while preserving the caller's region order and repeated hits.
+                let capacity = if queries.windows(2).any(|w| w[0].near(&w[1])) {
+                    8
+                } else {
+                    0
+                };
+                match reader.get_mut() {
+                    BgzfReader::Single(r) => r.set_seek_cache_capacity(capacity),
+                    BgzfReader::Multi(r) => r.set_seek_cache_capacity(capacity),
+                }
                 for query in queries {
                     match query {
                         Query::Unmapped => {
@@ -645,6 +656,23 @@ enum Query<'a> {
 }
 
 impl Query<'_> {
+    fn region(&self) -> Option<&Region> {
+        match self {
+            Query::Unmapped => None,
+            Query::Region(r) | Query::Interval { region: r, .. } => Some(r),
+        }
+    }
+
+    fn near(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (self.region(), other.region()) else {
+            return false;
+        };
+        // Use the width of one BAI linear index interval (16,384 bases)
+        // as a hint that the two queries may revisit the same blocks.
+        let start = |r: &Region| usize::from(r.interval().start().unwrap_or(Position::MIN));
+        a.name() == b.name() && start(a).abs_diff(start(b)) < 1 << 14
+    }
+
     /// Whether this query visits a record it reads. In a region set, a record is visited only
     /// while querying the first merged interval it overlaps, so each record is visited once and
     /// in file order.

@@ -1,4 +1,7 @@
 mod data;
+mod history;
+
+pub(crate) use self::history::History;
 
 use self::data::Data;
 use crate::bgzf::{VirtualPosition, virtual_position};

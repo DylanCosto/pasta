@@ -8,10 +8,7 @@ use std::{
     },
 };
 
-use pasta::bgzf::{
-    self, VirtualPosition,
-    io::{Read as _, Seek as _},
-};
+use pasta::bgzf::{self, VirtualPosition, io::Seek as _};
 
 struct Counted {
     bytes: Cursor<Vec<u8>>,
@@ -143,4 +140,92 @@ fn first_seek_is_absolute_even_with_a_nonzero_initial_offset() -> io::Result<()>
     reader.seek(VirtualPosition::MIN)?;
     assert_eq!(reader.fill_buf()?, b"first");
     Ok(())
+}
+
+fn frames() -> io::Result<(Counted, Vec<VirtualPosition>, Vec<u8>)> {
+    let mut w = bgzf::io::Writer::new(Vec::new());
+    let mut positions = Vec::new();
+    let mut bytes = Vec::new();
+    for i in 0..16 {
+        positions.push(w.virtual_position());
+        let frame = [b'A' + i; 1024];
+        w.write_all(&frame)?;
+        w.flush()?;
+        bytes.extend_from_slice(&frame);
+    }
+    Ok((
+        Counted {
+            bytes: Cursor::new(w.finish()?),
+            seeks: Arc::default(),
+        },
+        positions,
+        bytes,
+    ))
+}
+
+fn check_history<R: bgzf::io::BufRead + bgzf::io::Seek>(
+    mut reader: R,
+    set_capacity: fn(&mut R, usize),
+    seeks: Arc<AtomicUsize>,
+    positions: &[VirtualPosition],
+    data: &[u8],
+) -> io::Result<()> {
+    set_capacity(&mut reader, 4);
+    reader.seek_to_virtual_position(positions[0])?;
+    let mut dst = vec![0; 7 * 1024 + 9];
+    reader.read_exact(&mut dst)?;
+    assert_eq!(dst, &data[..dst.len()]);
+    for i in [4, 6, 3, 5, 7, 3] {
+        let pos = VirtualPosition::from(u64::from(positions[i]) + 57);
+        reader.seek_to_virtual_position(pos)?;
+        assert_eq!(reader.virtual_position(), pos);
+        let start = i * 1024 + 57;
+        assert_eq!(reader.fill_buf()?, &data[start..(i + 1) * 1024]);
+    }
+    assert_eq!(seeks.load(Ordering::Relaxed), 1);
+
+    // Shrinking the history must not skip the remaining blocks on replay.
+    set_capacity(&mut reader, 0);
+    let mut out = vec![0; 65536];
+    let n = reader.read(&mut out)?;
+    assert!(n > 0);
+    out.truncate(n);
+    reader.read_to_end(&mut out)?;
+    assert_eq!(out, &data[3 * 1024 + 57..]);
+    set_capacity(&mut reader, 2);
+    reader.seek_to_virtual_position(positions[2])?;
+    reader.read_exact(&mut dst)?;
+    assert_eq!(dst, &data[2048..2048 + dst.len()]);
+
+    // A seek out of the window must discard both the earlier and later blocks.
+    reader.seek_to_virtual_position(positions[7])?;
+    assert_eq!(seeks.load(Ordering::Relaxed), 2);
+    reader.seek_to_virtual_position(positions[5])?;
+    assert_eq!(seeks.load(Ordering::Relaxed), 3);
+    out.clear();
+    reader.read_to_end(&mut out)?;
+    assert_eq!(out, &data[5 * 1024..]);
+    Ok(())
+}
+
+#[test]
+fn cached_blocks_replay_in_both_directions_and_evict() -> io::Result<()> {
+    let (src, positions, bytes) = frames()?;
+    let seeks = src.seeks.clone();
+    check_history(
+        bgzf::io::Reader::new(src),
+        bgzf::io::Reader::set_seek_cache_capacity,
+        seeks,
+        &positions,
+        &bytes,
+    )?;
+    let (src, positions, bytes) = frames()?;
+    let seeks = src.seeks.clone();
+    check_history(
+        bgzf::io::MultithreadedReader::new(src),
+        bgzf::io::MultithreadedReader::set_seek_cache_capacity,
+        seeks,
+        &positions,
+        &bytes,
+    )
 }

@@ -20,6 +20,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `variant::Record::format_column` borrows a packed FORMAT column and
   returns its width per sample. `SyncedReader::stream_filter` supplies a
   header-bound FILTER test for eligible sequential inputs.
+- Both BGZF readers offer `set_seek_cache_capacity` for repeated indexed
+  queries. The default retains only the current block.
 - A separate [I/O benchmark workspace](benchmarks/README.md) compares
   downstream readers, command output and compression. CI checks the generated
   fixtures and reader round trips.
@@ -36,9 +38,15 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   output reuses bounded buffers and drains earlier batches on errors.
 - Reduced CRAM tag, read-name and mate processing costs. Single-frame
   BGZF workers avoid an extra scheduling queue.
+- `ntools` caches up to eight additional BGZF blocks when querying nearby
+  BAM intervals. Multithreaded BGZF readers start with less read-ahead
+  after seeking and reuse the buffers on subsequent seeks.
+- `ntools` and `vtools` reuse the command parser on startup.
 
 ### Fixed
 
+- A retry on a BGZF reader after an inflate or checksum error no longer
+  exposes data from the failed block.
 - When writing SAM, `ntools view` now rejects BAM reference IDs below
   `-1`, including mate IDs. Only `-1` denotes a missing reference.
 

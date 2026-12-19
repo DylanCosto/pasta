@@ -50,6 +50,7 @@ impl Builder {
             data_end: 0,
             block: Block::default(),
             can_rewind: false,
+            history: Default::default(),
         }
     }
 }
