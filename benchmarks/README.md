@@ -47,8 +47,8 @@ For a baseline, copy this benchmark directory without `target/` to the other
 checkout. Compile the same way and put `pasta-io-bench`, `write_check`,
 `ntools` and `vtools` in one directory. If the baseline predates the new scans
 (e.g. 0.10.0), build its probe with `--no-default-features --features libdeflate`
-and pass `--legacy` with `--before`. This compares BAM scans with reusable records
-and CRAM scans with owned records on that baseline. The selected field sets
+and pass `--legacy` with `--before`. This compares BAM scans with reusable records,
+CRAM scans with owned records and variant folds with ordinary reads. The field sets
 and reductions stay identical. Legacy sites already use the VCF unpack limit.
 
 ## Inputs and runs
@@ -63,6 +63,12 @@ bgzip and bcftools versions because the final block and BCF bytes can vary.
 Use a separate single-sample VCF and BCF with a declared integer FORMAT/DP
 for the filter tests. Find thresholds that keep both many and few records.
 
+To exercise GT width, padding and allele count independently, run
+`python3 benchmarks/format_cases.py benchmarks/results/synthetic`.
+This uses bcftools on PATH to write five deterministic sets of calls in BCF.
+Add `--small` for a quick check. Use `--variants` with one output file
+and `--gt --only gt ac` for a comparison. Record the bcftools version.
+
 ```sh
 python3 benchmarks/run.py --csv benchmarks/results/read.csv \
     --bam sorted.bam --bai sorted.bam.bai --regions chr20:30000001-30004000 chr20:30003001-30008000 \
@@ -70,7 +76,7 @@ python3 benchmarks/run.py --csv benchmarks/results/read.csv \
     --workers 0 1 4 16 --cli target/release --hts /path/to/hts/bin
 python3 benchmarks/run.py --csv benchmarks/results/sites.csv \
     --variants benchmarks/results/cohort/kg.bcf --gt --cli target/release \
-    --workers 0 4 --only sites gt query
+    --workers 0 4 --only sites gt gt-fold ac query
 python3 benchmarks/run.py --csv benchmarks/results/select.csv \
     --variants sample.vcf.gz --filter 'FMT/DP>40' --cli target/release \
     --before /path/to/baseline --legacy --gate --rounds 9 --only select
@@ -89,21 +95,27 @@ cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --l
 |---|---|
 | `bgzf` | Inflate the entire BAM byte stream. A separate pass compares every byte to noodles. |
 | `bam-first` | Start the process, open the file, read its header and first record, then shut down. |
+| `bam-first-deferred` | The same startup test with a nonzero worker budget and eight synchronous blocks before starting any workers. Also time the eager constructor. |
 | `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. Both full decoders pass the result to `black_box`. All reduce flags and MAPQ. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
 | `sites` | Reduce contig, position and every allele byte. Compare the STR projection with ALL. Use well-formed inputs since the projection skips later VCF validation. |
-| `gt` | Materialize the GT words and count called and non-reference alleles. A separate pass compares every word against the packed FORMAT column, including vector ends. |
+| `gt` | Materialize the GT words and count called and non-reference alleles. A separate pass compares every word against the packed FORMAT column, including vector ends, then verifies each allele count against those words. |
+| `ac` | Compute all allele counts from genotypes with `calc_ac` and HTSlib's `bcf_calc_ac`. Verify called and non-reference totals against the GT reduction on valid genotypes. |
+| `gt-fold` | Use a fixed header and combine the same GT reductions in batch order. At two or more workers half (rounded down) inflate BGZF and the rest decode. Contigs and tags must be declared. |
 | `bam-count`, `cram-count`, `bam-pipe`, `cram-pipe` | Run view with FLAG 4 excluded and MAPQ at least 30, from a file or a cat pipe. |
 | `bam-sam`, `cram-sam` | Convert every record to headerless SAM text. CRAM needs the indexed reference. |
 | `bam-sam-filter`, `cram-sam-filter` | Convert records that pass the count filter. Check the complete text including tags, not just the count. |
 | `bam-regions` | Supply `--bai` and `--regions`. Compare eight extra BGZF blocks with the default on one open reader, including the header and index reads. Check the order of positions, flags and MAPQ. |
+| `bam-regions-scan` | Borrow complete query hits on the cached reader and start any workers after the first eight blocks. |
 | `bam-regions-fold` | With one or more workers, compare parallel queries with a single multithreaded BGZF reader using the same ordered checksum. |
 | `regions` | Count an ordered list of regions in an indexed BAM. Overlaps can report a record multiple times. |
 | `query` | Print CHROM, POS, REF and ALT. The bcftools comparison is serial since its query has no worker option. |
 | `view`, `select` | Print all VCF body lines or only those passing `-f PASS -i EXPR`. Verify the entire output. |
 
 Worker count zero selects the serial reader. A positive count requests that
-many workers and may also need a reader, writer or caller thread. Run
+many workers per active pool. The CLIs can run separate BGZF and record
+processing pools, plus a reader, writer and caller thread. Account for
+aggregate CPU time when comparing wall times. Run
 `write.py` on each input and report output bytes beside elapsed time. It
 inflates up to 64 MiB, times BGZF writing to memory including finish, then
 checks every byte with the opposite reader. Header and block layout can

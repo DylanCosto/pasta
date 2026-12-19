@@ -46,13 +46,29 @@ impl Check {
     }
 
     fn indexed_alignment(&mut self, record: &bam::Record) {
-        self.alignment(
+        self.indexed_bytes(
             record.flags().bits(),
             record.mapping_quality().map_or(255, u8::from),
+            record.as_ref(),
         );
+    }
+
+    fn indexed_bytes(&mut self, flags: u16, mapq: u8, record: &[u8]) {
+        self.alignment(flags, mapq);
         // Addition keeps the polynomial composable across region boundaries.
-        let pos = u64::from_le_bytes(record.as_ref()[..8].try_into().unwrap());
+        let pos = u64::from_le_bytes(record[..8].try_into().unwrap());
         self.digest = self.digest.wrapping_add(pos.rotate_left(17));
+    }
+
+    fn genotypes(&mut self, words: &[i32]) {
+        let (an, ac) = count_words(std::hint::black_box(words));
+        self.alleles(an, ac);
+    }
+
+    fn alleles(&mut self, an: u64, ac: u64) {
+        self.records += 1;
+        self.accepted += ac;
+        self.digest = self.digest.rotate_left(13) ^ (an << 32) ^ ac;
     }
 
     fn site(&mut self, rec: &variant::Record) {
@@ -123,6 +139,16 @@ fn noodles<R: BufRead>(src: R, mode: &str) -> Result<Check> {
         return Ok(check);
     }
     let mut record = noodles_bam::Record::default();
+    if mode == "noodles-first" {
+        if reader.read_record(&mut record)? == 0 {
+            return Err("empty input for first-record timing".into());
+        }
+        check.alignment(
+            record.flags().bits(),
+            record.mapping_quality().map_or(255, u8::from),
+        );
+        return Ok(check);
+    }
     while reader.read_record(&mut record)? != 0 {
         check.alignment(
             record.flags().bits(),
@@ -138,13 +164,28 @@ fn query_bam<R: bgzf::io::BufRead + bgzf::io::Seek>(
     src: R,
     index: &bam::bai::Index,
     regions: impl Iterator<Item = String>,
+    borrowed: bool,
 ) -> Result<Check> {
+    #[cfg(not(feature = "scans"))]
+    let _ = borrowed;
     let mut reader = bam::io::Reader::from(src);
     let header = reader.read_header()?;
     let mut record = bam::Record::default();
     let mut check = Check::default();
     for text in regions {
         let mut query = reader.query(&header, index, &text.parse()?)?;
+        #[cfg(feature = "scans")]
+        if borrowed {
+            query.for_each_record(|r| {
+                check.indexed_bytes(
+                    r.flags().bits(),
+                    r.mapping_quality().map_or(255, u8::from),
+                    r.as_ref(),
+                );
+                Ok::<_, io::Error>(())
+            })?;
+            continue;
+        }
         while query.read_record(&mut record)? != 0 {
             check.indexed_alignment(&record);
         }
@@ -276,13 +317,21 @@ fn count_words(data: &[i32]) -> (u64, u64) {
 }
 
 #[cfg(feature = "scans")]
-fn verify_words(h: &variant::Header, r: &variant::Record, words: &[i32]) -> Result<()> {
+fn verify_words(
+    h: &variant::Header,
+    r: &mut variant::Record,
+    words: &[i32],
+    expected: &mut Vec<i32>,
+    observed: &mut Vec<i32>,
+) -> Result<()> {
     use variant::encoding::INT32_VECTOR_END;
     let id = h.id(b"GT").ok_or("no GT header")?;
     let (values, width) = r.format_column(h, id)?;
     if values.len() != words.len() || (width == 0 && !words.is_empty()) {
         return Err("wrong number of genotype words".into());
     }
+    expected.clear();
+    expected.resize(r.allele_count(), 0);
     let mut ended = false;
     for (i, &word) in words.iter().enumerate() {
         if i % width == 0 {
@@ -293,8 +342,49 @@ fn verify_words(h: &variant::Header, r: &variant::Record, words: &[i32]) -> Resu
         if word != if ended { INT32_VECTOR_END } else { value } {
             return Err(format!("GT word {i} differs at {}:{}", r.rid(), r.pos() + 1).into());
         }
+        if word >= 2 {
+            let allele = (word as usize >> 1) - 1;
+            *expected.get_mut(allele).ok_or("invalid allele index")? += 1;
+        }
+    }
+    use variant::utils::{AcSource, calc_ac};
+    if !calc_ac(h, r, observed, AcSource::Genotypes)? || observed != expected {
+        return Err(format!("allele counts differ at {}:{}", r.rid(), r.pos() + 1).into());
     }
     Ok(())
+}
+
+#[cfg(feature = "scans")]
+fn genotype_fold(path: &str, threads: usize) -> Result<Check> {
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    let io = threads / 2;
+    let workers = NonZeroUsize::new(threads - io).ok_or("provide workers")?;
+    let mut reader = variant::io::Reader::open(path, io)?;
+    let header = reader.read_header()?;
+    let mut check = Check::default();
+    reader
+        .fold_records(
+            &header,
+            variant::Unpack::empty(),
+            workers,
+            |(part, words): &mut (Check, Vec<i32>), header, record| {
+                record.get_genotypes(header, words)?;
+                part.genotypes(words);
+                Ok::<_, Error>(())
+            },
+            |(part, _)| {
+                // Rotation distributes over XOR. Rotate the prefix once for each
+                // record processed by this worker, then combine the two checks.
+                check.records += part.records;
+                check.accepted += part.accepted;
+                check.digest =
+                    check.digest.rotate_left((part.records % 64) as u32 * 13) ^ part.digest;
+                Ok(())
+            },
+        )
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    Ok(check)
 }
 
 fn variants(path: &str, mode: &str, threads: usize) -> Result<Check> {
@@ -313,23 +403,30 @@ fn variants(path: &str, mode: &str, threads: usize) -> Result<Check> {
     let mut line = Vec::new();
     let mut rec = Record::new();
     let mut buf = Vec::new();
+    #[cfg(feature = "scans")]
+    let (mut expected, mut observed) = (Vec::new(), Vec::new());
     if mode == "sites" {
         rec.set_max_unpack(Unpack::STR);
     }
     while reader.read_record(&mut header, &mut line, &mut rec)? {
         match mode {
+            "ac" => {
+                use variant::utils::{AcSource, calc_ac};
+                if !calc_ac(&header, &mut rec, &mut buf, AcSource::Genotypes)? {
+                    return Err("no GT in record".into());
+                }
+                let ac = buf[1..].iter().map(|&x| x as u64).sum::<u64>();
+                check.alleles(buf[0] as u64 + ac, ac);
+            }
             "gt" | "gt-verify" => {
                 rec.get_genotypes(&header, &mut buf)?;
                 if mode == "gt-verify" {
                     #[cfg(feature = "scans")]
-                    verify_words(&header, &rec, &buf)?;
+                    verify_words(&header, &mut rec, &buf, &mut expected, &mut observed)?;
                     #[cfg(not(feature = "scans"))]
                     return Err("verification requires the scans feature".into());
                 }
-                let (an, ac) = count_words(std::hint::black_box(&buf));
-                check.records += 1;
-                check.accepted += ac;
-                check.digest = check.digest.rotate_left(13) ^ (an << 32) ^ ac;
+                check.genotypes(&buf);
             }
             "sites" | "sites-full" => {
                 rec.unpack(if mode == "sites" {
@@ -352,7 +449,9 @@ fn main() -> Result<()> {
     let threads = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
     let workers = NonZeroUsize::new(threads);
     let check = match mode.as_str() {
-        "sites" | "sites-full" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
+        #[cfg(feature = "scans")]
+        "gt-fold" => genotype_fold(&path, threads)?,
+        "sites" | "sites-full" | "ac" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
         "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" => {
             pasta_cram(&path, &mode, workers, args.next().as_deref())?
         }
@@ -382,7 +481,7 @@ fn main() -> Result<()> {
             )?;
             check
         }
-        "regions" | "regions-default" => {
+        "regions" | "regions-default" | "regions-scan" => {
             let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
             if args.len() == 0 {
                 return Err("provide at least one region".into());
@@ -391,28 +490,33 @@ fn main() -> Result<()> {
             // With the legacy feature set both modes use the unmodified API.
             match workers {
                 Some(n) => {
+                    #[cfg(not(feature = "scans"))]
                     let reader = bgzf::io::MultithreadedReader::with_worker_count(n, src);
                     #[cfg(feature = "scans")]
                     let reader = {
-                        let mut reader = reader;
-                        if mode == "regions" {
+                        let mut reader = if mode == "regions-scan" {
+                            bgzf::io::MultithreadedReader::with_deferred_start(n, 8, src)
+                        } else {
+                            bgzf::io::MultithreadedReader::with_worker_count(n, src)
+                        };
+                        if mode != "regions-default" {
                             reader.set_seek_cache_capacity(8);
                         }
                         reader
                     };
-                    query_bam(reader, &index, args)?
+                    query_bam(reader, &index, args, mode == "regions-scan")?
                 }
                 None => {
                     let reader = bgzf::io::Reader::new(src);
                     #[cfg(feature = "scans")]
                     let reader = {
                         let mut reader = reader;
-                        if mode == "regions" {
+                        if mode != "regions-default" {
                             reader.set_seek_cache_capacity(8);
                         }
                         reader
                     };
-                    query_bam(reader, &index, args)?
+                    query_bam(reader, &index, args, mode == "regions-scan")?
                 }
             }
         }
@@ -451,7 +555,16 @@ fn main() -> Result<()> {
             println!("bytes {n}");
             return Ok(());
         }
-        "noodles" | "noodles-decode" => match workers {
+        #[cfg(feature = "scans")]
+        "first-deferred" => pasta_bam(
+            bgzf::io::MultithreadedReader::with_deferred_start(
+                workers.ok_or("first-deferred needs a worker count")?,
+                8,
+                open(&path)?,
+            ),
+            "first",
+        )?,
+        "noodles" | "noodles-decode" | "noodles-first" => match workers {
             Some(n) => noodles(
                 noodles_bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
                 &mode,

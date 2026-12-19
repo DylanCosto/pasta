@@ -69,6 +69,7 @@ def arguments():
 def cases(suite, a):
     probe = "pasta-io-bench"
     selected = set()
+    verified_gt = False
 
     def enabled(name):
         if not a.only or name in a.only:
@@ -77,21 +78,27 @@ def cases(suite, a):
         return False
 
     def api(name, path, n, op, *extra, compare=()):
+        nonlocal verified_gt
         if not enabled(name):
             return
         args = [path, str(n), *extra]
         if op == "inflate":
             subprocess.run([a.bench / probe, "verify-inflate", *args], check=True)
-        if op == "gt" and n == a.workers[0]:
+        if op in {"gt", "gt-fold", "ac"} and not verified_gt:
             subprocess.run([a.bench / probe, "gt-verify", path], check=True)
+            verified_gt = True
         commands = {"pasta": [a.bench / probe, op, *args]}
         if a.before:
             fallback = {"scan": "reuse", "cram-scan": "cram-owned",
-                        "cram-scan-full": "cram-full", "regions-fold": "regions"}
+                        "cram-scan-full": "cram-full", "regions-fold": "regions",
+                        "regions-scan": "regions", "gt-fold": "gt",
+                        "first-deferred": "first"}
             old = fallback.get(op, op) if a.legacy else op
             commands["before"] = [a.before / probe, old, *args]
         if a.hts_gt and op == "gt" and n == 0:
             commands["htslib"] = [a.hts_gt, path]
+        if a.hts_gt and op == "ac" and n == 0:
+            commands["htslib"] = [a.hts_gt, path, "ac"]
         for other in compare:
             commands[other] = [a.bench / probe, other, *args]
         suite.case(f"{name}-{n}", commands, path)
@@ -117,7 +124,10 @@ def cases(suite, a):
                 api("cram-full", a.cram, n, "cram-scan-full", a.reference, compare=["cram-full"])
         if a.bam:
             api("bgzf", a.bam, n, "inflate", compare=["noodles-inflate"])
-            api("bam-first", a.bam, n, "first")
+            api("bam-first", a.bam, n, "first", compare=["noodles-first"])
+            if n:
+                api("bam-first-deferred", a.bam, n, "first-deferred",
+                    compare=["first", "noodles-first"])
             api("bam-read", a.bam, n, "reuse", compare=["noodles"])
             api("bam-scan", a.bam, n, "scan", compare=["reuse", "noodles"])
             api("bam-iter", a.bam, n, "iter", compare=["reuse"])
@@ -125,6 +135,8 @@ def cases(suite, a):
             if a.bai:
                 api("bam-regions", a.bam, n, "regions", a.bai, *a.regions,
                     compare=["regions-default"])
+                api("bam-regions-scan", a.bam, n, "regions-scan", a.bai, *a.regions,
+                    compare=["regions"])
                 if n:
                     api("bam-regions-fold", a.bam, n, "regions-fold", a.bai, *a.regions,
                         compare=["regions"])
@@ -132,6 +144,9 @@ def cases(suite, a):
             api("sites", a.variants, n, "sites", compare=["sites-full"])
             if a.gt:
                 api("gt", a.variants, n, "gt")
+                api("ac", a.variants, n, "ac", compare=["gt"])
+                if n >= 2:
+                    api("gt-fold", a.variants, n, "gt-fold", compare=["gt"])
         if not a.cli:
             continue
         for fmt, path in [("bam", a.bam), ("cram", a.cram)]:

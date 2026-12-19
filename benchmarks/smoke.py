@@ -51,7 +51,7 @@ def smoke(d, cli, bench):
             raise RuntimeError(f"unexpected counts in {src}")
     # t:1-70 includes 18 records, t:60-100 includes 25. Count the first
     # region twice, preserving every overlap in request order.
-    for op in ("regions", "regions-default", "regions-fold"):
+    for op in ("regions", "regions-default", "regions-scan", "regions-fold"):
         cmd = [probe, op, "t.bam", "2", "t.bam.bai", "t:1-70", "t:60-100", "t:1-70"]
         if int(subprocess.check_output(cmd, cwd=d).split()[0]) != 61:
             raise RuntimeError(f"unexpected indexed count in {op}")
