@@ -20,11 +20,15 @@ use crate::runs::write_raw_record;
 
 /// Raw record bytes per batch. Large enough to amortize channel traffic, small enough that
 /// batches spread evenly across workers.
-const BATCH_CAPACITY: usize = 1 << 20;
+const BATCH_CAPACITY: usize = 1 << 19;
 
 /// Batches in flight per worker before the reader blocks: queued, being formatted, or formatted
 /// but not yet written. This bounds memory when the output is slower than formatting.
-const QUEUE_DEPTH_PER_WORKER: usize = 4;
+const QUEUE_DEPTH_PER_WORKER: usize = 2;
+
+// The record crossing the limit belongs to the batch. Let most such
+// records fit without reallocating and copying the full batch.
+const RAW_CAPACITY: usize = BATCH_CAPACITY + (1 << 16);
 
 /// A unit of work: raw BAM records to format, or text (e.g., the header) to pass through.
 enum Job {
@@ -32,15 +36,38 @@ enum Job {
     Text(Vec<u8>),
 }
 
-type Batch = (u64, Vec<u8>);
-type Formatted = (u64, io::Result<Vec<u8>>);
+/// A permit carries the previous batch's buffers back to the producer.
+/// Both vectors stay owned by a single thread at each stage.
+#[derive(Default)]
+struct Buffers {
+    raw: Vec<u8>,
+    text: Vec<u8>,
+}
+
+impl Buffers {
+    fn recycle(mut self) -> Self {
+        // Never retain preformatted CRAM containers or oversized records.
+        if self.raw.is_empty()
+            || self.raw.capacity() > 2 * RAW_CAPACITY
+            || self.text.capacity() > 4 * RAW_CAPACITY
+        {
+            return Self::default();
+        }
+        self.raw.clear();
+        self.text.clear();
+        self
+    }
+}
+
+type Batch = (u64, Buffers);
+type Formatted = (u64, io::Result<Buffers>);
 
 pub struct ParallelSamWriter {
     batch: Vec<u8>,
     next_id: u64,
     /// One permit per batch that may be in flight; the writer thread returns each once the batch
     /// is written.
-    permits: Receiver<()>,
+    permits: Receiver<Buffers>,
     // A CRAM decoder can send preformatted text for the whole file.
     // Start formatters only when the first raw BAM batch arrives.
     formatters: Option<(Arc<sam::Header>, usize)>,
@@ -64,7 +91,7 @@ impl ParallelSamWriter {
 
         for _ in 0..in_flight {
             permits_tx
-                .send(())
+                .send(Buffers::default())
                 .expect("the permit channel has room for every permit");
         }
 
@@ -73,7 +100,7 @@ impl ParallelSamWriter {
         let writer = thread::spawn(move || write_in_order(sink, &done_rx, &permits_tx));
 
         Self {
-            batch: Vec::with_capacity(BATCH_CAPACITY),
+            batch: Vec::with_capacity(RAW_CAPACITY),
             next_id: 0,
             permits: permits_rx,
             formatters: Some((header, workers)),
@@ -106,7 +133,7 @@ impl ParallelSamWriter {
             return Ok(());
         }
 
-        let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(BATCH_CAPACITY));
+        let batch = std::mem::take(&mut self.batch);
         self.send(Job::Records(batch))
     }
 
@@ -117,12 +144,22 @@ impl ParallelSamWriter {
         // Both channels together can hold at most one batch per permit.
         // Text can bypass the formatters. Its ID still orders it after
         // any earlier raw batches that are being formatted.
-        if self.permits.recv().is_ok()
+        if let Ok(mut buffers) = self.permits.recv()
             && let Some(done) = &self.done
         {
             let sent = match job {
-                Job::Text(text) => done.send((id, Ok(text))).is_ok(),
+                Job::Text(text) => done
+                    .send((
+                        id,
+                        Ok(Buffers {
+                            raw: Vec::new(),
+                            text,
+                        }),
+                    ))
+                    .is_ok(),
                 Job::Records(batch) => {
+                    self.batch = std::mem::replace(&mut buffers.raw, batch);
+                    self.batch.reserve(RAW_CAPACITY);
                     if let Some((header, workers)) = self.formatters.take() {
                         let (tx, rx) = crossbeam_channel::bounded(workers * QUEUE_DEPTH_PER_WORKER);
                         for _ in 0..workers {
@@ -137,7 +174,7 @@ impl ParallelSamWriter {
                     }
                     self.work
                         .as_ref()
-                        .is_some_and(|tx| tx.send((id, batch)).is_ok())
+                        .is_some_and(|tx| tx.send((id, buffers)).is_ok())
                 }
             };
             if sent {
@@ -187,7 +224,7 @@ fn format_batches(header: &sam::Header, work: &Receiver<Batch>, done: &Sender<Fo
     for (id, batch) in work {
         // A panic still sends a result: a batch that never arrives would leave the writer waiting
         // for it, and the reader for permits, forever.
-        let result = panic::catch_unwind(AssertUnwindSafe(|| format_batch(header, &batch)))
+        let result = panic::catch_unwind(AssertUnwindSafe(|| format_batch(header, batch)))
             .unwrap_or_else(|_| Err(io::Error::other("SAM formatting thread panicked")));
 
         if done.send((id, result)).is_err() {
@@ -196,18 +233,23 @@ fn format_batches(header: &sam::Header, work: &Receiver<Batch>, done: &Sender<Fo
     }
 }
 
-fn format_batch(header: &sam::Header, batch: &[u8]) -> io::Result<Vec<u8>> {
+fn format_batch(header: &sam::Header, mut batch: Buffers) -> io::Result<Buffers> {
     // SAM text is usually about twice the size of the raw BAM record.
-    let mut text = Vec::with_capacity(batch.len() * 2);
-    let mut reader = bam::io::Reader::from(batch);
-    reader.for_each_record(|record| record.append_sam_record(header, &mut text))?;
-    Ok(text)
+    let target = if batch.raw.len() >= BATCH_CAPACITY {
+        RAW_CAPACITY
+    } else {
+        batch.raw.len()
+    };
+    batch.text.reserve(target * 2);
+    let mut reader = bam::io::Reader::from(batch.raw.as_slice());
+    reader.for_each_record(|record| record.append_sam_record(header, &mut batch.text))?;
+    Ok(batch)
 }
 
 fn write_in_order<W: Write>(
     mut sink: W,
     done: &Receiver<Formatted>,
-    permits: &Sender<()>,
+    permits: &Sender<Buffers>,
 ) -> io::Result<()> {
     let mut pending = BTreeMap::new();
     let mut next = 0;
@@ -215,12 +257,13 @@ fn write_in_order<W: Write>(
     for (id, result) in done {
         pending.insert(id, result);
 
-        while let Some(text) = pending.remove(&next) {
-            sink.write_all(&text?)?;
+        while let Some(batch) = pending.remove(&next) {
+            let batch = batch?;
+            sink.write_all(&batch.text)?;
             next += 1;
 
             // The batch is written: let another one in. The sender may have finished already.
-            let _ = permits.send(());
+            let _ = permits.send(batch.recycle());
         }
     }
 
@@ -243,6 +286,46 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn recycling_bounds_both_buffers_and_drops_preformatted_text() {
+        let buffers = Buffers {
+            raw: vec![1; 100],
+            text: vec![2; 200],
+        }
+        .recycle();
+        assert!(buffers.raw.is_empty() && buffers.text.is_empty());
+        assert!(buffers.raw.capacity() >= 100 && buffers.text.capacity() >= 200);
+        for (raw, text) in [
+            (0, 512),
+            (2 * RAW_CAPACITY + 1, 0),
+            (1, 4 * RAW_CAPACITY + 1),
+        ] {
+            let buffers = Buffers {
+                raw: vec![0; raw],
+                text: Vec::with_capacity(text),
+            }
+            .recycle();
+            assert_eq!((buffers.raw.capacity(), buffers.text.capacity()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn multiple_batches_reuse_buffers_without_repeating_old_data() -> io::Result<()> {
+        let header = sam::Header::default();
+        let record = bam::Record::default();
+        let mut expected = Vec::new();
+        record.append_sam_record(&header, &mut expected)?;
+        let sink = Sink::default();
+        let mut writer = ParallelSamWriter::new(sink.clone(), &header, 2);
+        for _ in 0..16 {
+            writer.push(record.as_ref())?;
+            writer.send_batch()?;
+        }
+        writer.finish()?;
+        assert_eq!(*sink.0.lock().unwrap(), expected.repeat(16));
+        Ok(())
     }
 
     #[test]
@@ -278,7 +361,14 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (permits, _) = crossbeam_channel::unbounded();
         tx.send((1, Err(io::Error::other("failed")))).unwrap();
-        tx.send((0, Ok(b"first".to_vec()))).unwrap();
+        tx.send((
+            0,
+            Ok(Buffers {
+                raw: Vec::new(),
+                text: b"first".to_vec(),
+            }),
+        ))
+        .unwrap();
         drop(tx);
         let mut out = Vec::new();
         let error = write_in_order(&mut out, &rx, &permits).unwrap_err();
