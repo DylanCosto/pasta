@@ -245,13 +245,16 @@ where
             self.data_end = end;
             return Ok(pos);
         }
-        self.can_rewind = false;
         let (cpos, upos) = pos.into();
-
-        self.inner.seek(SeekFrom::Start(cpos))?;
-        self.history.clear();
-        self.position = cpos;
-        self.data_end = cpos;
+        // A seek to the very next block is a sequential read. Keep
+        // the contiguous cache and any buffered input in that case.
+        if !self.can_rewind || cpos != self.position || self.block.data().len() == 0 {
+            self.can_rewind = false;
+            self.inner.seek(SeekFrom::Start(cpos))?;
+            self.history.clear();
+            self.position = cpos;
+            self.data_end = cpos;
+        }
 
         if let Err(e) = self.read_block() {
             block_initialize(&mut self.block, 0, 0);
@@ -485,6 +488,36 @@ mod tests {
         assert_eq!(buf, b"dles");
         assert_eq!(reader.virtual_position(), eof);
 
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_seeks_preserve_buffered_blocks() -> io::Result<()> {
+        use std::io::Write;
+
+        let mut writer = crate::bgzf::io::Writer::new(Vec::new());
+        let first = writer.virtual_position();
+        writer.write_all(b"abc")?;
+        writer.flush()?;
+        let second = writer.virtual_position();
+        writer.write_all(b"def")?;
+        writer.flush()?;
+        let third = writer.virtual_position();
+        writer.write_all(b"ghi")?;
+        let mut reader = Reader::new(Cursor::new(writer.finish()?));
+        reader.set_seek_cache_capacity(2);
+        reader.seek(first)?;
+        reader.seek(second)?;
+        assert_eq!(reader.fill_buf()?, b"def");
+        let physical = reader.get_ref().position();
+        reader.seek(first)?;
+        assert_eq!(reader.get_ref().position(), physical);
+        let mut out = [0; 6];
+        reader.read_exact(&mut out)?;
+        assert_eq!(out, b"abcdef"[..]);
+        assert_eq!(reader.virtual_position(), third);
+        assert_eq!(reader.get_ref().position(), physical);
+        assert_eq!(reader.fill_buf()?, b"ghi");
         Ok(())
     }
 

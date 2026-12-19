@@ -42,7 +42,8 @@ fn buffer_count(worker_count: usize, max_batch: usize) -> usize {
 }
 
 enum State<R> {
-    Paused((R, threads::Pool)),
+    // A deferred reader has no pool until its serial prefix is exhausted.
+    Paused((R, Option<threads::Pool>)),
     Running {
         reader_handle: JoinHandle<(R, threads::Pool)>,
         read_rx: ReadRx,
@@ -89,6 +90,8 @@ pub struct MultithreadedReader<R> {
     /// Whether the reader thread could not be started, so that blocks are read and inflated on
     /// the calling thread from then on.
     serial: bool,
+    /// Number of reads to handle here before starting the workers.
+    initial_blocks: usize,
     /// The most blocks one decompression job takes: [`MAX_BATCH`], or more in tests.
     max_batch: usize,
 }
@@ -255,7 +258,44 @@ where
         };
         let worker_count = NonZero::new(pool.current_num_threads()).unwrap_or(worker_count);
 
-        Ok(Self {
+        Ok(Self::paused(inner, worker_count, Some(pool), 0))
+    }
+
+    /// Starts on the calling thread, then starts up to `worker_count` workers
+    /// when another block is needed after `initial_blocks` data blocks.
+    ///
+    /// This avoids thread and read-ahead costs for short indexed queries.
+    /// Seeks count toward the limit, but a cache hit does not. Reading stays
+    /// on the calling thread if the system cannot start the workers. Use
+    /// [`Self::try_with_worker_count`] to check thread availability up front.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{io, num::NonZeroUsize};
+    /// use pasta::bgzf::io::MultithreadedReader;
+    ///
+    /// let mut reader = MultithreadedReader::with_deferred_start(
+    ///     NonZeroUsize::new(4).unwrap(), 8, io::empty(),
+    /// );
+    /// let input = reader.finish()?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn with_deferred_start(
+        worker_count: NonZero<usize>,
+        initial_blocks: usize,
+        inner: R,
+    ) -> Self {
+        Self::paused(inner, worker_count, None, initial_blocks)
+    }
+
+    fn paused(
+        inner: R,
+        worker_count: NonZero<usize>,
+        pool: Option<threads::Pool>,
+        initial_blocks: usize,
+    ) -> Self {
+        Self {
             state: State::Paused((inner, pool)),
             worker_count,
             position: 0,
@@ -267,8 +307,9 @@ where
             spares: Vec::new(),
             expand_after: 0,
             serial: false,
+            initial_blocks,
             max_batch: MAX_BATCH,
-        })
+        }
     }
 
     /// Returns a mutable reference to the underlying reader.
@@ -312,7 +353,22 @@ where
             panic!("invalid state");
         };
 
+        let pool = match pool {
+            Some(pool) => pool,
+            None => match threads::pool(self.worker_count) {
+                Ok(pool) => {
+                    self.worker_count =
+                        NonZero::new(pool.current_num_threads()).unwrap_or(self.worker_count);
+                    pool
+                }
+                Err(e) => {
+                    self.state = State::Paused((inner, None));
+                    return Err(e);
+                }
+            },
+        };
         let buffer_count = buffer_count(self.worker_count.get(), self.max_batch);
+        self.expand_after = self.expand_after.min(buffer_count);
 
         let (read_tx, read_rx) = crossbeam_channel::bounded(buffer_count);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(buffer_count);
@@ -335,7 +391,7 @@ where
             match spawn_reader(start_rx, read_tx, recycle_rx.clone(), self.max_batch) {
                 Ok(handle) => handle,
                 Err(e) => {
-                    self.state = State::Paused((inner, pool));
+                    self.state = State::Paused((inner, Some(pool)));
                     return Err(e);
                 }
             };
@@ -386,7 +442,7 @@ where
             .join()
             .unwrap_or_else(|p| panic::resume_unwind(p));
 
-        self.state = State::Paused((inner, pool));
+        self.state = State::Paused((inner, Some(pool)));
     }
 
     fn recycle(&mut self, buffer: Buffer) {
@@ -425,11 +481,14 @@ where
             let next = if let Some(buffered) = self.read_ahead.pop_front() {
                 unwrap_buffered(buffered).map(Some)?
             } else {
-                // Without its reader thread, which the system could not start, the reader reads
-                // and inflates each block here.
-                if self.serial || self.resume().is_err() {
-                    self.serial = true;
+                // A deferred start uses the same synchronous path as the
+                // fallback when the system cannot start a reader thread.
+                if self.initial_blocks > 0 || self.serial || self.resume().is_err() {
+                    self.serial = self.initial_blocks == 0;
                     self.read_block_here()?;
+                    if self.buffer.block.data().len() > 0 {
+                        self.initial_blocks = self.initial_blocks.saturating_sub(1);
+                    }
                     self.can_rewind = can_rewind;
                     return Ok(());
                 }
@@ -601,16 +660,22 @@ where
         }
         let (cpos, upos) = pos.into();
 
-        self.get_mut().seek(SeekFrom::Start(cpos))?;
-        self.spares.extend(
-            self.read_ahead
-                .drain(..)
-                .filter_map(|entry| entry.ok()?.ok()),
-        );
-        self.history.clear();
-        self.expand_after = buffer_count(self.worker_count.get(), self.max_batch);
-        self.position = cpos;
-        self.data_end = cpos;
+        // A seek to the next block can use any pending read-ahead
+        // and keep the preceding blocks available for a backward seek.
+        if !self.can_rewind || cpos != self.position || self.buffer.block.data().len() == 0 {
+            self.get_mut().seek(SeekFrom::Start(cpos))?;
+            self.spares.extend(
+                self.read_ahead
+                    .drain(..)
+                    .filter_map(|entry| entry.ok()?.ok()),
+            );
+            self.history.clear();
+            // Use a full window of the actual worker count once the pool
+            // starts. The requested count can be larger, even before a seek.
+            self.expand_after = usize::MAX;
+            self.position = cpos;
+            self.data_end = cpos;
+        }
 
         if let Err(e) = self.read_block() {
             block_initialize(&mut self.buffer.block, 0, 0);
@@ -1142,6 +1207,51 @@ mod tests {
         assert_eq!(buf, b"dles");
         assert_eq!(reader.virtual_position(), EOF_VIRTUAL_POSITION);
 
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_start_preserves_positions_across_seeks_and_history() -> io::Result<()> {
+        let mut writer = crate::bgzf::io::Writer::new(Vec::new());
+        let mut starts = Vec::new();
+        for bytes in [b"abc", b"def", b"ghi", b"jkl"] {
+            starts.push(writer.virtual_position());
+            writer.write_all(bytes)?;
+            writer.flush()?;
+        }
+        let data = writer.finish()?;
+        let workers = NonZero::new(2).unwrap();
+        let mut reader =
+            MultithreadedReader::with_deferred_start(workers, 2, Cursor::new(data.clone()));
+        reader.set_seek_cache_capacity(2);
+        reader.seek_to_virtual_position(starts[0])?;
+        reader.seek_to_virtual_position(starts[1])?;
+        assert!(matches!(reader.state, State::Paused((_, None))));
+        assert_eq!(reader.initial_blocks, 0);
+        reader.seek_to_virtual_position(starts[0])?;
+        let mut prefix = [0; 6];
+        reader.read_exact(&mut prefix)?;
+        assert_eq!(&prefix, b"abcdef");
+        assert!(matches!(reader.state, State::Paused((_, None))));
+        assert_eq!(reader.virtual_position(), starts[2]);
+        assert_eq!(reader.fill_buf()?, b"ghi");
+        assert!(matches!(reader.state, State::Running { .. }));
+        let _ = reader.get_mut();
+        assert!(matches!(reader.state, State::Paused((_, Some(_)))));
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest)?;
+        assert_eq!(rest, b"ghijkl");
+        let input = reader.finish()?;
+        assert_eq!(input.into_inner(), data);
+
+        let mut reader =
+            MultithreadedReader::with_deferred_start(workers, 8, Cursor::new(data.clone()));
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all)?;
+        assert_eq!(all, b"abcdefghijkl");
+        assert_eq!(reader.initial_blocks, 4);
+        assert!(matches!(reader.state, State::Paused((_, None))));
+        assert_eq!(reader.finish()?.into_inner(), data);
         Ok(())
     }
 
