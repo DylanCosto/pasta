@@ -26,7 +26,8 @@ cargo build --release --locked --manifest-path benchmarks/Cargo.toml \
     --no-default-features --features scans --target-dir benchmarks/target/pure
 ```
 
-The default comparison uses noodles-bam 0.101.0, noodles-bgzf 0.55.0 and
+The default comparison uses noodles-bam 0.101.0, noodles-sam 0.96.0,
+noodles-bgzf 0.55.0 and
 libdeflater 1.27.1. The second probe uses noodles' default codec. Run it with
 `--bench benchmarks/target/pure/release`. Both use the same Pasta source.
 The benchmark lockfile resolves zflate 1.0.1. The CLI lockfile pins 1.0.0.
@@ -88,7 +89,7 @@ cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --l
 |---|---|
 | `bgzf` | Inflate the entire BAM byte stream. A separate pass compares every byte to noodles. |
 | `bam-first` | Start the process, open the file, read its header and first record, then shut down. |
-| `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. All reduce flags and MAPQ. |
+| `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. Both full decoders pass the result to `black_box`. All reduce flags and MAPQ. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
 | `sites` | Reduce contig, position and every allele byte. Compare the STR projection with ALL. Use well-formed inputs since the projection skips later VCF validation. |
 | `gt` | Materialize the GT words and count called and non-reference alleles. A separate pass compares every word against the packed FORMAT column, including vector ends. |

@@ -97,11 +97,22 @@ fn verify_inflate(mut a: impl BufRead, mut b: impl BufRead) -> io::Result<()> {
     }
 }
 
-fn noodles<R: BufRead>(src: R) -> Result<Check> {
+fn noodles<R: BufRead>(src: R, mode: &str) -> Result<Check> {
     let mut reader = noodles_bam::io::Reader::from(src);
-    let _header = reader.read_header()?;
-    let mut record = noodles_bam::Record::default();
+    let header = reader.read_header()?;
     let mut check = Check::default();
+    if mode == "noodles-decode" {
+        let mut record = noodles_sam::alignment::RecordBuf::default();
+        while reader.read_record_buf(&header, &mut record)? != 0 {
+            let record = std::hint::black_box(&record);
+            check.alignment(
+                record.flags().bits(),
+                record.mapping_quality().map_or(255, u8::from),
+            );
+        }
+        return Ok(check);
+    }
+    let mut record = noodles_bam::Record::default();
     while reader.read_record(&mut record)? != 0 {
         check.alignment(
             record.flags().bits(),
@@ -169,6 +180,7 @@ fn pasta_bam<R: BufRead>(src: R, mode: &str) -> Result<Check> {
         "decode" => {
             let mut record = sam::alignment::RecordBuf::default();
             while reader.read_record_buf(&header, &mut record)? != 0 {
+                let record = std::hint::black_box(&record);
                 check.alignment(
                     record.flags().bits(),
                     record.mapping_quality().map_or(255, u8::from),
@@ -408,12 +420,12 @@ fn main() -> Result<()> {
             println!("bytes {n}");
             return Ok(());
         }
-        "noodles" => match workers {
-            Some(n) => noodles(noodles_bgzf::io::MultithreadedReader::with_worker_count(
-                n,
-                open(&path)?,
-            ))?,
-            None => noodles(noodles_bgzf::io::Reader::new(open(&path)?))?,
+        "noodles" | "noodles-decode" => match workers {
+            Some(n) => noodles(
+                noodles_bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
+                &mode,
+            )?,
+            None => noodles(noodles_bgzf::io::Reader::new(open(&path)?), &mode)?,
         },
         op => match workers {
             Some(n) => pasta_bam(

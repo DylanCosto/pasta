@@ -120,7 +120,7 @@ def cases(suite, a):
             api("bam-read", a.bam, n, "reuse", compare=["noodles"])
             api("bam-scan", a.bam, n, "scan", compare=["reuse", "noodles"])
             api("bam-iter", a.bam, n, "iter", compare=["reuse"])
-            api("bam-decode", a.bam, n, "decode", compare=["reuse"])
+            api("bam-decode", a.bam, n, "decode", compare=["reuse", "noodles-decode"])
             if a.bai:
                 api("bam-regions", a.bam, n, "regions", a.bai, *a.regions,
                     compare=["regions-default"])

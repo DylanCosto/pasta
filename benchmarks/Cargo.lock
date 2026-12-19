@@ -405,6 +405,7 @@ dependencies = [
  "libdeflater",
  "noodles-bam",
  "noodles-bgzf",
+ "noodles-sam",
  "pasta-hts",
 ]
 
