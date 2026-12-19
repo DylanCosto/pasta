@@ -1,4 +1,4 @@
-//! Ordered CRAM folds for sequential input and indexed queries.
+//! Ordered worker results for sequential input and indexed queries.
 
 use std::{
     collections::BTreeMap,
@@ -19,17 +19,20 @@ type Outcome<T> = thread::Result<io::Result<T>>;
 /// `send` must take a permit before each read and assign consecutive IDs
 /// starting at zero. A read error takes the next ID, so earlier tasks and
 /// errors are always merged first. Dropping the channels cancels the work.
-pub(super) fn run<Task, T, S, D, M, E>(
+/// Each worker owns its own `State` across tasks. The state is initialized
+/// before the worker starts processing tasks.
+pub(crate) fn run<State, Task, T, S, D, M, E>(
     workers: NonZeroUsize,
     send: S,
     decode: D,
     mut merge: M,
 ) -> Result<(), E>
 where
+    State: Default + Send,
     Task: Send,
     T: Send,
     S: FnOnce(&Receiver<()>, &Sender<(u64, Task)>) -> Result<(), (u64, io::Error)> + Send,
-    D: Fn(u64, Task) -> io::Result<T> + Sync,
+    D: Fn(&mut State, u64, Task) -> io::Result<T> + Sync,
     M: FnMut(T) -> Result<(), E>,
     E: From<io::Error>,
 {
@@ -44,12 +47,14 @@ where
             let work_rx = work_rx.clone();
             let done_tx = done_tx.clone();
             let decode = &decode;
+            let mut state = State::default();
 
             t.run(move || {
                 for (id, task) in work_rx {
                     // A panic is sent on to be raised on the calling thread in order: a
                     // task that never arrives would leave it waiting forever.
-                    let outcome = panic::catch_unwind(AssertUnwindSafe(|| decode(id, task)));
+                    let outcome =
+                        panic::catch_unwind(AssertUnwindSafe(|| decode(&mut state, id, task)));
 
                     if done_tx.send((id, outcome)).is_err() {
                         // The caller stopped; it reports why.

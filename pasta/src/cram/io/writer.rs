@@ -1422,7 +1422,7 @@ mod tests {
         };
 
         use crate::core::Region;
-        use crate::cram::io::reader::ordered::IN_FLIGHT_PER_WORKER;
+        use crate::util::ordered::IN_FLIGHT_PER_WORKER;
 
         /// Slices whose decoding has started.
         static STARTED: AtomicUsize = AtomicUsize::new(0);

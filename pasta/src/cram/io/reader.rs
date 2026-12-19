@@ -8,7 +8,6 @@ pub mod header;
 mod md_nm;
 mod multithreaded_records;
 pub(crate) mod num;
-pub(crate) mod ordered;
 pub(crate) mod query;
 mod records;
 mod scan;

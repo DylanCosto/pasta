@@ -12,9 +12,10 @@ use super::{index_record_intersects, record_intersects};
 use crate::core::{Region, region::Interval};
 use crate::cram::{
     self as cram, crai,
-    io::reader::{Container, Reader, ordered, scan::Decoder},
+    io::reader::{Container, Reader, scan::Decoder},
 };
 use crate::sam;
+use crate::util::ordered;
 
 /// A slice to decode for a region: the container holding it (shared by the region's other
 /// slices in it) and its landmark.
@@ -107,7 +108,7 @@ where
         ordered::run(
             workers,
             |permits, tx| self.send_tasks(index, &queries, permits, tx),
-            |_, task: Task| {
+            |_: &mut (), _, task: Task| {
                 let (id, interval) = queries[task.region];
                 decoder.decode(&task, id, interval, &fold)
             },

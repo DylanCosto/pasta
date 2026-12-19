@@ -6,7 +6,8 @@ use std::{
 };
 
 use super::container::Slice;
-use super::{Container, Fields, MdNm, Reader, Tags, ordered};
+use super::{Container, Fields, MdNm, Reader, Tags};
+use crate::util::ordered;
 use crate::{
     cram::{Record, container::CompressionHeader},
     fasta, sam,
@@ -193,7 +194,7 @@ impl<R: Read + Send> Reader<R> {
                 }
                 Ok(())
             },
-            |id, container| {
+            |_: &mut (), id, container| {
                 let mut acc = T::default();
                 // Keep the caller's error intact. Only decoding errors need
                 // container context.

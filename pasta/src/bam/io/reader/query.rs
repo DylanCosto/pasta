@@ -374,6 +374,132 @@ mod tests {
         Ok(())
     }
 
+    fn mapped(n: usize) -> io::Result<(sam::Header, Vec<u8>, bai::Index)> {
+        let header = sam::Header::builder()
+            .add_reference_sequence(
+                "sq0",
+                Map::<ReferenceSequence>::new(NonZero::new(n + 10).unwrap()),
+            )
+            .build();
+
+        let records = (1..=n)
+            .map(|i| {
+                RecordBuf::builder()
+                    .set_reference_sequence_id(0)
+                    .set_flags(Flags::default())
+                    .set_alignment_start(Position::new(i).unwrap())
+                    .set_cigar([Op::new(Kind::Match, 4)].into_iter().collect())
+                    .build()
+            })
+            .collect::<Vec<_>>();
+
+        let bytes = write(&header, &records)?;
+        let index = index(&bytes)?;
+        Ok((header, bytes, index))
+    }
+
+    #[test]
+    fn parallel_queries_merge_in_input_order() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::bam::io::fold_queries;
+        // Multiple windows and BGZF blocks. The last query has no hits.
+        let (header, bytes, index) = mapped(35000)?;
+        let regions = [
+            "sq0:34999-35000".parse()?,
+            "sq0:1-2".parse()?,
+            "sq0:16384-16384".parse()?,
+            "sq0:2-4".parse()?,
+            "sq0:1-2".parse()?,
+            "sq0:35010-35010".parse()?,
+        ];
+
+        for n in [1, 3, 8] {
+            let mut merged = Vec::new();
+            fold_queries(
+                Cursor::new(&bytes),
+                &header,
+                &index,
+                &regions,
+                NonZero::new(n).unwrap(),
+                |hits: &mut Vec<usize>, _, record| {
+                    hits.push(usize::from(record.alignment_start().unwrap()?));
+                    Ok(())
+                },
+                |i, hits| {
+                    assert_eq!(i, merged.len());
+                    merged.push(hits);
+                    Ok::<_, io::Error>(())
+                },
+            )?;
+
+            assert_eq!(
+                merged,
+                [
+                    vec![34996, 34997, 34998, 34999, 35000],
+                    vec![1, 2],
+                    vec![16381, 16382, 16383, 16384],
+                    vec![1, 2, 3, 4],
+                    vec![1, 2],
+                    vec![],
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_queries_report_first_error_in_order() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::bam::io::fold_queries;
+        let (header, bytes, index) = mapped(3)?;
+        let workers = NonZero::new(3).unwrap();
+        let mut regions = vec!["sq0:1-1".parse()?; 50];
+        regions[3] = "unknown:1-1".parse()?;
+        let mut merged = Vec::new();
+
+        let failure = fold_queries(
+            Cursor::new(&bytes),
+            &header,
+            &index,
+            &regions,
+            workers,
+            |_: &mut (), i, _| {
+                if i == 2 {
+                    return Err(io::Error::other("fold failed"));
+                }
+                Ok(())
+            },
+            |i, ()| {
+                merged.push(i);
+                Ok::<_, io::Error>(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.to_string(), "fold failed");
+        assert_eq!(merged, [0, 1]);
+
+        let failure = fold_queries(
+            Cursor::new(&bytes),
+            &header,
+            &index,
+            &regions,
+            workers,
+            |_: &mut (), _, _| Ok(()),
+            |_, ()| Err(io::Error::other("merge failed")),
+        )
+        .unwrap_err();
+        assert_eq!(failure.to_string(), "merge failed");
+
+        fold_queries(
+            Cursor::new(&bytes),
+            &header,
+            &index,
+            &[],
+            workers,
+            |_: &mut (), _, _| unreachable!(),
+            |_, ()| -> io::Result<()> { unreachable!() },
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn queries_respect_in_block_bounds_and_out_of_order_chunks() -> io::Result<()> {
         use std::io::Write as _;

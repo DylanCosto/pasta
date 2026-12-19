@@ -14,11 +14,12 @@ use std::{
 
 use crossbeam_channel::Receiver;
 
-use super::{Container, Fields, MdNm, Reader, Tags, ordered::IN_FLIGHT_PER_WORKER};
+use super::{Container, Fields, MdNm, Reader, Tags};
 use crate::bgzf::io::worker;
 use crate::cram;
 use crate::fasta;
 use crate::sam::{self as sam, alignment::RecordBuf};
+use crate::util::ordered::IN_FLIGHT_PER_WORKER;
 use crate::util::threads;
 
 /// A slice's records or why they could not be read or decoded, or the panic of the job that

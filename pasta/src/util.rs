@@ -5,4 +5,5 @@
 pub mod alignment;
 pub mod inputs;
 pub mod io;
+pub(crate) mod ordered;
 pub mod threads;
