@@ -36,6 +36,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
+- Synchronized variant readers drain long groups of records at a single
+  position in linear time. The serial fallback in `vtools` reuses records
+  when an undeclared field requires a header update.
 - `calc_ac` counts packed genotypes, including wide and mixed-ploidy
   records. The biallelic byte path uses AVX2 where available.
 - Faster numeric FORMAT extraction, diploid GT input and output,
@@ -65,6 +68,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- The synchronized VCF reader reapplies `set_max_unpack` on refill even
+  if the caller swaps a fresh record into the buffer. The change leaves
+  records already read into the buffer alone.
 - VCF records projected through QUAL support later unpacking, editing
   and BCF encoding. Omitted fields remain empty.
 - `calc_ac` ignores INFO and FORMAT fields marked for removal before sync.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create deterministic BCF fixtures covering genotype widths and padding."""
+"""Create deterministic BCF fixtures covering genotype widths, padding and equal positions."""
 
 import argparse
 import itertools
@@ -18,7 +18,7 @@ CASES = [
 ]
 
 
-def write_file(path, samples, rows, alt, values):
+def write_file(path, samples, rows, alt, values, *, coincident=False):
     header = (
         "##fileformat=VCFv4.3\n##contig=<ID=chrT,length=1000000>\n"
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
@@ -36,8 +36,15 @@ def write_file(path, samples, rows, alt, values):
     ) as child:
         with child.stdin as dst:
             dst.write(header.encode())
-            for pos in range(1, rows + 1):
-                dst.write(f"chrT\t{pos}".encode() + tails[pos % len(tails)])
+            if coincident:
+                # Use distinct alleles so the checksum is sensitive to ordering.
+                alts = itertools.product("AGT", repeat=10)
+                for i in range(rows):
+                    allele = "".join(next(alts))
+                    dst.write(f"chrT\t1\tid{i}\tC\t{allele}\t.\tPASS\t.\tGT\t0/1\n".encode())
+            else:
+                for pos in range(1, rows + 1):
+                    dst.write(f"chrT\t{pos}".encode() + tails[pos % len(tails)])
         if child.wait():
             raise RuntimeError(f"failed to create {path}")
 
@@ -54,6 +61,10 @@ def main():
         path = args.output / f"{name}.bcf"
         write_file(path, samples, rows, alt, values)
         print(name, rows, samples, path.stat().st_size, flush=True)
+    rows = 64 if args.small else 50000
+    path = args.output / "coincident.bcf"
+    write_file(path, 1, rows, None, (), coincident=True)
+    print("coincident", rows, 1, path.stat().st_size, flush=True)
 
 
 if __name__ == "__main__":

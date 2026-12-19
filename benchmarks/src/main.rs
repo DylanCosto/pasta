@@ -387,6 +387,30 @@ fn genotype_fold(path: &str, threads: usize) -> Result<Check> {
     Ok(check)
 }
 
+fn synced_sites(path: &str, threads: usize) -> Result<Check> {
+    use variant::synced::{SyncedOptions, SyncedReader};
+    let mut reader = SyncedReader::open(
+        path,
+        SyncedOptions {
+            threads,
+            ..Default::default()
+        },
+    )?;
+    let mut check = Check::default();
+    let mut rec = Box::new(variant::Record::new());
+    reader.set_max_unpack(variant::Unpack::STR);
+    // On older releases the swapped-in record must also have this limit.
+    rec.set_max_unpack(variant::Unpack::STR);
+    while reader.next_record_boxed(&mut rec)? {
+        rec.unpack(variant::Unpack::STR);
+        check.site(&rec);
+    }
+    if let Some(e) = reader.take_pending_error() {
+        return Err(e.into());
+    }
+    Ok(check)
+}
+
 fn variants(path: &str, mode: &str, threads: usize) -> Result<Check> {
     use variant::{Record, Unpack};
     let mut reader = variant::io::Reader::open(path, threads)?;
@@ -451,6 +475,7 @@ fn main() -> Result<()> {
     let check = match mode.as_str() {
         #[cfg(feature = "scans")]
         "gt-fold" => genotype_fold(&path, threads)?,
+        "synced-sites" => synced_sites(&path, threads)?,
         "sites" | "sites-full" | "ac" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
         "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" => {
             pasta_cram(&path, &mode, workers, args.next().as_deref())?

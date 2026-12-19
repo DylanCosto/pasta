@@ -65,7 +65,9 @@ for the filter tests. Find thresholds that keep both many and few records.
 
 To exercise GT width, padding and allele count independently, run
 `python3 benchmarks/format_cases.py benchmarks/results/synthetic`.
-This uses bcftools on PATH to write five deterministic sets of calls in BCF.
+This uses bcftools on PATH to write five deterministic sets of calls in BCF
+and a sixth file, `coincident.bcf`, with 50,000 distinct variants at one
+position. Use `--only synced-sites query` on that file with `--cli`.
 Add `--small` for a quick check. Use `--variants` with one output file
 and `--gt --only gt ac` for a comparison. Record the bcftools version.
 
@@ -98,6 +100,7 @@ cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --l
 | `bam-first-deferred` | The same startup test with a nonzero worker budget and eight synchronous blocks before starting any workers. Also time the eager constructor. |
 | `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. Both full decoders pass the result to `black_box`. All reduce flags and MAPQ. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
+| `synced-sites` | Visit coordinate-sorted rows with a single-input `SyncedReader` and compare the ordered result with `sites`. |
 | `sites` | Reduce contig, position and every allele byte. Compare the STR projection with ALL. Use well-formed inputs since the projection skips later VCF validation. |
 | `gt` | Materialize the GT words and count called and non-reference alleles. A separate pass compares every word against the packed FORMAT column, including vector ends, then verifies each allele count against those words. |
 | `ac` | Compute all allele counts from genotypes with `calc_ac` and HTSlib's `bcf_calc_ac`. Verify called and non-reference totals against the GT reduction on valid genotypes. |

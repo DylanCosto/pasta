@@ -142,6 +142,7 @@ def cases(suite, a):
                         compare=["regions"])
         if a.variants:
             api("sites", a.variants, n, "sites", compare=["sites-full"])
+            api("synced-sites", a.variants, n, "synced-sites", compare=["sites"])
             if a.gt:
                 api("gt", a.variants, n, "gt")
                 api("ac", a.variants, n, "ac", compare=["gt"])
