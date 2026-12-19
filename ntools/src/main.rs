@@ -241,14 +241,12 @@ const USAGES: &[Usage] = &[
 /// (see [`USAGES`]), and returns the exit status. `matches` are the parsed arguments, or `None`
 /// before parsing, when only the bare cases are checked.
 fn print_usage(
+    cli: &clap::Command,
     args: &[std::ffi::OsString],
     matches: Option<&clap::ArgMatches>,
 ) -> Option<ExitCode> {
     let name = args.get(1)?.to_str()?;
     let bare = args.len() == 2;
-
-    let mut cli = Cli::command();
-    cli.build();
     let command = cli.find_subcommand(name)?;
 
     let applies = |when| match (when, matches) {
@@ -309,17 +307,24 @@ fn allow_negative_values(cli: clap::Command) -> clap::Command {
 fn main() -> ExitCode {
     let args = expand_output_format(std::env::args_os());
 
-    if let Some(status) = print_usage(&args, None) {
-        return status;
+    // Only bare commands can print usage before parsing. For an ordinary
+    // invocation clap builds just the selected subcommand as it parses it.
+    let mut parser = allow_negative_values(Cli::command());
+    if args.len() == 2 {
+        parser.build();
+        if let Some(status) = print_usage(&parser, &args, None) {
+            return status;
+        }
     }
 
-    let matches = allow_negative_values(Cli::command())
-        .try_get_matches_from(&args)
+    let matches = parser
+        .try_get_matches_from_mut(&args)
         .unwrap_or_else(|e| exit_with_usage_error(e));
 
-    if let Some(status) = print_usage(&args, Some(&matches)) {
+    if let Some(status) = print_usage(&parser, &args, Some(&matches)) {
         return status;
     }
+    drop(parser);
 
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| exit_with_usage_error(e));
 
