@@ -92,6 +92,7 @@ def cases(suite, a):
             fallback = {"scan": "reuse", "cram-scan": "cram-owned",
                         "cram-scan-full": "cram-full", "regions-fold": "regions",
                         "regions-scan": "regions", "gt-fold": "gt",
+                        "decode-fold": "decode", "decode-selected": "decode",
                         "first-deferred": "first"}
             old = fallback.get(op, op) if a.legacy else op
             commands["before"] = [a.before / probe, old, *args]
@@ -132,6 +133,9 @@ def cases(suite, a):
             api("bam-scan", a.bam, n, "scan", compare=["reuse", "noodles"])
             api("bam-iter", a.bam, n, "iter", compare=["reuse"])
             api("bam-decode", a.bam, n, "decode", compare=["reuse", "noodles-decode"])
+            api("bam-decode-selected", a.bam, n, "decode-selected", compare=["decode"])
+            if n >= 2:
+                api("bam-decode-fold", a.bam, n, "decode-fold", compare=["decode"])
             if a.bai:
                 api("bam-regions", a.bam, n, "regions", a.bai, *a.regions,
                     compare=["regions-default"])

@@ -39,7 +39,9 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 | To compute | Use | What the reader does |
 |---|---|---|
 | A FLAG or MAPQ count on BAM | `bam::io::Reader::for_each_record` | Borrows a `RecordRef` from the input buffer and reuses scratch space for records that cross a buffer boundary. |
-| The same count on CRAM | `set_required_fields(Fields::FLAGS \| Fields::MAPPING_QUALITY)`, then `for_each_record` | Decodes the requested fields and their dependencies. Use `set_required_tags` for a tag subset. |
+| A BAM filter that needs owned records for hits | Inspect `RecordRef` first, then call `decode_into(&mut dst)` on hits | Reuses a `sam::alignment::RecordBuf`. Variable fields on skipped rows are not fully decoded or validated. |
+| Expensive per-record work on BAM | `bam::io::Reader::fold_records` | Copies batches of checked encoded records to workers, then merges results in order. |
+| A FLAG or MAPQ count on CRAM | `set_required_fields(Fields::FLAGS \| Fields::MAPPING_QUALITY)`, then `for_each_record` | Decodes the requested fields and their dependencies. Use `set_required_tags` for a tag subset. |
 | A summary per CRAM container | `fold_records` | Decodes containers on workers and merges the results in file order. Put ordered output in the merge callback. Use `for_each_slice` to work on borrowed batches serially. |
 | Site positions and alleles in VCF or BCF | `variant::io::Reader::for_each_record` with `Unpack::STR` | Stops parsing VCF after QUAL. BCF still reads and checks both blocks. |
 | Genotypes or a single FORMAT field | `Unpack::empty()` with `get_genotypes` or `format_column` | Parses complete rows. Reuse a `Vec<i32>` for widened GT values or borrow the encoded column, including its per-sample padding. |
@@ -64,6 +66,13 @@ A record borrow lasts for the callback. Copy the values you retain, or use
 the owned iterator for whole records. To stop early, use `for_each_record_while`.
 BAM and variant scans resume at the next record. CRAM resumes at the next
 container, skipping the rest of the one already read.
+
+For BAM, set the number of BGZF workers separately from the number of
+`fold_records` workers. Splitting four workers evenly can help with SAM
+formatting or full decoding of short reads. For light predicates or long
+reads where inflation takes most of the time, keep the workers on BGZF
+and use `for_each_record`. Compare `bam-decode` and `bam-decode-fold`
+on your own inputs with the [benchmark suite](../benchmarks/README.md).
 
 For nearby indexed BAM queries, keep one reader open. After a seek, both
 BGZF readers can reuse the current block. To keep more blocks, call

@@ -193,11 +193,56 @@ fn query_bam<R: bgzf::io::BufRead + bgzf::io::Seek>(
     Ok(check)
 }
 
+#[cfg(feature = "scans")]
+fn decode_fold(path: &str, threads: usize) -> Result<Check> {
+    let io = NonZeroUsize::new(threads / 2).ok_or("decode-fold needs at least two workers")?;
+    let workers = NonZeroUsize::new(threads - io.get()).unwrap();
+    let mut reader = bam::io::Reader::from(bgzf::io::MultithreadedReader::with_worker_count(
+        io,
+        open(path)?,
+    ));
+    reader.read_header()?;
+    let mut check = Check::default();
+    reader.fold_records(
+        workers,
+        |(part, buf): &mut (Check, sam::alignment::RecordBuf), r| {
+            r.decode_into(buf)?;
+            let decoded = std::hint::black_box(&*buf);
+            part.alignment(
+                decoded.flags().bits(),
+                decoded.mapping_quality().map_or(255, u8::from),
+            );
+            Ok(())
+        },
+        |(part, _)| check.append(part),
+    )?;
+    Ok(check)
+}
+
 fn pasta_bam<R: BufRead>(src: R, mode: &str) -> Result<Check> {
     let mut reader = bam::io::Reader::from(src);
     let header = reader.read_header()?;
     let mut check = Check::default();
     match mode {
+        #[cfg(feature = "scans")]
+        "decode-selected" => {
+            let mut buf = sam::alignment::RecordBuf::default();
+            reader.for_each_record(|r| {
+                let flags = r.flags().bits();
+                let mapq = r.mapping_quality().map_or(255, u8::from);
+                if flags & 4 == 0 && mapq >= 30 {
+                    r.decode_into(&mut buf)?;
+                    let decoded = std::hint::black_box(&buf);
+                    check.alignment(
+                        decoded.flags().bits(),
+                        decoded.mapping_quality().map_or(255, u8::from),
+                    );
+                } else {
+                    check.alignment(flags, mapq);
+                }
+                Ok::<_, io::Error>(())
+            })?;
+        }
         #[cfg(feature = "scans")]
         "scan" => {
             reader.for_each_record(|r| {
@@ -473,6 +518,8 @@ fn main() -> Result<()> {
     let threads = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
     let workers = NonZeroUsize::new(threads);
     let check = match mode.as_str() {
+        #[cfg(feature = "scans")]
+        "decode-fold" => decode_fold(&path, threads)?,
         #[cfg(feature = "scans")]
         "gt-fold" => genotype_fold(&path, threads)?,
         "synced-sites" => synced_sites(&path, threads)?,

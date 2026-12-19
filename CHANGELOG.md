@@ -11,6 +11,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   `for_each_record_while`. See the [scan example](pasta/examples/scan.rs).
   BAM borrows encoded records from the reader where possible. CRAM respects
   the field and tag selection. The variant reader takes an `Unpack` mask.
+- BAM readers support ordered `fold_records` over borrowed batches. Owned
+  and borrowed BAM records have `decode_into` to decode selected hits
+  into a reusable `sam::alignment::RecordBuf`.
 - CRAM readers also offer `for_each_slice`, `for_each_slice_while` and
   `fold_records`. Parallel folds merge container results in input order.
   Stopping a serial CRAM scan skips the rest of the current container.

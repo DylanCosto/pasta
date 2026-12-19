@@ -99,6 +99,8 @@ cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --l
 | `bam-first` | Start the process, open the file, read its header and first record, then shut down. |
 | `bam-first-deferred` | The same startup test with a nonzero worker budget and eight synchronous blocks before starting any workers. Also time the eager constructor. |
 | `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. Both full decoders pass the result to `black_box`. All reduce flags and MAPQ. |
+| `bam-decode-selected` | Check FLAG and MAPQ on each borrowed BAM record, fully decode only mapped records with MAPQ at least 30, and compare against decoding all records. Use valid input because skipped variable fields are not decoded. |
+| `bam-decode-fold` | Fully decode records in ordered batches. Split the worker budget between BGZF (half, rounded down) and decoding. Compare with putting the whole budget on BGZF. Long reads can favor the latter. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
 | `synced-sites` | Visit coordinate-sorted rows with a single-input `SyncedReader` and compare the ordered result with `sites`. |
 | `sites` | Reduce contig, position and every allele byte. Compare the STR projection with ALL. Use well-formed inputs since the projection skips later VCF validation. |
