@@ -28,7 +28,7 @@ use pasta::{
 
 use crate::{
     commands::view::ViewError,
-    filter::{Filter, FilterLogic},
+    filter::{FilterLogic, SiteFilter},
     workers::{self, ReportPanic},
 };
 
@@ -167,7 +167,7 @@ pub enum Streamed {
 /// tested after it, so even a record they reject can release the previous group.
 struct Selection {
     stream: StreamFilter,
-    test: Option<(Filter, FilterLogic)>,
+    test: Option<(SiteFilter, FilterLogic)>,
 }
 
 impl Selection {
@@ -187,7 +187,7 @@ pub fn stream(
     threads: usize,
     stream_filter: StreamFilter,
     expression: Option<(&str, FilterLogic)>,
-    filter: &mut Option<(Filter, FilterLogic)>,
+    filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
     let formats = Formats {
         input: reader.reader_mut().format(),
@@ -206,7 +206,7 @@ pub fn stream(
             // Compile only the numeric, file-independent expressions admitted by view.
             // Each worker owns its token buffers and the header IDs stay fixed.
             let test = expression.and_then(|(expr, logic)| {
-                let (result, _) = log::capture(|| Filter::init(reader.header(), expr));
+                let (result, _) = log::capture(|| SiteFilter::init(reader.header(), expr));
                 match result {
                     Ok(filter) => Some((filter, logic)),
                     Err(_) => {

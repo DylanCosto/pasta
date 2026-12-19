@@ -263,14 +263,8 @@ fn binary(
         2 => compare::compare_strings(a, b, tok),
         1 => bail!("Error: cannot use arithmetic operators to compare strings and numbers"),
         _ => {
-            let op = match tok.op {
-                Op::Eq => Cmp::Eq,
-                Op::Ne => Cmp::Ne,
-                Op::Le => Cmp::Le,
-                Op::Lt => Cmp::Lt,
-                Op::Bt => Cmp::Bt,
-                Op::Be => Cmp::Be,
-                other => bail!("todo: filter.c:4469 .. type={}", other.code()),
+            let Some(op) = Cmp::from_op(tok.op) else {
+                bail!("todo: filter.c:4469 .. type={}", tok.op.code());
             };
             compare::compare_numbers(a, b, tok, op)
         }

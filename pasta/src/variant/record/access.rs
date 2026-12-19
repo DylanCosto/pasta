@@ -567,6 +567,43 @@ impl Record {
         if header.id_type(HeaderRecordType::Format, id) != Some(want) {
             return Err(GetError::WrongType);
         }
+        self.find_format(id)
+    }
+
+    /// Borrows an entire encoded FORMAT column by dictionary ID ([`Header::id`]).
+    ///
+    /// Returns the values in sample order and the number of values per sample,
+    /// including vector-end padding. The view uses the actual encoded type, even
+    /// if the header was changed. GT is integer encoded. An untouched record
+    /// needs neither an unpack of the other fields nor a copy into a scratch vector.
+    /// Use [`Self::get_format_i32_id`] to widen a column and normalize padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the FORMAT ID is unknown, the column is absent or
+    /// removed, there are too few samples, or the layout is not contiguous.
+    pub fn format_column(
+        &self,
+        header: &Header,
+        id: u32,
+    ) -> Result<(TypedValues<'_>, usize), GetError> {
+        if !header.id_exists(HeaderRecordType::Format, id) {
+            return Err(GetError::NotInHeader);
+        }
+        let field = self.find_format(id)?;
+        let count = header.sample_count();
+        let data = field
+            .data
+            .get(..count * field.size)
+            .ok_or(GetError::TooFewSamples)?;
+        let values = TypedValues::new(field.ty, data);
+        if values.len() != count * field.n {
+            return Err(GetError::WrongType);
+        }
+        Ok((values, field.n))
+    }
+
+    fn find_format(&self, id: u32) -> Result<FormatView<'_>, GetError> {
         if self.unpacked & Unpack::FMT.bits() == 0 && !self.shared.is_empty() {
             if self.n_sample == 0 {
                 return Err(GetError::Absent);
@@ -812,6 +849,33 @@ mod tests {
 
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|f| f.to_bits()).collect()
+    }
+
+    #[test]
+    fn borrow_format_column_before_and_after_unpacking() {
+        let mut h = header("Integer", "Float", "String");
+        let mut line = b"1\t3\t.\tC\tG\t.\t.\t.\tI:F\t-7,800:0.25\t.:.".to_vec();
+        let mut rec = Record::new();
+        vcf::parse(&mut h, &mut line, &mut rec).unwrap();
+        let i = h.id(b"I").unwrap();
+        let f = h.id(b"F").unwrap();
+        for unpack in [Unpack::empty(), Unpack::ALL] {
+            rec.unpack(unpack);
+            let before = rec.unpacked;
+            let (values, width) = rec.format_column(&h, i).unwrap();
+            assert_eq!(width, 2);
+            assert_eq!(values.len(), 4);
+            assert_eq!(values.int(0), Some(-7));
+            assert_eq!(values.int(1), Some(800));
+            assert_eq!(values.int(2), Some(INT32_MISSING));
+            assert_eq!(values.int(3), Some(INT32_VECTOR_END));
+            let (values, width) = rec.format_column(&h, f).unwrap();
+            assert_eq!(width, 1);
+            assert_eq!(values.float(0), Some(0.25));
+            assert!(encoding::float_is_missing(values.float(1).unwrap()));
+            assert_eq!(rec.unpacked, before);
+            assert_eq!(rec.format_column(&h, u32::MAX), Err(GetError::NotInHeader));
+        }
     }
 
     #[test]

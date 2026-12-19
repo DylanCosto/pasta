@@ -8,7 +8,7 @@ use pasta::variant::{
 };
 
 use super::{GtRequirement, Selection};
-use crate::filter::{FilterLogic, RecordFilter};
+use crate::filter::FilterLogic;
 
 /// Which allele count a `-c/-C/-q/-Q` threshold applies to (bcftools' `ALLELE_*`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,7 +143,7 @@ impl Subsetter {
         hdr: &Header,
         hsub: Option<&Header>,
         line: &mut Record,
-        filter: &mut Option<(crate::filter::Filter, FilterLogic)>,
+        filter: &mut Option<(crate::filter::SiteFilter, FilterLogic)>,
     ) -> anyhow::Result<bool> {
         let n_allele = line.allele_count() as i64;
         if self.min_alleles != 0 && n_allele < self.min_alleles {
@@ -169,7 +169,7 @@ impl Subsetter {
             return Ok(false);
         }
         if let Some((f, logic)) = filter {
-            let ret = f.pass(hdr, line)?;
+            let ret = f.test(hdr, line)?;
             match logic {
                 FilterLogic::Include if !ret => return Ok(false),
                 FilterLogic::Exclude if ret => return Ok(false),

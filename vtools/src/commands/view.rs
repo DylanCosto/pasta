@@ -940,7 +940,7 @@ fn write_records(
     sub.sample_subset = !sample_names.is_empty();
 
     let mut filter = match filter_expr {
-        Some((expr, logic)) => Some((filter::Filter::init(header, expr)?, logic)),
+        Some((expr, logic)) => Some((filter::SiteFilter::init(header, expr)?, logic)),
         None => None,
     };
 
@@ -1051,7 +1051,7 @@ fn serial(
     reader: &mut SyncedReader,
     writer: &mut Writer,
     sub: &mut Subsetter,
-    filter: &mut Option<(filter::Filter, FilterLogic)>,
+    filter: &mut Option<(filter::SiteFilter, FilterLogic)>,
     hsub: Option<&Header>,
     hnull: Option<&Header>,
 ) -> Result<(), ViewError> {
