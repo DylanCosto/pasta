@@ -43,7 +43,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - Reduced CRAM tag, read-name and mate processing costs. Single-frame
   BGZF workers avoid an extra scheduling queue.
 - `ntools` caches up to eight additional BGZF blocks when querying nearby
-  BAM intervals. Multithreaded BGZF readers start with less read-ahead
+  BAM intervals. Indexed readers skip copying nonmatching records when
+  the whole record is buffered. Multithreaded readers start with less read-ahead
   after seeking and reuse the buffers on subsequent seeks.
 - `ntools` and `vtools` reuse the command parser on startup.
 

@@ -55,6 +55,16 @@ where
     Ok(block_size)
 }
 
+#[inline]
+pub(super) fn split_record(src: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, body) = src.split_first_chunk::<4>()?;
+    let len = u32::from_le_bytes(*len) as usize;
+    if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&len) {
+        return None;
+    }
+    body.split_at_checked(len)
+}
+
 pub(super) fn for_each_record_while<R, F, E>(reader: &mut R, mut f: F) -> Result<(), E>
 where
     R: BufRead,
@@ -76,17 +86,9 @@ where
         // Consume once per buffer. Leave a split prefix, split body or invalid
         // length for read_record, including its bounds on allocation and errors.
         let mut rest = src;
-        while let Some((len, body)) = rest.split_first_chunk::<4>() {
-            let len = u32::from_le_bytes(*len) as usize;
-            if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&len) {
-                break;
-            }
-            let Some((bytes, next)) = body.split_at_checked(len) else {
-                break;
-            };
-
+        while let Some((bytes, next)) = split_record(rest) {
             rest = next;
-            let result = check_fixed_fields(bytes, len)
+            let result = check_fixed_fields(bytes, bytes.len())
                 .map_err(E::from)
                 .and_then(|()| f(&RecordRef::new_unchecked(bytes)));
             if !matches!(result, Ok(true)) {
@@ -140,7 +142,7 @@ where
 
 /// Checks that a record's fixed-length fields, at the start of `src`, describe a read name with
 /// its NUL and variable-length fields that fit in `block_size` bytes, as HTSlib does.
-fn check_fixed_fields(src: &[u8], block_size: usize) -> io::Result<()> {
+pub(super) fn check_fixed_fields(src: &[u8], block_size: usize) -> io::Result<()> {
     const NAME_LENGTH_INDEX: usize = 8;
     const CIGAR_OP_COUNT_RANGE: Range<usize> = 12..14;
     const READ_LENGTH_RANGE: Range<usize> = 16..20;

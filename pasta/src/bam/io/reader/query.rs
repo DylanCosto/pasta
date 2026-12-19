@@ -11,7 +11,7 @@ use crate::sam::alignment::Record as _;
 
 pub use self::records::Records;
 
-use crate::bam::Record;
+use crate::bam::{Record, RecordRef};
 
 /// A reader over records of a BAM reader that intersects a given region.
 ///
@@ -62,14 +62,50 @@ where
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn read_record(&mut self, record: &mut Record) -> io::Result<usize> {
+        use super::record::{check_fixed_fields, split_record};
+        use std::io::BufRead;
+
         loop {
+            // Inspect a complete record in place. Only hits need a copy.
+            // A split record, invalid size or chunk transition goes through
+            // the usual read path with its allocation and error checks.
+            let reader = self.inner.get_mut();
+            let src = match reader.buffered_chunk() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if let Some((bytes, _)) = split_record(src) {
+                let len = bytes.len();
+                let result = check_fixed_fields(bytes, len).and_then(|()| {
+                    classify_record(
+                        &RecordRef::new_unchecked(bytes),
+                        self.reference_sequence_id,
+                        self.interval,
+                    )
+                });
+                if matches!(result, Ok(RecordMatch::Include)) {
+                    record.0.clear();
+                    record.0.extend_from_slice(bytes);
+                }
+                // Consume the prefix and body on a field error too, as
+                // read_record would before reporting the error.
+                reader.consume(4 + len);
+                if reader.accept(result?) {
+                    return Ok(len);
+                }
+                continue;
+            }
             let n = self.inner.read_record(record)?;
 
             if n == 0 {
                 return Ok(0);
             }
 
-            let record_match = classify_record(record, self.reference_sequence_id, self.interval)?;
+            let record_match = classify_record(
+                &record.as_record_ref(),
+                self.reference_sequence_id,
+                self.interval,
+            )?;
 
             if self.inner.get_mut().accept(record_match) {
                 return Ok(n);
@@ -157,7 +193,7 @@ pub struct SuspendedQuery {
 
 /// Classifies a record read from a query of a coordinate-sorted file.
 pub(crate) fn classify_record(
-    record: &Record,
+    record: &RecordRef<'_>,
     reference_sequence_id: usize,
     region_interval: Interval,
 ) -> io::Result<RecordMatch> {
@@ -335,6 +371,64 @@ mod tests {
 
         assert_eq!(actual, expected);
 
+        Ok(())
+    }
+
+    #[test]
+    fn queries_respect_in_block_bounds_and_out_of_order_chunks() -> io::Result<()> {
+        use std::io::Write as _;
+        // Put six mapped records in the same block, with a chunk boundary
+        // in the middle. Chunks overlap and visit the third record twice.
+        let mut writer = bgzf::io::Writer::new(Vec::new());
+        let mut positions = Vec::new();
+        for i in 0_i32..6 {
+            positions.push(writer.virtual_position());
+            let mut buf = Vec::from(Record::default());
+            buf[..4].copy_from_slice(&0_i32.to_le_bytes());
+            buf[4..8].copy_from_slice(&i.to_le_bytes());
+            buf[14..16].copy_from_slice(&0_u16.to_le_bytes());
+            writer.write_all(&(buf.len() as u32).to_le_bytes())?;
+            writer.write_all(&buf)?;
+        }
+        let chunks = vec![
+            Chunk::new(positions[2], positions[5]),
+            Chunk::new(positions[0], positions[3]),
+        ];
+        let mut reader = bgzf::io::Reader::new(Cursor::new(writer.finish()?));
+        let mut query = Query::new(&mut reader, chunks, 0, (..).into());
+        let mut record = Record::default();
+        for pos in [3, 4, 5, 1, 2, 3] {
+            assert_eq!(query.read_record(&mut record)?, 34);
+            assert_eq!(record.alignment_start().transpose()?, Position::new(pos));
+        }
+        assert_eq!(query.read_record(&mut record)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_field_error_consumes_only_the_bad_record() -> io::Result<()> {
+        use std::io::Write as _;
+        let mut writer = bgzf::io::Writer::new(Vec::new());
+        for i in 0..3 {
+            let mut buf = Vec::from(Record::default());
+            buf[..4].copy_from_slice(&0_i32.to_le_bytes());
+            if i == 1 {
+                buf[8] = 0; // invalid read-name length
+            }
+            writer.write_all(&(buf.len() as u32).to_le_bytes())?;
+            writer.write_all(&buf)?;
+        }
+        let chunk = Chunk::new(bgzf::VirtualPosition::MIN, writer.virtual_position());
+        let mut reader = bgzf::io::Reader::new(Cursor::new(writer.finish()?));
+        let mut query = Query::new(&mut reader, vec![chunk], 0, (..).into());
+        let mut record = Record::default();
+        assert_eq!(query.read_record(&mut record)?, 34);
+        assert_eq!(
+            query.read_record(&mut record).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(query.read_record(&mut record)?, 34);
+        assert_eq!(query.read_record(&mut record)?, 0);
         Ok(())
     }
 
