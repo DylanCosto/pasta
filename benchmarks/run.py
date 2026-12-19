@@ -86,7 +86,8 @@ def cases(suite, a):
             subprocess.run([a.bench / probe, "gt-verify", path], check=True)
         commands = {"pasta": [a.bench / probe, op, *args]}
         if a.before:
-            fallback = {"scan": "reuse", "cram-scan": "cram-owned", "cram-scan-full": "cram-full"}
+            fallback = {"scan": "reuse", "cram-scan": "cram-owned",
+                        "cram-scan-full": "cram-full", "regions-fold": "regions"}
             old = fallback.get(op, op) if a.legacy else op
             commands["before"] = [a.before / probe, old, *args]
         if a.hts_gt and op == "gt" and n == 0:
@@ -124,6 +125,9 @@ def cases(suite, a):
             if a.bai:
                 api("bam-regions", a.bam, n, "regions", a.bai, *a.regions,
                     compare=["regions-default"])
+                if n:
+                    api("bam-regions-fold", a.bam, n, "regions-fold", a.bai, *a.regions,
+                        compare=["regions"])
         if a.variants:
             api("sites", a.variants, n, "sites", compare=["sites-full"])
             if a.gt:

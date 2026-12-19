@@ -45,6 +45,16 @@ impl Check {
             .wrapping_add((u64::from(flags) << 8) + u64::from(mapq));
     }
 
+    fn indexed_alignment(&mut self, record: &bam::Record) {
+        self.alignment(
+            record.flags().bits(),
+            record.mapping_quality().map_or(255, u8::from),
+        );
+        // Addition keeps the polynomial composable across region boundaries.
+        let pos = u64::from_le_bytes(record.as_ref()[..8].try_into().unwrap());
+        self.digest = self.digest.wrapping_add(pos.rotate_left(17));
+    }
+
     fn site(&mut self, rec: &variant::Record) {
         self.records += 1;
         self.accepted += rec.allele_count() as u64;
@@ -136,12 +146,7 @@ fn query_bam<R: bgzf::io::BufRead + bgzf::io::Seek>(
     for text in regions {
         let mut query = reader.query(&header, index, &text.parse()?)?;
         while query.read_record(&mut record)? != 0 {
-            check.alignment(
-                record.flags().bits(),
-                record.mapping_quality().map_or(255, u8::from),
-            );
-            // Mix the encoded reference ID and alignment start into the checksum.
-            check.digest ^= u64::from_le_bytes(record.as_ref()[..8].try_into()?);
+            check.indexed_alignment(&record);
         }
     }
     Ok(check)
@@ -350,6 +355,32 @@ fn main() -> Result<()> {
         "sites" | "sites-full" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
         "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" => {
             pasta_cram(&path, &mode, workers, args.next().as_deref())?
+        }
+        #[cfg(feature = "scans")]
+        "regions-fold" => {
+            let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
+            let regions = args
+                .map(|s| s.parse())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if regions.is_empty() {
+                return Err("provide at least one region".into());
+            }
+            let mut src = open(&path)?;
+            let header = bam::io::Reader::new(&mut src).read_header()?;
+            let mut check = Check::default();
+            bam::io::fold_queries(
+                src.into_inner(),
+                &header,
+                &index,
+                &regions,
+                workers.ok_or("regions-fold requires at least one worker")?,
+                |part: &mut Check, _, record| {
+                    part.indexed_alignment(record);
+                    Ok(())
+                },
+                |_, part| check.append(part),
+            )?;
+            check
         }
         "regions" | "regions-default" => {
             let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;

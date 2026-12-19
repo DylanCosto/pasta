@@ -97,6 +97,7 @@ cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --l
 | `bam-sam`, `cram-sam` | Convert every record to headerless SAM text. CRAM needs the indexed reference. |
 | `bam-sam-filter`, `cram-sam-filter` | Convert records that pass the count filter. Check the complete text including tags, not just the count. |
 | `bam-regions` | Supply `--bai` and `--regions`. Compare eight extra BGZF blocks with the default on one open reader, including the header and index reads. Check the order of positions, flags and MAPQ. |
+| `bam-regions-fold` | With one or more workers, compare parallel queries with a single multithreaded BGZF reader using the same ordered checksum. |
 | `regions` | Count an ordered list of regions in an indexed BAM. Overlaps can report a record multiple times. |
 | `query` | Print CHROM, POS, REF and ALT. The bcftools comparison is serial since its query has no worker option. |
 | `view`, `select` | Print all VCF body lines or only those passing `-f PASS -i EXPR`. Verify the entire output. |
