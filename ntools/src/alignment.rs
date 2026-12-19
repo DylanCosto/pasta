@@ -368,49 +368,19 @@ impl AlignmentReader {
             {
                 return for_each_in_parallel(reader, repository, header, *threads, f);
             }
-            Self::Cram(reader, repository, ..) => {
-                // Decoding containers directly avoids converting each record to a `RecordBuf`, and
-                // encoding records as BAM lets callers use their raw BAM paths. Records with only
-                // some fields decoded are passed as they are, since their encoding would be
-                // incomplete anyway.
-                let mut container = cram::io::reader::Container::default();
+            Self::Cram(reader, ..) => {
+                // Only a complete record has a BAM representation. Pass a projection
+                // straight to the caller while the decoded slice is alive.
+                let full = reader.required_fields().is_all();
                 let mut bam_record = bam::Record::default();
-                let fields = reader.required_fields();
-                let tags = reader.required_tags().clone();
-
-                while reader.read_container(&mut container)? != 0 {
-                    let compression_header = container.compression_header()?;
-
-                    for result in container.slices() {
-                        let slice = result?;
-                        let (core_data_src, external_data_srcs) =
-                            slice.decode_blocks_for(&compression_header, fields, &tags)?;
-
-                        let records = slice.records_with_fields(
-                            repository.clone(),
-                            header,
-                            &compression_header,
-                            &core_data_src,
-                            &external_data_srcs,
-                            reader.md_nm(),
-                            fields,
-                            &tags,
-                        )?;
-
-                        for record in &records {
-                            let rec = if fields.is_all() {
-                                encode_cram_record(header, record, &mut bam_record)?;
-                                Rec::Bam(&bam_record)
-                            } else {
-                                Rec::Dyn(record)
-                            };
-
-                            if !f(rec)? {
-                                return Ok(());
-                            }
-                        }
+                reader.for_each_record_while(header, |record| {
+                    if full {
+                        encode_cram_record(header, record, &mut bam_record)?;
+                        f(Rec::Bam(&bam_record))
+                    } else {
+                        f(Rec::Dyn(record))
                     }
-                }
+                })?;
             }
         }
 

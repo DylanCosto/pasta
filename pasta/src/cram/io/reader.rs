@@ -367,6 +367,90 @@ where
         Records::new(self, header)
     }
 
+    /// Calls `f` on each remaining record in file order, borrowing from one decoded slice at a time.
+    ///
+    /// The stream must be at the start of a container. Only the [required fields] and
+    /// [tags] are decoded. This avoids creating an owned [`sam::alignment::RecordBuf`] for
+    /// every record. Copy any values that need to outlive the callback.
+    ///
+    /// [required fields]: Self::set_required_fields
+    /// [tags]: Self::set_required_tags
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, decode, or callback error. The whole current container
+    /// has already been read when a callback fails. Its remaining records are skipped.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{fs::File, io};
+    /// use pasta::{cram::{self, io::reader::Fields}, sam::alignment::Record as _};
+    ///
+    /// let mut reader = cram::io::Reader::new(File::open("sample.cram")?);
+    /// let header = reader.read_header()?;
+    /// reader.set_required_fields(Fields::FLAGS);
+    /// let mut mapped = 0u64;
+    /// reader.for_each_record(&header, |record| {
+    ///     mapped += u64::from(!record.flags()?.is_unmapped());
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn for_each_record<F, E>(&mut self, header: &sam::Header, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&crate::cram::Record<'_>) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.for_each_record_while(header, |record| f(record).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_record`], stopping when `f` returns `Ok(false)`.
+    ///
+    /// The reader is then at the next container, even when the callback stopped
+    /// partway through a slice. Use [`Self::records`] to pause and resume per record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, decode, or callback error.
+    pub fn for_each_record_while<F, E>(&mut self, header: &sam::Header, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&crate::cram::Record<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        let mut container = Container::default();
+        let fields = self.required_fields();
+
+        while self.read_container(&mut container)? != 0 {
+            let compression_header = container.compression_header()?;
+            let tags = self.required_tags();
+
+            for result in container.slices() {
+                let slice = result?;
+                let (core, external) =
+                    slice.decode_blocks_for(&compression_header, fields, tags)?;
+                let records = slice.records_with_fields(
+                    self.reference_sequence_repository.clone(),
+                    header,
+                    &compression_header,
+                    &core,
+                    &external,
+                    self.md_nm(),
+                    fields,
+                    tags,
+                )?;
+
+                for record in &records {
+                    if !f(record)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Returns an iterator over records starting from the current stream position that decodes
     /// slices on `worker_count` threads.
     ///
