@@ -5,6 +5,43 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- The BAM, CRAM and variant readers have `for_each_record` and
+  `for_each_record_while`. See the [scan example](pasta/examples/scan.rs).
+  BAM borrows encoded records from the reader where possible. CRAM respects
+  the field and tag selection. The variant reader takes an `Unpack` mask.
+- CRAM readers also offer `for_each_slice`, `for_each_slice_while` and
+  `fold_records`. Parallel folds merge container results in input order.
+  Stopping a serial CRAM scan skips the rest of the current container.
+- `bam::Record::as_record_ref` and `append_sam_record` on owned and borrowed
+  BAM records and decoded CRAM records. The latter appends a complete line
+  to a byte buffer and restores the previous length on error.
+- `variant::Record::format_column` borrows a packed FORMAT column and
+  returns its width per sample. `SyncedReader::stream_filter` supplies a
+  header-bound FILTER test for eligible sequential inputs.
+- A separate [I/O benchmark workspace](benchmarks/README.md) compares
+  downstream readers, command output and compression. CI checks the generated
+  fixtures and reader round trips.
+
+### Changed
+
+- Faster dense integer FORMAT extraction, diploid GT input and output,
+  single-sample integer FORMAT parsing and bounded VCF field searches.
+- `vtools view` can filter ordered batches in parallel for whole-stream
+  FILTER selections and supported numeric expressions. Other expressions,
+  regions and sample transformations retain the general path.
+- `ntools view` can count and convert borrowed BAM records for fixed-field
+  filters and format SAM from full CRAM records directly. Parallel SAM
+  output reuses bounded buffers and drains earlier batches on errors.
+- Reduced CRAM tag, read-name and mate processing costs. Single-frame
+  BGZF workers avoid an extra scheduling queue.
+
+### Fixed
+
+- When writing SAM, `ntools view` now rejects BAM reference IDs below
+  `-1`, including mate IDs. Only `-1` denotes a missing reference.
+
 ## [0.10.0] - 2026-12-11
 
 ### Added
