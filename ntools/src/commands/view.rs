@@ -1,6 +1,7 @@
 //! `ntools view`: convert, filter, count, and query alignments (samtools view).
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs,
     io::{self, Write},
@@ -424,7 +425,11 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     };
     args.input_format_options.configure(&mut read_options)?;
 
-    let (mut reader, path) = AlignmentReader::open(&input, &read_options)?;
+    // Short indexed requests often finish before a worker pool could
+    // start. Limit synchronous work by actual blocks, regardless of depth.
+    let initial_blocks = if args.regions.is_empty() { 0 } else { 8 };
+    let (mut reader, path) =
+        AlignmentReader::open_with_bam_prefix(&input, &read_options, initial_blocks)?;
     args.input_format_options.apply(&mut reader)?;
     let mut header = reader.read_header()?;
 
@@ -439,7 +444,9 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
 
     // Records are decoded with the input header (CRAM stores read groups as indexes into its
     // `@RG` lines); `header` becomes the output header, which `-r`/`-R` prune.
-    let input_header = header.clone();
+    // Counts and unmodified outputs can share even a large reference dictionary.
+    let input_header = header;
+    let mut header = Cow::Borrowed(&input_header);
     configure_filter(&mut filter, &args, &mut header)?;
     let filter = filter;
 
@@ -517,7 +524,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     }
 
     if !args.no_pg {
-        program::add(&mut header)?;
+        program::add(header.to_mut())?;
     }
 
     let write_options = write_options(&args, format, reference)?;
@@ -706,12 +713,12 @@ fn write_counts(dst: &Path, counts: Counts) -> anyhow::Result<()> {
 fn configure_filter(
     filter: &mut Filter,
     args: &Args,
-    header: &mut sam::Header,
+    header: &mut Cow<'_, sam::Header>,
 ) -> anyhow::Result<()> {
     filter.read_group_ids = ReadGroupFilter::from_args(&args.read_groups, &args.read_group_files)?;
 
     if let Some(read_groups) = &filter.read_group_ids {
-        read_groups.retain_header_lines(header);
+        read_groups.retain_header_lines(header.to_mut());
     }
 
     filter.read_group_presence = if args.exclude_no_read_group {
@@ -755,7 +762,7 @@ fn configure_filter(
 /// The subsample (`-s`, `--subsample`, `--subsample-seed`). As samtools does, its fraction and
 /// seed are recorded in a `@CO` header line; an `auto` seed is the FNV-1a hash of the header
 /// text, before the line (and the `@PG` line) is added.
-fn subsample(args: &Args, header: &mut sam::Header) -> anyhow::Result<Option<Subsample>> {
+fn subsample(args: &Args, header: &mut Cow<'_, sam::Header>) -> anyhow::Result<Option<Subsample>> {
     let (mut seed, mut fraction) = (SubsampleSeed::Auto, 0.0);
 
     // Later options win, as in samtools.
@@ -806,7 +813,7 @@ fn subsample(args: &Args, header: &mut sam::Header) -> anyhow::Result<Option<Sub
         }
     };
 
-    header.add_comment(format!(
+    header.to_mut().add_comment(format!(
         "Sub-sampled fraction={} seed={seed}",
         format_g(fraction, 6)
     ));
@@ -1440,15 +1447,23 @@ fn count(
         return Ok(total);
     }
 
-    // The common whole-file BAM count only needs the fixed fields. In particular,
-    // no record has to be copied out of its BGZF block to check FLAG and MAPQ.
+    // No complete record has to be copied out of its BGZF block to
+    // check FLAG and MAPQ. Keep repeated hits for unmerged regions.
+    let indexed = match (traversal, path) {
+        (Traversal::Regions(regions), Some(path))
+            if !regions.iter().any(|r| r == UNMAPPED_REGION) =>
+        {
+            Some((regions, path))
+        }
+        _ => None,
+    };
     if let AlignmentReader::Bam(bam) = &mut *reader
-        && matches!(traversal, Traversal::All)
         && selector.edits.is_none()
         && selector.filter.fixed_fields_only()
+        && (matches!(traversal, Traversal::All) || indexed.is_some())
     {
         let filter = selector.filter;
-        bam.for_each_record(|record| {
+        let mut visit = |record: &bam::RecordRef<'_>| {
             processed += 1;
             if filter.matches_flags(record.flags())
                 && filter.matches_mapq(record.mapping_quality().map(u8::from))
@@ -1456,7 +1471,20 @@ fn count(
                 n += 1;
             }
             Ok::<_, io::Error>(())
-        })?;
+        };
+        if let Some((regions, path)) = indexed {
+            let index = read_bam_index(path, args.index.as_deref())?;
+            if regions.len() > 1 {
+                bam.get_mut().cache_nearby_blocks(true);
+            }
+            for text in regions {
+                let region = parse_query_region(header, text)?;
+                bam.query(header, &index, &region)?
+                    .for_each_record(&mut visit)?;
+            }
+        } else {
+            bam.for_each_record(visit)?;
+        }
         return Ok(Counts {
             processed,
             accepted: n,

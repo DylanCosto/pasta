@@ -184,6 +184,15 @@ fn warn_if_eof_marker_is_absent(stream: &Stream) {
 impl AlignmentReader {
     /// Opens `src` (`-` for stdin), detecting its format.
     pub fn open(src: &str, options: &ReadOptions) -> anyhow::Result<(Self, Option<PathBuf>)> {
+        Self::open_with_bam_prefix(src, options, 0)
+    }
+
+    /// Decode an initial number of BAM blocks before starting any workers.
+    pub fn open_with_bam_prefix(
+        src: &str,
+        options: &ReadOptions,
+        blocks: usize,
+    ) -> anyhow::Result<(Self, Option<PathBuf>)> {
         let input = Input::open(src)?;
 
         if let Some(other_format) = input.other_format {
@@ -191,11 +200,19 @@ impl AlignmentReader {
         }
 
         let path = input.path.clone();
-        let reader = Self::from_input(input, options)?;
+        let reader = Self::from_input_with_bam_prefix(input, options, blocks)?;
         Ok((reader, path))
     }
 
     pub fn from_input(input: Input, options: &ReadOptions) -> anyhow::Result<Self> {
+        Self::from_input_with_bam_prefix(input, options, 0)
+    }
+
+    fn from_input_with_bam_prefix(
+        input: Input,
+        options: &ReadOptions,
+        blocks: usize,
+    ) -> anyhow::Result<Self> {
         let Input {
             path,
             reader,
@@ -211,10 +228,16 @@ impl AlignmentReader {
             (Format::Bam, _) => {
                 warn_if_eof_marker_is_absent(reader.get_ref());
 
-                Self::Bam(bam::io::Reader::from(BgzfReader::new(
-                    reader,
-                    options.threads,
-                )))
+                let reader = if blocks > 0
+                    && let Some(workers) = std::num::NonZero::new(options.threads)
+                {
+                    BgzfReader::Multi(pasta::bgzf::io::MultithreadedReader::with_deferred_start(
+                        workers, blocks, reader,
+                    ))
+                } else {
+                    BgzfReader::new(reader, options.threads)
+                };
+                Self::Bam(bam::io::Reader::from(reader))
             }
             (Format::Sam, Compression::Bgzf) => {
                 let inner: Box<dyn BufRead + Send> =
@@ -470,15 +493,8 @@ impl AlignmentReader {
             (Self::Bam(reader), AlignmentIndex::Bam(index)) => {
                 // Nearby queries can revisit several BGZF blocks. Keep their
                 // bytes while preserving the caller's region order and repeated hits.
-                let capacity = if queries.windows(2).any(|w| w[0].near(&w[1])) {
-                    8
-                } else {
-                    0
-                };
-                match reader.get_mut() {
-                    BgzfReader::Single(r) => r.set_seek_cache_capacity(capacity),
-                    BgzfReader::Multi(r) => r.set_seek_cache_capacity(capacity),
-                }
+                let nearby = queries.windows(2).any(|w| w[0].near(&w[1]));
+                reader.get_mut().cache_nearby_blocks(nearby);
                 for query in queries {
                     match query {
                         Query::Unmapped => {

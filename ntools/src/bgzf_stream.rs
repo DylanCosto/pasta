@@ -17,6 +17,15 @@ impl<R> BgzfReader<R>
 where
     R: Read + Send + 'static,
 {
+    /// Reuse up to eight decoded blocks for nearby queries.
+    pub fn cache_nearby_blocks(&mut self, enabled: bool) {
+        let blocks = if enabled { 8 } else { 0 };
+        match self {
+            Self::Single(r) => r.set_seek_cache_capacity(blocks),
+            Self::Multi(r) => r.set_seek_cache_capacity(blocks),
+        }
+    }
+
     /// Creates a reader using `threads` additional decompression workers (`0` is single-threaded).
     pub fn new(inner: R, threads: usize) -> Self {
         match NonZero::new(threads) {
