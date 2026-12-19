@@ -36,6 +36,9 @@ pub struct Reader<R> {
     // virtual position stays at its end, before any empty blocks such as the EOF marker.
     data_end: u64,
     block: Block,
+    // Only an absolute seek establishes the compressed origin. The inner
+    // reader may have been at an arbitrary offset when we received it.
+    can_rewind: bool,
 }
 
 impl<R> Reader<R> {
@@ -64,6 +67,7 @@ impl<R> Reader<R> {
     /// let _inner = reader.get_mut();
     /// ```
     pub fn get_mut(&mut self) -> &mut R {
+        self.can_rewind = false;
         &mut self.inner
     }
 
@@ -138,7 +142,13 @@ where
 
         loop {
             if read_frame_into(&mut self.inner, &mut self.buf)?.is_some() {
-                f(&self.buf, &mut self.block)?;
+                if let Err(e) = f(&self.buf, &mut self.block) {
+                    // A failed inflate or CRC check may have filled some of
+                    // the block. No subsequent read may expose those bytes.
+                    block_initialize(&mut self.block, 0, 0);
+                    self.block.set_position(self.data_end);
+                    return Err(e);
+                }
 
                 self.block.set_position(self.position);
                 self.position += self.block.size();
@@ -159,11 +169,18 @@ where
 
     fn read_block(&mut self) -> io::Result<usize> {
         use self::frame::parse_block;
-        self.read_nonempty_block_with(parse_block)
+        // Keep the known position only on success. An error can consume an
+        // unknown number of bytes, so the next seek must reposition the stream.
+        let can_rewind = std::mem::take(&mut self.can_rewind);
+        let n = self.read_nonempty_block_with(parse_block)?;
+        self.can_rewind = can_rewind;
+        Ok(n)
     }
 
     fn read_block_into_buf(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use self::frame::parse_block_into_buf;
+        // This leaves no decoded copy in the block buffer.
+        self.can_rewind = false;
         self.read_nonempty_block_with(|src, block| parse_block_into_buf(src, block, buf))
     }
 }
@@ -174,8 +191,10 @@ where
 {
     /// Seeks the stream to the given virtual position.
     ///
-    /// The underlying stream's cursor is first moved the the compressed position. A block is read,
-    /// decompressed, and has its own cursor moved to the uncompressed position.
+    /// After a successful seek, another seek within the buffered block only
+    /// moves its cursor. For another block the reader seeks to the compressed
+    /// offset, decompresses the block and moves its cursor to the requested byte.
+    /// Calling [`Self::get_mut`] disables reuse of the current block.
     ///
     /// # Examples
     ///
@@ -187,6 +206,10 @@ where
     /// # Ok::<(), io::Error>(())
     /// ```
     pub fn seek(&mut self, pos: VirtualPosition) -> io::Result<VirtualPosition> {
+        if self.can_rewind && self.block.seek_within(pos) {
+            return Ok(pos);
+        }
+        self.can_rewind = false;
         let (cpos, upos) = pos.into();
 
         self.inner.seek(SeekFrom::Start(cpos))?;
@@ -199,6 +222,7 @@ where
             return Err(e);
         }
 
+        self.can_rewind = true;
         let data = self.block.data_mut();
 
         if usize::from(upos) <= data.len() {

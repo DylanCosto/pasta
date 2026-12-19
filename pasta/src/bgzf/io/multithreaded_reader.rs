@@ -75,6 +75,8 @@ pub struct MultithreadedReader<R> {
     // virtual position stays at its end, before any empty blocks such as the EOF marker.
     data_end: u64,
     buffer: Buffer,
+    // An absolute seek establishes the compressed origin of buffered data.
+    can_rewind: bool,
     /// The blocks the reader thread had read ahead when it was paused, which are read before the
     /// inner reader is read again.
     read_ahead: VecDeque<Buffered>,
@@ -239,6 +241,7 @@ where
             position: 0,
             data_end: 0,
             buffer: Buffer::default(),
+            can_rewind: false,
             read_ahead: VecDeque::new(),
             serial: false,
             max_batch: MAX_BATCH,
@@ -261,6 +264,7 @@ where
     /// let _inner = reader.get_mut();
     /// ```
     pub fn get_mut(&mut self) -> &mut R {
+        self.can_rewind = false;
         self.pause();
 
         match &mut self.state {
@@ -356,6 +360,9 @@ where
     }
 
     fn read_block(&mut self) -> io::Result<()> {
+        // Leave reuse disabled on errors, where the next frame's position
+        // is not necessarily known.
+        let can_rewind = mem::take(&mut self.can_rewind);
         loop {
             let next = if let Some(buffered) = self.read_ahead.pop_front() {
                 unwrap_buffered(buffered).map(Some)?
@@ -364,7 +371,9 @@ where
                 // and inflates each block here.
                 if self.serial || self.resume().is_err() {
                     self.serial = true;
-                    return self.read_block_here();
+                    self.read_block_here()?;
+                    self.can_rewind = can_rewind;
+                    return Ok(());
                 }
 
                 let State::Running { read_rx, .. } = &self.state else {
@@ -385,6 +394,7 @@ where
 
                 if self.buffer.block.data().len() > 0 {
                     self.data_end = self.position;
+                    self.can_rewind = can_rewind;
                     break;
                 }
             } else {
@@ -437,6 +447,8 @@ where
                     return Ok(());
                 }
                 Err(e) => {
+                    block_initialize(&mut buffer.block, 0, 0);
+                    buffer.block.set_position(self.data_end);
                     self.buffer = buffer;
                     return Err(e);
                 }
@@ -515,6 +527,11 @@ where
     R: Read + Send + Seek + 'static,
 {
     fn seek_to_virtual_position(&mut self, pos: VirtualPosition) -> io::Result<VirtualPosition> {
+        // Overlapping queries often revisit the current block. Keep its
+        // validated bytes and all the frames already being decoded.
+        if self.can_rewind && self.buffer.block.seek_within(pos) {
+            return Ok(pos);
+        }
         let (cpos, upos) = pos.into();
 
         self.get_mut().seek(SeekFrom::Start(cpos))?;
@@ -528,6 +545,7 @@ where
             return Err(e);
         }
 
+        self.can_rewind = true;
         let data = self.buffer.block.data_mut();
 
         if usize::from(upos) <= data.len() {
