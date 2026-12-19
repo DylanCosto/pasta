@@ -1,3 +1,5 @@
+mod sam_record;
+
 use std::{fmt, io, mem, ops::Range};
 
 use crate::core::Position;

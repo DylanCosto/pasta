@@ -15,7 +15,7 @@ use pasta::bam;
 use pasta::cram;
 use pasta::sam::{
     self as sam,
-    alignment::{io::Write as _, record::Flags},
+    alignment::record::Flags,
     header::record::value::{Map, map::ReferenceSequence},
 };
 
@@ -24,7 +24,6 @@ use crate::{
         AlignmentReader, CramQueries, Queries, RawEncoder, ReadOptions, Rec, encode_cram_record,
     },
     bam_raw,
-    bam_sam::{self, Names},
     depth::format_g,
     expr::Expression,
     filter::{self, Filter, ReadGroupFilter, ReadGroupPresence, Subsample, TagFilter},
@@ -1593,7 +1592,6 @@ where
 {
     match kind {
         OutputFormat::Sam | OutputFormat::SamGz => {
-            let names = Names::new(header);
             let unfiltered = filter.required_fields().0.is_empty();
 
             parallel_cram::decode(
@@ -1607,11 +1605,8 @@ where
                     }
                     encode_cram_record(header, record, &mut chunk.record)?;
 
-                    if filter.matches(&Rec::Bam(&chunk.record), header)?
-                        && !bam_sam::format_record(&names, chunk.record.as_ref(), &mut chunk.text)
-                    {
-                        let mut writer = sam::io::Writer::new(&mut chunk.text);
-                        writer.write_alignment_record(header, &chunk.record)?;
+                    if filter.matches(&Rec::Bam(&chunk.record), header)? {
+                        chunk.record.append_sam_record(header, &mut chunk.text)?;
                     }
 
                     Ok(())

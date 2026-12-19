@@ -184,7 +184,18 @@ impl Record {
         self.as_record_ref().data()
     }
 
-    fn as_record_ref(&self) -> RecordRef<'_> {
+    /// Appends one SAM line, including the newline, as in [`RecordRef::append_sam_record`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error and restores the buffer length if the record cannot
+    /// be formatted using `header`.
+    pub fn append_sam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> io::Result<()> {
+        self.as_record_ref().append_sam_record(header, dst)
+    }
+
+    /// Borrows the encoded record without copying its bytes.
+    pub fn as_record_ref(&self) -> RecordRef<'_> {
         // SAFETY: The inner buffer was validated to look record-like on read.
         RecordRef::new_unchecked(&self.0)
     }

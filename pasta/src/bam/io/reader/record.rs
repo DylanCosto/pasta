@@ -247,13 +247,14 @@ pub(crate) fn validate(src: &[u8]) -> io::Result<()> {
     let base_count = usize::try_from(u32::from_le_bytes(buf.try_into().unwrap()))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let quality_scores_end = MIN_BUF_LENGTH
+    // The read length occupies 32 bits. Even on a 32-bit target the
+    // packed sequence and quality scores together must fit in the slice.
+    let quality_scores_start = MIN_BUF_LENGTH
         + name_len
         + (cigar_op_count * mem::size_of::<u32>())
-        + base_count.div_ceil(2)
-        + base_count;
+        + base_count.div_ceil(2);
 
-    if src.len() < quality_scores_end {
+    if src.len() < quality_scores_start || src.len() - quality_scores_start < base_count {
         Err(io::Error::from(io::ErrorKind::UnexpectedEof))
     } else {
         Ok(())

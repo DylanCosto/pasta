@@ -15,7 +15,6 @@ use pasta::sam::{self as sam, alignment::io::Write as _};
 
 use crate::{
     alignment::{Rec, header_repository, reference_repository},
-    bam_sam::{self, Names},
     bgzf_stream::BgzfWriter,
     parallel_sam::ParallelSamWriter,
     runs::write_raw_record,
@@ -255,7 +254,7 @@ impl AlignmentWriter {
         header: &sam::Header,
         record: &bam::RecordRef<'_>,
     ) -> io::Result<()> {
-        self.writer.write_bam(header, record.as_ref(), record)?;
+        self.writer.write_bam(header, record)?;
         self.keep();
         Ok(())
     }
@@ -310,8 +309,6 @@ impl AlignmentWriter {
 enum FormatWriter {
     Sam {
         writer: sam::io::Writer<BufWriter<SamSink>>,
-        /// For formatting BAM records directly; see [`bam_sam`].
-        names: Names,
         line: Vec<u8>,
     },
     /// SAM formatted on worker threads. Records that are not raw BAM are encoded first.
@@ -664,7 +661,6 @@ impl FormatWriter {
                         SAM_BUFFER_CAPACITY,
                         sink,
                     )),
-                    names: Names::new(header),
                     line: Vec::new(),
                 }
             }
@@ -757,28 +753,15 @@ impl FormatWriter {
         }
     }
 
-    /// Accepts either an owned or a borrowed BAM record. The generic
-    /// view is needed only when the fast SAM formatter declines a record.
-    fn write_bam(
-        &mut self,
-        header: &sam::Header,
-        raw: &[u8],
-        record: &dyn sam::alignment::Record,
-    ) -> io::Result<()> {
+    /// Accepts both records borrowed from a BGZF block and owned records.
+    fn write_bam(&mut self, header: &sam::Header, record: &bam::RecordRef<'_>) -> io::Result<()> {
         match self {
-            Self::Bam(w) => write_raw_record(w.get_mut(), raw),
-            Self::ParallelSam { writer, .. } => writer.push(raw),
-            Self::Sam {
-                writer,
-                names,
-                line,
-            } => {
+            Self::Bam(w) => write_raw_record(w.get_mut(), record.as_ref()),
+            Self::ParallelSam { writer, .. } => writer.push(record.as_ref()),
+            Self::Sam { writer, line } => {
                 line.clear();
-                if bam_sam::format_record(names, raw, line) {
-                    writer.get_mut().write_all(line)
-                } else {
-                    writer.write_alignment_record(header, record)
-                }
+                record.append_sam_record(header, line)?;
+                writer.get_mut().write_all(line)
             }
             Self::Cram(..) => self.write(header, &Rec::Dyn(record)),
         }
@@ -792,7 +775,7 @@ impl FormatWriter {
                 reference.warn_if_unavailable(header, record.as_dyn())?;
                 w.write_bam_record(header, r)
             }
-            (w, Rec::Bam(r)) => w.write_bam(header, r.as_ref(), *r),
+            (w, Rec::Bam(r)) => w.write_bam(header, &r.as_record_ref()),
             (Self::ParallelSam { writer, encoder }, _) => {
                 encoder.get_mut().clear();
                 encoder.write_alignment_record(header, record.as_dyn())?;

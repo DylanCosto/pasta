@@ -1,12 +1,14 @@
-//! Formats encoded BAM records directly as SAM text.
-//!
-//! This is the common-case fast path behind SAM output. Any record outside it (an invalid name or
-//! string, out-of-range qualities, or a long CIGAR stored in a `CG` tag) is declined, and the
-//! caller formats it with pasta's SAM writer instead, so output and errors are unchanged.
+//! Formatting checked BAM records as SAM text.
 
-use pasta::bam::record::codec::decoder::decode_bases;
-
-use crate::bam_raw::{field, le_u16, le_u32};
+use super::{
+    ALIGNMENT_START_RANGE, FLAGS_RANGE, HEAD_SIZE, MAPPING_QUALITY_INDEX,
+    MATE_ALIGNMENT_START_RANGE, MATE_REFERENCE_SEQUENCE_ID_RANGE, RecordRef,
+};
+use crate::{
+    bam::{self, record::codec::decoder::decode_bases},
+    sam,
+};
+use std::io;
 
 /// SAM CIGAR operations by BAM code, with `B` (backward), which HTSlib also prints.
 const CIGAR_OPS: &[u8; 10] = b"MIDNSHP=XB";
@@ -42,168 +44,178 @@ static U8_ITEMS: [([u8; 4], u8); 256] = {
 /// The largest quality score SAM can represent (`~` is 93 + 33).
 const MAX_QUALITY_SCORE: u8 = 93;
 
-/// Reference sequence names by ID.
-#[derive(Clone, Debug)]
-pub struct Names(Vec<Box<[u8]>>);
-
-impl Names {
-    pub fn new(header: &pasta::sam::Header) -> Self {
-        Self(
-            header
-                .reference_sequences()
-                .keys()
-                .map(|name| name.to_vec().into_boxed_slice())
-                .collect(),
-        )
-    }
-
-    /// Returns `Some(None)` for no reference (`-1`), and `None` for an out-of-range ID.
-    fn get(&self, id: i32) -> Option<Option<&[u8]>> {
-        match usize::try_from(id) {
-            Ok(i) => self.0.get(i).map(|name| Some(&name[..])),
-            Err(_) => Some(None),
+impl RecordRef<'_> {
+    /// Appends a SAM line, including the newline, using the input header.
+    ///
+    /// The encoded fields are read directly. A long CIGAR held in a `CG` tag
+    /// and other uncommon layouts go through the generic SAM writer.
+    /// Clear the buffer between records, or accumulate a batch before writing.
+    /// The only negative reference ID that means missing is `-1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error and restores the original length of `dst` if the
+    /// record cannot be formatted with this header.
+    pub fn append_sam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> io::Result<()> {
+        use crate::sam::alignment::io::Write as _;
+        let start = dst.len();
+        if self.try_append_sam_record(header, dst).is_some() {
+            return Ok(());
         }
-    }
-}
-
-/// Appends `record` as a SAM line (with newline) to `dst`, or returns `false`, leaving `dst`
-/// unchanged, if the record needs the generic writer.
-pub fn format_record(names: &Names, record: &[u8], dst: &mut Vec<u8>) -> bool {
-    let start = dst.len();
-
-    if try_format(names, record, dst).is_none() {
         dst.truncate(start);
-        return false;
+        // A caller may have created a view from an unchecked byte slice.
+        // Do not call accessors on a truncated variable-length section.
+        bam::io::reader::record::validate(self.src)?;
+        let mut writer = sam::io::Writer::new(&mut *dst);
+        let result = writer.write_alignment_record(header, self);
+        if result.is_err() {
+            dst.truncate(start);
+        }
+        result
     }
 
-    true
-}
+    fn try_append_sam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> Option<()> {
+        // Preserve the distinction between the missing reference (-1)
+        // and an invalid ID, which the general writer diagnoses.
+        let reference_name = |id: i32| -> Option<Option<&[u8]>> {
+            if id == -1 {
+                Some(None)
+            } else {
+                Some(Some(
+                    header
+                        .reference_sequences()
+                        .get_index(usize::try_from(id).ok()?)?
+                        .0,
+                ))
+            }
+        };
+        let record = self.src;
+        let id = le_u32(self.head).cast_signed();
+        let position = le_u32(&self.head[ALIGNMENT_START_RANGE]).cast_signed();
+        let name_len = self.name_length();
+        let mapping_quality = self.head[MAPPING_QUALITY_INDEX];
+        let cigar_len = self.cigar_op_count();
+        let flags = u16::from_le_bytes(self.head[FLAGS_RANGE].try_into().ok()?);
+        let base_count = self.base_count();
+        let mate_id = le_u32(&self.head[MATE_REFERENCE_SEQUENCE_ID_RANGE]).cast_signed();
+        let mate_position = le_u32(&self.head[MATE_ALIGNMENT_START_RANGE]).cast_signed();
+        let template_length = self.template_length();
 
-fn try_format(names: &Names, record: &[u8], dst: &mut Vec<u8>) -> Option<()> {
-    if record.len() < field::NAME {
-        return None;
-    }
+        let name_end = HEAD_SIZE.checked_add(name_len)?;
+        let cigar_end = name_end.checked_add(cigar_len.checked_mul(4)?)?;
+        let sequence_end = cigar_end.checked_add(base_count.div_ceil(2))?;
+        let quality_end = sequence_end.checked_add(base_count)?;
 
-    let id = le_u32(&record[field::REFERENCE_SEQUENCE_ID]).cast_signed();
-    let position = le_u32(&record[field::POSITION]).cast_signed();
-    let name_len = usize::from(record[field::NAME_LENGTH]);
-    let mapping_quality = record[9];
-    let cigar_len = usize::from(le_u16(&record[field::CIGAR_OP_COUNT]));
-    let flags = le_u16(&record[field::FLAGS]);
-    let base_count = usize::try_from(le_u32(&record[field::SEQUENCE_LENGTH])).ok()?;
-    let mate_id = le_u32(&record[field::MATE_REFERENCE_SEQUENCE_ID]).cast_signed();
-    let mate_position = le_u32(&record[24..28]).cast_signed();
-    let template_length = le_u32(&record[28..32]).cast_signed();
+        if quality_end > record.len() || name_len == 0 || record[name_end - 1] != 0 {
+            return None;
+        }
 
-    let name_end = field::NAME.checked_add(name_len)?;
-    let cigar_end = name_end.checked_add(cigar_len.checked_mul(4)?)?;
-    let sequence_end = cigar_end.checked_add(base_count.div_ceil(2))?;
-    let quality_end = sequence_end.checked_add(base_count)?;
+        // QNAME, without its NUL terminator. the SAM writer rejects names outside `!`..`~` or with `@`.
+        let name = &record[HEAD_SIZE..name_end - 1];
+        if name.is_empty() || !name.iter().all(|&c| c.is_ascii_graphic() && c != b'@') {
+            return None;
+        }
+        dst.extend_from_slice(name);
 
-    if quality_end > record.len() || name_len == 0 {
-        return None;
-    }
+        dst.push(b'\t');
+        write_u64(dst, u64::from(flags));
 
-    // QNAME, without its NUL terminator. pasta rejects names outside `!`..`~` or with `@`.
-    let name = &record[field::NAME..name_end - 1];
-    if name.is_empty() || !name.iter().all(|&c| c.is_ascii_graphic() && c != b'@') {
-        return None;
-    }
-    dst.extend_from_slice(name);
+        let name = reference_name(id)?;
+        dst.push(b'\t');
+        dst.extend_from_slice(name.unwrap_or(b"*"));
 
-    dst.push(b'\t');
-    write_u64(dst, u64::from(flags));
+        dst.push(b'\t');
+        write_position(dst, position)?;
 
-    let reference_name = names.get(id)?;
-    dst.push(b'\t');
-    dst.extend_from_slice(reference_name.unwrap_or(b"*"));
+        dst.push(b'\t');
+        write_u64(dst, u64::from(mapping_quality));
 
-    dst.push(b'\t');
-    write_position(dst, position)?;
+        // CIGAR. A two-op placeholder may stand for a long CIGAR in a `CG` tag; use the generic writer for those.
+        dst.push(b'\t');
+        let cigar = &record[name_end..cigar_end];
+        if cigar_len == 0 {
+            dst.push(b'*');
+        } else {
+            // The placeholder is `<base count>S<span>N`.
+            if cigar_len == 2 {
+                let (first, second) = (le_u32(&cigar[0..4]), le_u32(&cigar[4..8]));
+                let soft_clips_read =
+                    first & 0x0f == 4 && usize::try_from(first >> 4).ok()? == base_count;
 
-    dst.push(b'\t');
-    write_u64(dst, u64::from(mapping_quality));
+                if soft_clips_read && second & 0x0f == 3 {
+                    return None;
+                }
+            }
 
-    // CIGAR. A two-op placeholder may stand for a long CIGAR in a `CG` tag; leave those to pasta.
-    dst.push(b'\t');
-    let cigar = &record[name_end..cigar_end];
-    if cigar_len == 0 {
-        dst.push(b'*');
-    } else {
-        // The placeholder is `<base count>S<span>N`.
-        if cigar_len == 2 {
-            let (first, second) = (le_u32(&cigar[0..4]), le_u32(&cigar[4..8]));
-            let soft_clips_read =
-                first & 0x0f == 4 && usize::try_from(first >> 4).ok()? == base_count;
+            let (ops, _) = cigar.as_chunks::<4>();
 
-            if soft_clips_read && second & 0x0f == 3 {
-                return None;
+            for op in ops {
+                let n = u32::from_le_bytes(*op);
+                let kind = *CIGAR_OPS.get(usize::try_from(n & 0x0f).ok()?)?;
+                write_u64(dst, u64::from(n >> 4));
+                dst.push(kind);
             }
         }
 
-        let (ops, _) = cigar.as_chunks::<4>();
-
-        for op in ops {
-            let n = u32::from_le_bytes(*op);
-            let kind = *CIGAR_OPS.get(usize::try_from(n & 0x0f).ok()?)?;
-            write_u64(dst, u64::from(n >> 4));
-            dst.push(kind);
+        dst.push(b'\t');
+        let mate_name = reference_name(mate_id)?;
+        match mate_name {
+            Some(_) if mate_id == id => dst.push(b'='),
+            Some(name) => dst.extend_from_slice(name),
+            None => dst.push(b'*'),
         }
-    }
 
-    dst.push(b'\t');
-    let mate_name = names.get(mate_id)?;
-    match mate_name {
-        Some(_) if mate_id == id => dst.push(b'='),
-        Some(name) => dst.extend_from_slice(name),
-        None => dst.push(b'*'),
-    }
+        dst.push(b'\t');
+        write_position(dst, mate_position)?;
 
-    dst.push(b'\t');
-    write_position(dst, mate_position)?;
+        dst.push(b'\t');
+        write_i64(dst, i64::from(template_length));
 
-    dst.push(b'\t');
-    write_i64(dst, i64::from(template_length));
-
-    // SEQ
-    dst.push(b'\t');
-    if base_count == 0 {
-        dst.push(b'*');
-    } else {
-        let start = dst.len();
-        dst.resize(start + base_count, 0);
-        decode_bases(&record[cigar_end..sequence_end], &mut dst[start..]);
-    }
-
-    // QUAL
-    dst.push(b'\t');
-    let quality_scores = &record[sequence_end..quality_end];
-    if base_count == 0 || quality_scores[0] == 0xff {
-        if base_count > 0 && quality_scores.iter().any(|&q| q != 0xff) {
-            return None;
+        // SEQ
+        dst.push(b'\t');
+        if base_count == 0 {
+            dst.push(b'*');
+        } else {
+            let start = dst.len();
+            dst.resize(start + base_count, 0);
+            decode_bases(&record[cigar_end..sequence_end], &mut dst[start..]);
         }
-        dst.push(b'*');
-    } else {
-        // Folded rather than short-circuited, so that the check vectorizes.
-        if quality_scores
-            .iter()
-            .fold(false, |any, &q| any | (q > MAX_QUALITY_SCORE))
-        {
-            return None;
-        }
-        let start = dst.len();
-        dst.resize(start + base_count, 0);
 
-        for (d, &q) in dst[start..].iter_mut().zip(quality_scores) {
-            *d = q + b'!';
+        // QUAL
+        dst.push(b'\t');
+        let quality_scores = &record[sequence_end..quality_end];
+        if base_count == 0 || quality_scores[0] == 0xff {
+            if base_count > 0 && quality_scores.iter().any(|&q| q != 0xff) {
+                return None;
+            }
+            dst.push(b'*');
+        } else {
+            // Folded rather than short-circuited, so that the check vectorizes.
+            if quality_scores
+                .iter()
+                .fold(false, |any, &q| any | (q > MAX_QUALITY_SCORE))
+            {
+                return None;
+            }
+            let start = dst.len();
+            dst.resize(start + base_count, 0);
+
+            for (d, &q) in dst[start..].iter_mut().zip(quality_scores) {
+                *d = q + b'!';
+            }
         }
+
+        write_data(dst, &record[quality_end..])?;
+
+        dst.push(b'\n');
+
+        Some(())
     }
+}
 
-    write_data(dst, &record[quality_end..])?;
-
-    dst.push(b'\n');
-
-    Some(())
+#[inline]
+fn le_u32(buf: &[u8]) -> u32 {
+    u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
 }
 
 fn write_position(dst: &mut Vec<u8>, position: i32) -> Option<()> {
@@ -229,7 +241,7 @@ fn write_i64(dst: &mut Vec<u8>, n: i64) {
 
 fn write_f32(dst: &mut Vec<u8>, n: f32) -> Option<()> {
     // The same format as pasta's SAM writer, which is HTSlib's.
-    pasta::sam::io::writer::write_f32(dst, n).ok()
+    crate::sam::io::writer::write_f32(dst, n).ok()
 }
 
 fn write_data(dst: &mut Vec<u8>, mut src: &[u8]) -> Option<()> {
@@ -265,7 +277,7 @@ fn write_data(dst: &mut Vec<u8>, mut src: &[u8]) -> Option<()> {
             b'd' => {
                 let n = f64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
                 dst.extend_from_slice(b"d:");
-                pasta::sam::io::writer::write_f64(dst, n).ok()?;
+                crate::sam::io::writer::write_f64(dst, n).ok()?;
                 8
             }
             b'Z' | b'H' => {
@@ -370,8 +382,7 @@ fn write_array(dst: &mut Vec<u8>, src: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use pasta::bam;
-    use pasta::sam::{
+    use crate::sam::{
         self as sam,
         alignment::{
             RecordBuf,
@@ -412,7 +423,6 @@ mod tests {
     #[test]
     fn test_format_record_matches_generic_writer() {
         let header = header();
-        let names = Names::new(&header);
 
         let data = [
             (Tag::from(*b"NM"), Value::from(3)),
@@ -440,7 +450,7 @@ mod tests {
                 .set_name("r0")
                 .set_flags(Flags::SEGMENTED | Flags::FIRST_SEGMENT)
                 .set_reference_sequence_id(0)
-                .set_alignment_start(pasta::core::Position::new(10).unwrap())
+                .set_alignment_start(crate::core::Position::new(10).unwrap())
                 .set_mapping_quality(MappingQuality::new(37).unwrap())
                 .set_cigar(
                     [Op::new(Kind::SoftClip, 2), Op::new(Kind::Match, 3)]
@@ -448,7 +458,7 @@ mod tests {
                         .collect(),
                 )
                 .set_mate_reference_sequence_id(0)
-                .set_mate_alignment_start(pasta::core::Position::new(50).unwrap())
+                .set_mate_alignment_start(crate::core::Position::new(50).unwrap())
                 .set_template_length(-45)
                 .set_sequence(b"ACGTN".to_vec().into())
                 .set_quality_scores(vec![0, 10, 20, 30, 40].into())
@@ -457,7 +467,7 @@ mod tests {
             RecordBuf::builder()
                 .set_name("r1")
                 .set_reference_sequence_id(1)
-                .set_alignment_start(pasta::core::Position::MIN)
+                .set_alignment_start(crate::core::Position::MIN)
                 .set_mate_reference_sequence_id(0)
                 .set_sequence(b"ACG".to_vec().into())
                 .build(),
@@ -465,15 +475,26 @@ mod tests {
 
         for record in &records {
             let mut dst = Vec::new();
-            assert!(format_record(&names, &raw(&header, record), &mut dst));
+            let bytes = raw(&header, record);
+            let borrowed = RecordRef::new(&bytes).expect("view");
+            assert!(borrowed.try_append_sam_record(&header, &mut dst).is_some());
             assert_eq!(dst, generic(&header, record), "{record:?}");
+            let mut batch = b"kept\n".to_vec();
+            borrowed
+                .append_sam_record(&header, &mut batch)
+                .expect("format");
+            assert_eq!(batch[5..], dst);
+            let owned = bam::Record::try_from(bytes).expect("record");
+            owned
+                .append_sam_record(&header, &mut batch)
+                .expect("format");
+            assert_eq!(batch[5 + dst.len()..], dst);
         }
     }
 
     #[test]
     fn test_format_record_declines_invalid_strings() {
         let header = header();
-        let names = Names::new(&header);
 
         let record = RecordBuf::builder()
             .set_name("r0")
@@ -492,7 +513,45 @@ mod tests {
         src[x] = b'\t';
 
         let mut dst = b"kept".to_vec();
-        assert!(!format_record(&names, &src, &mut dst));
+        let view = RecordRef::new(&src).expect("view");
+        assert!(view.append_sam_record(&header, &mut dst).is_err());
         assert_eq!(dst, b"kept");
+    }
+
+    #[test]
+    fn truncated_record_and_missing_reference_leave_the_buffer_unchanged() {
+        let record = RecordBuf::builder()
+            .set_name("r0")
+            .set_reference_sequence_id(0)
+            .set_alignment_start(crate::core::Position::MIN)
+            .set_sequence(b"ACG".to_vec().into())
+            .build();
+        let header = header();
+        let src = raw(&header, &record);
+        let mut dst = b"prefix".to_vec();
+        let view = RecordRef::new(&src).expect("view");
+        assert!(
+            view.append_sam_record(&sam::Header::default(), &mut dst)
+                .is_err()
+        );
+        for end in HEAD_SIZE..src.len() {
+            let view = RecordRef::new(&src[..end]).expect("head");
+            assert!(view.append_sam_record(&header, &mut dst).is_err(), "{end}");
+            assert_eq!(dst, b"prefix");
+        }
+    }
+
+    #[test]
+    fn invalid_negative_reference_is_not_the_missing_sentinel() {
+        let header = header();
+        let mut dst = b"prefix".to_vec();
+        for offset in [0, MATE_REFERENCE_SEQUENCE_ID_RANGE.start] {
+            let mut raw = Vec::from(bam::Record::default());
+            raw[offset..offset + 4].copy_from_slice(&(-2i32).to_le_bytes());
+            let record = RecordRef::new(&raw).expect("view");
+            let err = record.append_sam_record(&header, &mut dst).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(dst, b"prefix");
+        }
     }
 }

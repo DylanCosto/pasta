@@ -14,12 +14,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use pasta::bam;
-use pasta::sam::{self as sam, alignment::io::Write as _};
+use pasta::sam;
 
-use crate::{
-    bam_sam::{self, Names},
-    runs::write_raw_record,
-};
+use crate::runs::write_raw_record;
 
 /// Raw record bytes per batch. Large enough to amortize channel traffic, small enough that
 /// batches spread evenly across workers.
@@ -187,12 +184,10 @@ impl Drop for ParallelSamWriter {
 }
 
 fn format_batches(header: &sam::Header, work: &Receiver<Batch>, done: &Sender<Formatted>) {
-    let names = Names::new(header);
-
     for (id, batch) in work {
         // A panic still sends a result: a batch that never arrives would leave the writer waiting
         // for it, and the reader for permits, forever.
-        let result = panic::catch_unwind(AssertUnwindSafe(|| format_batch(header, &names, &batch)))
+        let result = panic::catch_unwind(AssertUnwindSafe(|| format_batch(header, &batch)))
             .unwrap_or_else(|_| Err(io::Error::other("SAM formatting thread panicked")));
 
         if done.send((id, result)).is_err() {
@@ -201,19 +196,12 @@ fn format_batches(header: &sam::Header, work: &Receiver<Batch>, done: &Sender<Fo
     }
 }
 
-fn format_batch(header: &sam::Header, names: &Names, batch: &[u8]) -> io::Result<Vec<u8>> {
+fn format_batch(header: &sam::Header, batch: &[u8]) -> io::Result<Vec<u8>> {
     // SAM text is usually about twice the size of the raw BAM record.
-    let mut writer = sam::io::Writer::new(Vec::with_capacity(batch.len() * 2));
+    let mut text = Vec::with_capacity(batch.len() * 2);
     let mut reader = bam::io::Reader::from(batch);
-
-    reader.for_each_record(|record| {
-        if !bam_sam::format_record(names, record.as_ref(), writer.get_mut()) {
-            writer.write_alignment_record(header, record)?;
-        }
-        Ok::<_, io::Error>(())
-    })?;
-
-    Ok(writer.into_inner())
+    reader.for_each_record(|record| record.append_sam_record(header, &mut text))?;
+    Ok(text)
 }
 
 fn write_in_order<W: Write>(
