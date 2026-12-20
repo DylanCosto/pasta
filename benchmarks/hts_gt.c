@@ -6,35 +6,40 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "hts_workers.h"
 
 int main(int argc, char **argv) {
-    const int count = argc == 3 && !strcmp(argv[2], "ac");
-    if (!count && argc != 2) return 1;
+    if (argc < 2 || argc > 4) return 1;
+    const int count = argc >= 3 && !strcmp(argv[2], "ac");
+    if (argc >= 3 && !count && strcmp(argv[2], "gt")) return 1;
+    const int workers = argc == 4 ? worker_count(argv[3]) : 0;
+    if (workers < 0) return 1;
     htsFile *fp = bcf_open(argv[1], "r");
     if (!fp) return 2;
-    bcf_hdr_t *hdr = bcf_hdr_read(fp);
+    int ok = !workers || hts_set_threads(fp, workers) == 0;
+    bcf_hdr_t *hdr = ok ? bcf_hdr_read(fp) : NULL;
     bcf1_t *rec = bcf_init1();
-    if (!hdr || !rec) return 3;
-    int ret, capacity = 0;
+    int ret = -2, capacity = 0;
     int32_t *gt = NULL;
     int *counts = NULL;
     uint64_t digest = 0, rows = 0, total = 0;
-    while ((ret = bcf_read(fp, hdr, rec)) == 0) {
+    while (hdr && rec && (ret = bcf_read(fp, hdr, rec)) == 0) {
+        if (rec->errcode) break;
         uint32_t an = 0, ac = 0;
         if (count) {
-            if (!rec->n_allele) return 4;
+            if (!rec->n_allele) break;
             if (rec->n_allele > capacity) {
                 capacity = rec->n_allele;
                 int *buf = realloc(counts, (size_t)capacity * sizeof(*counts));
-                if (!buf) return 6;
+                if (!buf) break;
                 counts = buf;
             }
-            if (bcf_calc_ac(hdr, rec, counts, BCF_UN_FMT) != 1) return 4;
+            if (bcf_calc_ac(hdr, rec, counts, BCF_UN_FMT) != 1) break;
             for (int i = 1; i < rec->n_allele; i++) ac += counts[i];
             an = counts[0] + ac;
         } else {
             const int n = bcf_get_genotypes(hdr, rec, &gt, &capacity);
-            if (n < 0) return 4;
+            if (n < 0) break;
             for (int i = 0; i < n; i++) {
                 an += gt[i] >= 2;
                 ac += gt[i] >= 4;

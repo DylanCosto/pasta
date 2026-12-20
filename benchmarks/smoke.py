@@ -41,7 +41,7 @@ def fixtures(d, cli):
         subprocess.run([cli / tool, *args.split()], check=True, cwd=d)
 
 
-def smoke(d, cli, bench):
+def smoke(d, cli, bench, hts_read=None, hts_gt=None):
     fixtures(d, cli)
     probe = bench / "pasta-io-bench"
     expected = sum(i % 60 >= 30 for i in range(2048))
@@ -51,7 +51,7 @@ def smoke(d, cli, bench):
             raise RuntimeError(f"unexpected counts in {src}")
     # t:1-70 includes 18 records, t:60-100 includes 25. Count the first
     # region twice, preserving every overlap in request order.
-    for op in ("regions", "regions-default", "regions-scan", "regions-fold"):
+    for op in ("regions", "regions-default", "regions-scan", "regions-fold", "noodles-regions"):
         cmd = [probe, op, "t.bam", "2", "t.bam.bai", "t:1-70", "t:60-100", "t:1-70"]
         if int(subprocess.check_output(cmd, cwd=d).split()[0]) != 61:
             raise RuntimeError(f"unexpected indexed count in {op}")
@@ -62,6 +62,10 @@ def smoke(d, cli, bench):
         args = [sys.executable, HERE / "run.py", "--rounds", "0", "--workers", "0", "2",
                 "--bench", bench, "--cli", cli, "--csv", src + ".csv",
                 "--variants", src, "--gt", "--filter", "FMT/DP>40"]
+        if hts_read:
+            args.extend(["--hts-read", hts_read])
+        if hts_gt:
+            args.extend(["--hts-gt", hts_gt])
         if src == "t.bcf":
             args.extend(["--bam", "t.bam", "--bai", "t.bam.bai", "--regions", "t:1-70", "t:60-100",
                          "--cram", "t.cram", "--reference", "t.fa", "--pipe"])
@@ -77,6 +81,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=HERE.parent / "target/debug")
     parser.add_argument("--bench", type=Path, default=HERE / "target/debug")
+    parser.add_argument("--hts-read", type=Path)
+    parser.add_argument("--hts-gt", type=Path)
     a = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        smoke(Path(directory), a.cli.resolve(), a.bench.resolve())
+        smoke(Path(directory), a.cli.resolve(), a.bench.resolve(),
+              a.hts_read and a.hts_read.resolve(), a.hts_gt and a.hts_gt.resolve())

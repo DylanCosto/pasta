@@ -85,20 +85,27 @@ python3 benchmarks/run.py --csv benchmarks/results/select.csv \
 python3 benchmarks/write.py sorted.bam --levels 5 6 7 --csv benchmarks/results/write.csv
 ```
 
-Use unique CSV paths. Set `--rounds 0` for correctness only. Add
-`--hts-gt /path/to/hts_gt` for an independent serial C genotype comparison,
-compiled against the desired HTSlib installation.
+Use unique CSV paths. Set `--rounds 0` for correctness only. Build the
+optional C probes against the desired HTSlib installation. Add
+`--hts-read /path/to/hts_read` for BGZF, alignments, indexed reads and
+site scans. Add `--hts-gt /path/to/hts_gt` with `--gt` for genotypes.
+Both use the requested worker count for HTSlib I/O. They reduce records
+on the caller thread, including when comparing against an ordered fold.
+The indexed probe reuses one open file and BAI for the entire region list.
 
 ```sh
+mkdir -p benchmarks/target
 cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --libs htslib)
+cc -O3 benchmarks/hts_read.c -o benchmarks/target/hts_read $(pkg-config --cflags --libs htslib)
+python3 benchmarks/smoke.py --hts-read benchmarks/target/hts_read --hts-gt benchmarks/target/hts_gt
 ```
 
 | Case for `--only` | Measured work |
 |---|---|
-| `bgzf` | Inflate the entire BAM byte stream. A separate pass compares every byte to noodles. |
+| `bgzf` | Inflate the entire BAM byte stream. A separate pass compares every byte to noodles. The C probe uses `bgzf_read_block`. |
 | `bam-first` | Start the process, open the file, read its header and first record, then shut down. |
 | `bam-first-deferred` | The same startup test with a nonzero worker budget and eight synchronous blocks before starting any workers. Also time the eager constructor. |
-| `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. Both full decoders pass the result to `black_box`. All reduce flags and MAPQ. |
+| `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. Both full decoders and both owned iterators pass the result to `black_box`. All reduce flags and MAPQ. |
 | `bam-decode-selected` | Check FLAG and MAPQ on each borrowed BAM record, fully decode only mapped records with MAPQ at least 30, and compare against decoding all records. Use valid input because skipped variable fields are not decoded. |
 | `bam-decode-fold` | Fully decode records in ordered batches. Split the worker budget between BGZF (half, rounded down) and decoding. Compare with putting the whole budget on BGZF. Long reads can favor the latter. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
@@ -110,7 +117,7 @@ cc -O3 benchmarks/hts_gt.c -o benchmarks/target/hts_gt $(pkg-config --cflags --l
 | `bam-count`, `cram-count`, `bam-pipe`, `cram-pipe` | Run view with FLAG 4 excluded and MAPQ at least 30, from a file or a cat pipe. |
 | `bam-sam`, `cram-sam` | Convert every record to headerless SAM text. CRAM needs the indexed reference. |
 | `bam-sam-filter`, `cram-sam-filter` | Convert records that pass the count filter. Check the complete text including tags, not just the count. |
-| `bam-regions` | Supply `--bai` and `--regions`. Compare eight extra BGZF blocks with the default on one open reader, including the header and index reads. Check the order of positions, flags and MAPQ. |
+| `bam-regions` | Supply `--bai` and `--regions`. Compare eight extra BGZF blocks with the default on one open reader, including the header and index reads. Check the order of positions, flags and MAPQ against noodles and optionally HTSlib. |
 | `bam-regions-scan` | Borrow complete query hits on the cached reader and start any workers after the first eight blocks. |
 | `bam-regions-fold` | With one or more workers, compare parallel queries with a single multithreaded BGZF reader using the same ordered checksum. |
 | `regions` | Count an ordered list of regions in an indexed BAM. Overlaps can report a record multiple times. |

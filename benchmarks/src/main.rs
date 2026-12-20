@@ -54,9 +54,13 @@ impl Check {
     }
 
     fn indexed_bytes(&mut self, flags: u16, mapq: u8, record: &[u8]) {
+        let pos = u64::from_le_bytes(record[..8].try_into().unwrap());
+        self.indexed_position(flags, mapq, pos);
+    }
+
+    fn indexed_position(&mut self, flags: u16, mapq: u8, pos: u64) {
         self.alignment(flags, mapq);
         // Addition keeps the polynomial composable across region boundaries.
-        let pos = u64::from_le_bytes(record[..8].try_into().unwrap());
         self.digest = self.digest.wrapping_add(pos.rotate_left(17));
     }
 
@@ -127,6 +131,16 @@ fn noodles<R: BufRead>(src: R, mode: &str) -> Result<Check> {
     let mut reader = noodles_bam::io::Reader::from(src);
     let header = reader.read_header()?;
     let mut check = Check::default();
+    if mode == "noodles-iter" {
+        for item in reader.records() {
+            let record = std::hint::black_box(item?);
+            check.alignment(
+                record.flags().bits(),
+                record.mapping_quality().map_or(255, u8::from),
+            );
+        }
+        return Ok(check);
+    }
     if mode == "noodles-decode" {
         let mut record = noodles_sam::alignment::RecordBuf::default();
         while reader.read_record_buf(&header, &mut record)? != 0 {
@@ -154,6 +168,38 @@ fn noodles<R: BufRead>(src: R, mode: &str) -> Result<Check> {
             record.flags().bits(),
             record.mapping_quality().map_or(255, u8::from),
         );
+    }
+    Ok(check)
+}
+
+fn query_noodles<R: noodles_bgzf::io::BufRead + noodles_bgzf::io::Seek>(
+    src: R,
+    index: &noodles_bam::bai::Index,
+    regions: impl Iterator<Item = String>,
+) -> Result<Check> {
+    let mut reader = noodles_bam::io::Reader::from(src);
+    let header = reader.read_header()?;
+    let mut record = noodles_bam::Record::default();
+    let mut check = Check::default();
+    for text in regions {
+        let mut query = reader.query(&header, index, &text.parse()?)?;
+        while query.read_record(&mut record)? != 0 {
+            // Match the two little-endian i32 fields at the start of a BAM
+            // record. Noodles returns a one-based start and optional IDs.
+            let id = record
+                .reference_sequence_id()
+                .transpose()?
+                .map_or(u32::MAX, |i| i as u32);
+            let pos = record
+                .alignment_start()
+                .transpose()?
+                .map_or(u32::MAX, |p| (usize::from(p) - 1) as u32);
+            check.indexed_position(
+                record.flags().bits(),
+                record.mapping_quality().map_or(255, u8::from),
+                u64::from(id) | u64::from(pos) << 32,
+            );
+        }
     }
     Ok(check)
 }
@@ -553,6 +599,21 @@ fn main() -> Result<()> {
             )?;
             check
         }
+        "noodles-regions" => {
+            let index = noodles_bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
+            if args.len() == 0 {
+                return Err("provide at least one region".into());
+            }
+            let src = open(&path)?;
+            match workers {
+                Some(n) => query_noodles(
+                    noodles_bgzf::io::MultithreadedReader::with_worker_count(n, src),
+                    &index,
+                    args,
+                )?,
+                None => query_noodles(noodles_bgzf::io::Reader::new(src), &index, args)?,
+            }
+        }
         "regions" | "regions-default" | "regions-scan" => {
             let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
             if args.len() == 0 {
@@ -636,7 +697,7 @@ fn main() -> Result<()> {
             ),
             "first",
         )?,
-        "noodles" | "noodles-decode" | "noodles-first" => match workers {
+        "noodles" | "noodles-decode" | "noodles-first" | "noodles-iter" => match workers {
             Some(n) => noodles(
                 noodles_bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
                 &mode,

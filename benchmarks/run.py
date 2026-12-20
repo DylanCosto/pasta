@@ -18,7 +18,8 @@ def arguments():
     p.add_argument("--bench", type=Path, default=HERE / "target/release")
     p.add_argument("--cli", type=Path, help="directory with ntools and vtools")
     p.add_argument("--hts", type=Path, help="directory with samtools and bcftools")
-    p.add_argument("--hts-gt", type=Path, help="optional hts_gt.c executable for serial --gt")
+    p.add_argument("--hts-gt", type=Path, help="optional HTSlib genotype probe from hts_gt.c")
+    p.add_argument("--hts-read", type=Path, help="optional HTSlib reader probe from hts_read.c")
     p.add_argument("--only", nargs="+", metavar="CASE", help="case names without worker suffixes")
     p.add_argument("--before", type=Path, help="baseline directory with the same binaries")
     p.add_argument("--legacy", action="store_true", help="baseline predates borrowed scans")
@@ -45,8 +46,8 @@ def arguments():
         p.error("worker counts must be distinct")
     if a.pipe and not (a.bam or a.cram):
         p.error("--pipe needs an alignment input")
-    if a.hts_gt and (not a.gt or 0 not in a.workers):
-        p.error("--hts-gt needs --gt with worker count zero")
+    if a.hts_gt and not a.gt:
+        p.error("--hts-gt needs --gt")
     if a.legacy and not a.before:
         p.error("--legacy needs --before")
     if a.reference and not a.cram:
@@ -96,10 +97,14 @@ def cases(suite, a):
                         "first-deferred": "first"}
             old = fallback.get(op, op) if a.legacy else op
             commands["before"] = [a.before / probe, old, *args]
-        if a.hts_gt and op == "gt" and n == 0:
-            commands["htslib"] = [a.hts_gt, path]
-        if a.hts_gt and op == "ac" and n == 0:
-            commands["htslib"] = [a.hts_gt, path, "ac"]
+        if a.hts_gt and op in {"gt", "gt-fold", "ac"}:
+            commands["htslib"] = [a.hts_gt, path, "ac" if op == "ac" else "gt", str(n)]
+        if a.hts_read and op in {
+            "inflate", "scan", "reuse", "first", "first-deferred",
+            "cram-scan", "cram-scan-full", "sites",
+            "regions", "regions-scan", "regions-fold",
+        }:
+            commands["htslib"] = [a.hts_read, op, *args]
         for other in compare:
             commands[other] = [a.bench / probe, other, *args]
         suite.case(f"{name}-{n}", commands, path)
@@ -131,19 +136,19 @@ def cases(suite, a):
                     compare=["first", "noodles-first"])
             api("bam-read", a.bam, n, "reuse", compare=["noodles"])
             api("bam-scan", a.bam, n, "scan", compare=["reuse", "noodles"])
-            api("bam-iter", a.bam, n, "iter", compare=["reuse"])
+            api("bam-iter", a.bam, n, "iter", compare=["reuse", "noodles-iter"])
             api("bam-decode", a.bam, n, "decode", compare=["reuse", "noodles-decode"])
             api("bam-decode-selected", a.bam, n, "decode-selected", compare=["decode"])
             if n >= 2:
                 api("bam-decode-fold", a.bam, n, "decode-fold", compare=["decode"])
             if a.bai:
                 api("bam-regions", a.bam, n, "regions", a.bai, *a.regions,
-                    compare=["regions-default"])
+                    compare=["regions-default", "noodles-regions"])
                 api("bam-regions-scan", a.bam, n, "regions-scan", a.bai, *a.regions,
-                    compare=["regions"])
+                    compare=["regions", "noodles-regions"])
                 if n:
                     api("bam-regions-fold", a.bam, n, "regions-fold", a.bai, *a.regions,
-                        compare=["regions"])
+                        compare=["regions", "noodles-regions"])
         if a.variants:
             api("sites", a.variants, n, "sites", compare=["sites-full"])
             api("synced-sites", a.variants, n, "synced-sites", compare=["sites"])
