@@ -35,8 +35,9 @@ pub(super) fn write_quality_scores(
 }
 
 fn write_raw_quality_scores(dst: &mut Vec<u8>, src: &[u8]) -> io::Result<()> {
-    if src.iter().all(|&n| is_valid_score(n)) {
-        dst.extend(src);
+    // A maximum lets the compiler check long reads in parallel.
+    if is_valid_score(src.iter().copied().max().unwrap_or_default()) {
+        dst.extend_from_slice(src);
         Ok(())
     } else {
         Err(io::Error::from(io::ErrorKind::InvalidInput))
@@ -44,18 +45,15 @@ fn write_raw_quality_scores(dst: &mut Vec<u8>, src: &[u8]) -> io::Result<()> {
 }
 
 fn write_offset_quality_scores(dst: &mut Vec<u8>, src: &[u8], offset: u8) -> io::Result<()> {
-    for n in src {
-        let m = n
-            .checked_sub(offset)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-
-        if is_valid_score(m) {
-            dst.push(m);
-        } else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
+    // Keep the lower bound even for custom offsets close to 255.
+    let upper = offset.saturating_add(MAX_SCORE);
+    if !src
+        .iter()
+        .fold(true, |ok, &n| ok & (offset..=upper).contains(&n))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-
+    dst.extend(src.iter().map(|&n| n - offset));
     Ok(())
 }
 
@@ -76,10 +74,10 @@ where
     Ok(())
 }
 
+// BAM stores quality scores in the range [0, 93].
+const MAX_SCORE: u8 = 93;
+
 fn is_valid_score(score: u8) -> bool {
-    // § 4.2.3 "SEQ and QUAL encoding" (2023-05-24): "Base qualities are stored as bytes in the
-    // range [0, 93]..."
-    const MAX_SCORE: u8 = 93;
     score <= MAX_SCORE
 }
 
@@ -145,6 +143,25 @@ mod tests {
         ));
 
         Ok(())
+    }
+
+    #[test]
+    fn offsets_validate_before_converting() {
+        let mut dst = Vec::new();
+        for offset in u8::MIN..=u8::MAX {
+            for byte in u8::MIN..=u8::MAX {
+                dst.clear();
+                let expected = byte.checked_sub(offset).filter(|&n| n <= 93);
+                let result = write_offset_quality_scores(&mut dst, &[byte], offset);
+                match expected {
+                    Some(n) => {
+                        result.unwrap();
+                        assert_eq!(dst, [n]);
+                    }
+                    None => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput),
+                }
+            }
+        }
     }
 
     #[test]
