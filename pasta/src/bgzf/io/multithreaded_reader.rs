@@ -40,8 +40,8 @@ const BLOCKS_PER_WORKER: usize = 4;
 /// The most blocks one job decompresses. On 64-bit Arm, zflate's batch decoder decodes two
 /// blocks at a time on one thread, overlapping their work (on an Apple M4 Pro, long-read BAMs
 /// inflate about 25% faster, and batches of 8 do as well as larger ones); elsewhere a job takes
-/// one block. Jobs take the blocks queued when they run (see [`spawn_reader`]), so batches form
-/// only while the workers are behind.
+/// one at a time. A job can also take a second frame when the input is
+/// slower than decompression (see [`spawn_reader`]).
 const MAX_BATCH: usize = if cfg!(target_arch = "aarch64") { 8 } else { 1 };
 
 /// The blocks in flight: enough for a batch per worker.
@@ -846,6 +846,7 @@ type Work = (Buffer, Reply<Buffer>);
 
 pub(crate) enum DecodeJob {
     One(Work),
+    First(Work, std::sync::Arc<Pair>),
     Batch(Receiver<Work>, usize),
 }
 
@@ -860,16 +861,80 @@ impl DecodeJob {
                 });
                 reply.send(result);
             }
+            Self::First(work, pair) => {
+                Self::One(work).run();
+                if let Some(next) = pair.arrive(Arrival::Finished) {
+                    Self::One(next).run();
+                }
+            }
             Self::Batch(work, count) => decode_queued(&work, count),
         }
     }
 }
 
+// A first frame goes straight to the pool. The next frame may arrive
+// before or after that job finishes. Whoever arrives last takes the
+// second frame, either to decode it here or submit a fresh job. Neither
+// thread waits for the other. A pipe can stop after any frame.
+#[derive(Default)]
+pub(crate) struct Pair(std::sync::Mutex<Option<Arrival>>);
+
+enum Arrival {
+    Finished,
+    Next(Work),
+}
+
+impl Pair {
+    fn arrive(&self, event: Arrival) -> Option<Work> {
+        use Arrival::*;
+        let mut slot = self.0.lock().unwrap();
+        match (slot.take(), event) {
+            (None, first) => {
+                *slot = Some(first);
+                None
+            }
+            (Some(Finished), Next(work)) | (Some(Next(work)), Finished) => Some(work),
+            _ => unreachable!("one completion and one frame per pair"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pairs {
+    slots: Vec<std::sync::Arc<Pair>>,
+    next: usize,
+    second: bool,
+}
+
+impl Pairs {
+    fn job(&mut self, work: Work, start: bool, capacity: usize) -> Option<DecodeJob> {
+        if self.second {
+            self.second = false;
+            let spare = self.slots[self.next].arrive(Arrival::Next(work));
+            // Before reusing a slot, at least `capacity + 2` frames
+            // have passed. Both prior results must have been received,
+            // so the two arrivals must have met. Skipping pairs only
+            // increases the distance between uses.
+            self.next = (self.next + 1) % (capacity.div_ceil(2) + 1);
+            spare.map(DecodeJob::One)
+        } else if start {
+            if self.next == self.slots.len() {
+                self.slots.push(std::sync::Arc::default());
+            }
+            self.second = true;
+            Some(DecodeJob::First(work, self.slots[self.next].clone()))
+        } else {
+            Some(DecodeJob::One(work))
+        }
+    }
+}
+
 /// Starts the thread that reads frames and hands them to the pool, once it is sent the reader and
-/// the pool on `start_rx`. Every frame goes to a queue as soon as it is read, and a job is
-/// started for it; a job decodes the frames queued when it runs, up to `max_batch` of them,
-/// together. Frames are thus decoded in batches only while the workers are behind, and a frame
-/// never waits for the next to be read (from a pipe, say).
+/// the pool on `start_rx`. For the batch decoder a job takes up to
+/// `max_batch` frames already queued. The single-block decoder usually
+/// sends one job per frame. With ample spare buffers a worker can take
+/// the next frame without waking another thread. Neither path waits for
+/// input to fill a batch, even when reading from a pipe.
 fn spawn_reader<R>(
     start_rx: Receiver<(R, worker::Pool)>,
     read_tx: ReadTx,
@@ -894,11 +959,20 @@ where
         let slots: Vec<_> = (0..capacity)
             .map(|_| crossbeam_channel::bounded(1))
             .collect();
+        let mut pairs = Pairs::default();
+        // Only pair frames while spare buffers persist. Once the reader
+        // catches up, use all available workers for at least eight laps.
+        let cooldown = capacity.saturating_mul(8);
+        let mut wait = cooldown;
         for (tx, rx) in slots.iter().cycle() {
             // No free buffer. The consumer may be waiting for decompression,
             // so run one queued job before blocking on a recycled buffer.
+            wait = wait.saturating_sub(1);
             if recycle_rx.is_empty() {
+                wait = cooldown;
                 ready.try_run();
+            } else if wait == 0 && recycle_rx.len() < capacity / 2 {
+                wait = capacity;
             }
             let Ok(mut buffer) = recycle_rx.recv() else {
                 break;
@@ -919,9 +993,9 @@ where
 
             let buffered_tx = Reply::new(tx);
             if max_batch == 1 {
-                // No other job can help with this frame. Pass it to the
-                // worker directly, avoiding a second queue and batch vectors.
-                pool.submit(worker::Job::Read(DecodeJob::One((buffer, buffered_tx))));
+                if let Some(job) = pairs.job((buffer, buffered_tx), wait == 0, capacity) {
+                    pool.submit(worker::Job::Read(job));
+                }
             } else {
                 work_tx
                     .send((buffer, buffered_tx))
@@ -1023,6 +1097,42 @@ mod tests {
         worker::{MARKER_PANIC, PANIC_MARKER, assert_panics_with, within_timeout},
         writer::BGZF_EOF,
     };
+
+    fn paired_work() -> (Work, BufferedRx) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        ((Buffer::default(), Reply::new(&tx)), rx)
+    }
+
+    #[test]
+    fn pair_completion_never_waits_for_input() {
+        within_timeout(|| {
+            let mut pairs = Pairs::default();
+            for i in 0..300 {
+                let (first, a) = paired_work();
+                let (second, b) = paired_work();
+                let job = pairs.job(first, true, 6).unwrap();
+                if i % 2 == 0 {
+                    // No following frame has been read. Its producer
+                    // can be waiting for the first result on a pipe.
+                    job.run();
+                    assert!(a.recv().unwrap().unwrap().is_err());
+                    pairs.job(second, false, 6).unwrap().run();
+                } else {
+                    // The second frame arrived before the worker ran.
+                    assert!(pairs.job(second, false, 6).is_none());
+                    job.run();
+                    assert!(a.recv().unwrap().unwrap().is_err());
+                }
+                assert!(b.recv().unwrap().unwrap().is_err());
+                if i % 3 == 0 {
+                    let (plain, result) = paired_work();
+                    pairs.job(plain, false, 6).unwrap().run();
+                    assert!(result.recv().unwrap().unwrap().is_err());
+                }
+            }
+            assert_eq!(pairs.slots.len(), 4);
+        });
+    }
 
     /// A reader of `data` that panics once it has given `left` bytes.
     struct PanicAfter {
@@ -1178,6 +1288,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_sparse_pipe_can_stop_after_every_frame() -> io::Result<()> {
+        use crate::bgzf::io::raw;
+
+        within_timeout(|| {
+            let mut writer = crate::bgzf::io::Writer::new(Vec::new());
+            for i in 0..129u8 {
+                writer.write_all(&[i])?;
+                writer.flush()?;
+            }
+            let data = writer.finish()?;
+            let mut src = data.as_slice();
+
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let pipe = Pipe {
+                rx,
+                chunk: Cursor::new(Vec::new()),
+            };
+            let mut reader =
+                MultithreadedReader::with_deferred_start(NonZero::<usize>::MIN, 0, pipe);
+            reader.max_batch = 1;
+
+            // Enough laps for the producer to detect spare buffers. An
+            // odd number also leaves a first frame without a partner.
+            for i in 0..129u8 {
+                let mut bytes = Vec::new();
+                assert!(raw::read_frame(&mut src, &mut bytes)?);
+                tx.send(bytes).expect("the pipe is open");
+                let mut one = [0; 1];
+                reader.read_exact(&mut one)?;
+                assert_eq!(one[0], i);
+            }
+            drop(tx);
+            assert!(reader.fill_buf()?.is_empty());
+            reader.finish()?;
+            Ok(())
+        })
     }
 
     #[test]
