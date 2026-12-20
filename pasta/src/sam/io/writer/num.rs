@@ -126,8 +126,15 @@ pub fn write_f32<W>(writer: &mut W, n: f32) -> io::Result<()>
 where
     W: Write,
 {
+    // Promoting f32 first makes multiplication by 10^0 through 10^9
+    // exact. Even 5^9 times a 24-bit significand fits in 53 bits. For
+    // f64 input the scaling can round, so write_f64 keeps using %g.
+    let n = f64::from(n);
+    if let Some(s) = crate::util::decimal::fixed_six(&mut [0; 21], n) {
+        return writer.write_all(s);
+    }
     let mut buf = [0; 32];
-    let len = format_g(&mut buf, f64::from(n));
+    let len = format_g(&mut buf, n);
     writer.write_all(&buf[..len])
 }
 
@@ -286,6 +293,29 @@ mod tests {
         t(&mut buf, f32::MAX, b"3.40282e+38")?;
         t(&mut buf, f32::MIN_POSITIVE, b"1.17549e-38")?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_f32_matches_the_general_formatter() -> io::Result<()> {
+        let mut actual = Vec::new();
+        let mut buf = [0; 32];
+        let mut check = |x: f32| -> io::Result<()> {
+            let n = format_g(&mut buf, f64::from(x));
+            actual.clear();
+            write_f32(&mut actual, x)?;
+            assert_eq!(actual, &buf[..n], "{x:e}");
+            Ok(())
+        };
+        for x in [
+            0.0f32, 0.0001, 0.001, 0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 1e4, 1e5, 999_999.0,
+            999_999.5, 1e6, 1.015625, 1.046875, 123_456.5, 123_457.5,
+        ] {
+            for bits in x.to_bits().saturating_sub(16)..=x.to_bits() + 16 {
+                check(f32::from_bits(bits))?;
+                check(-f32::from_bits(bits))?;
+            }
+        }
         Ok(())
     }
 

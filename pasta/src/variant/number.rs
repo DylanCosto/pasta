@@ -8,7 +8,7 @@
 //! Parsers take a byte slice and a start index and return the parsed value with the index just
 //! past it; bytes past the end of the slice read as NUL, like the terminator of a C string.
 
-use crate::util::decimal::DIGITS2;
+use crate::util::decimal::fixed_six;
 pub use crate::util::decimal::{push_int, push_uint};
 
 /// Returns the byte at `i`, or NUL past the end (a C string terminator).
@@ -19,110 +19,15 @@ pub(crate) fn at(s: &[u8], i: usize) -> u8 {
 
 /// Appends a float as HTSlib's `kputd` does: up to six significant digits without trailing zeros
 /// for magnitudes in `[0.0001, 999999]`, and C's `%g` otherwise.
-pub fn push_double(out: &mut Vec<u8>, mut d: f64) {
-    if d == 0.0 {
-        if d.is_sign_negative() {
-            out.extend_from_slice(b"-0");
-        } else {
-            out.push(b'0');
-        }
-        return;
-    }
-    if d < 0.0 {
+pub fn push_double(out: &mut Vec<u8>, d: f64) {
+    if let Some(s) = fixed_six(&mut [0; 21], d) {
+        out.extend_from_slice(s);
+    } else if d < 0.0 {
         out.push(b'-');
-        d = -d;
-    }
-    if !(0.0001..=999_999.0).contains(&d) {
+        push_g(out, -d);
+    } else {
         push_g(out, d);
-        return;
     }
-
-    // Correction for rounding, as kputd does: scale to a six-digit integer.
-    let mut buf = [0u8; 21];
-    let mut cp: usize = 20;
-    let rint = |x: f64| x.round_ties_even() as u32;
-    let mut i: u32 = if d < 0.001 {
-        cp -= 1;
-        rint(d * 1_000_000_000.0)
-    } else if d < 0.01 {
-        cp -= 2;
-        rint(d * 100_000_000.0)
-    } else if d < 0.1 {
-        cp -= 3;
-        rint(d * 10_000_000.0)
-    } else if d < 1.0 {
-        cp -= 4;
-        rint(d * 1_000_000.0)
-    } else if d < 10.0 {
-        cp -= 5;
-        rint(d * 100_000.0)
-    } else if d < 100.0 {
-        cp -= 6;
-        rint(d * 10_000.0)
-    } else if d < 1000.0 {
-        cp -= 7;
-        rint(d * 1000.0)
-    } else if d < 10000.0 {
-        cp -= 8;
-        rint(d * 100.0)
-    } else if d < 100_000.0 {
-        cp -= 9;
-        rint(d * 10.0)
-    } else {
-        cp -= 10;
-        rint(d)
-    };
-
-    for k in 0..3 {
-        let pair = (i % 100) as usize * 2;
-        cp -= 2;
-        buf[cp..cp + 2].copy_from_slice(&DIGITS2[pair..pair + 2]);
-        if k < 2 {
-            i /= 100;
-        }
-    }
-    // Except when it rounds up (d=0.009999999 is i=1000000).
-    if i >= 100 {
-        cp -= 1;
-        buf[cp] = b'0' + (i / 100) as u8;
-    }
-
-    let mut p = 20 - cp;
-    let mut ep;
-    if p <= 10 {
-        // 0.00123 is 123, so add leading zeros and 0.
-        ep = cp + 5;
-        while p < 10 {
-            cp -= 1;
-            buf[cp] = b'0';
-            p += 1;
-        }
-        cp -= 1;
-        buf[cp] = b'.';
-        cp -= 1;
-        buf[cp] = b'0';
-    } else {
-        // 123.001 is 123001 with p==13, so move 123 down and add ".".
-        cp -= 1;
-        let mut xp = cp;
-        ep = cp + 6;
-        while p > 10 {
-            buf[xp] = buf[xp + 1];
-            xp += 1;
-            p -= 1;
-        }
-        buf[xp] = b'.';
-    }
-
-    // Cull trailing zeros.
-    while buf[ep] == b'0' && ep > cp {
-        ep -= 1;
-    }
-    // End can be 1 out due to the mostly-6 but occasionally 7 (i==1) case, and "123." is "123".
-    if buf[ep] != 0 && buf[ep] != b'.' {
-        ep += 1;
-    }
-    out.extend_from_slice(&buf[cp..ep]);
 }
 
 /// Appends a non-negative float (or NaN) as C's `printf("%g")` does.

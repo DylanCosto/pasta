@@ -1,4 +1,4 @@
-//! Integer formatting shared by SAM and VCF output.
+//! Number formatting shared by SAM and VCF output.
 
 /// Two-digit lookup table for integer formatting.
 pub(crate) const DIGITS2: &[u8; 200] = b"\
@@ -84,4 +84,106 @@ fn digits_u64(buf: &mut [u8; 20], mut v: u64) -> usize {
     i -= n;
     buf[i..i + n].copy_from_slice(&tail[j..]);
     i
+}
+
+/// Fixed-point part of HTSlib's `kputd`, including signed zero. Return
+/// `None` when the caller needs the general exponential formatter.
+pub(crate) fn fixed_six(buf: &mut [u8; 21], n: f64) -> Option<&[u8]> {
+    if n == 0.0 {
+        return Some(if n.is_sign_negative() { b"-0" } else { b"0" });
+    }
+    let d = n.abs();
+    if !(0.0001..=999_999.0).contains(&d) {
+        return None;
+    }
+
+    // Correction for rounding, as kputd does: scale to a six-digit integer.
+    let mut cp: usize = 20;
+    let rint = |x: f64| x.round_ties_even() as u32;
+    let mut i: u32 = if d < 0.001 {
+        cp -= 1;
+        rint(d * 1_000_000_000.0)
+    } else if d < 0.01 {
+        cp -= 2;
+        rint(d * 100_000_000.0)
+    } else if d < 0.1 {
+        cp -= 3;
+        rint(d * 10_000_000.0)
+    } else if d < 1.0 {
+        cp -= 4;
+        rint(d * 1_000_000.0)
+    } else if d < 10.0 {
+        cp -= 5;
+        rint(d * 100_000.0)
+    } else if d < 100.0 {
+        cp -= 6;
+        rint(d * 10_000.0)
+    } else if d < 1000.0 {
+        cp -= 7;
+        rint(d * 1000.0)
+    } else if d < 10000.0 {
+        cp -= 8;
+        rint(d * 100.0)
+    } else if d < 100_000.0 {
+        cp -= 9;
+        rint(d * 10.0)
+    } else {
+        cp -= 10;
+        rint(d)
+    };
+
+    for k in 0..3 {
+        let pair = (i % 100) as usize * 2;
+        cp -= 2;
+        buf[cp..cp + 2].copy_from_slice(&DIGITS2[pair..pair + 2]);
+        if k < 2 {
+            i /= 100;
+        }
+    }
+    // Except when it rounds up (d=0.009999999 is i=1000000).
+    if i >= 100 {
+        cp -= 1;
+        buf[cp] = b'0' + (i / 100) as u8;
+    }
+
+    let mut p = 20 - cp;
+    let mut ep;
+    if p <= 10 {
+        // 0.00123 is 123, so add leading zeros and 0.
+        ep = cp + 5;
+        while p < 10 {
+            cp -= 1;
+            buf[cp] = b'0';
+            p += 1;
+        }
+        cp -= 1;
+        buf[cp] = b'.';
+        cp -= 1;
+        buf[cp] = b'0';
+    } else {
+        // 123.001 is 123001 with p==13, so move 123 down and add ".".
+        cp -= 1;
+        let mut xp = cp;
+        ep = cp + 6;
+        while p > 10 {
+            buf[xp] = buf[xp + 1];
+            xp += 1;
+            p -= 1;
+        }
+        buf[xp] = b'.';
+    }
+
+    // Cull trailing zeros.
+    while buf[ep] == b'0' && ep > cp {
+        ep -= 1;
+    }
+    // End can be 1 out due to the mostly-6 but occasionally 7 (i==1) case, and "123." is "123".
+    if buf[ep] != 0 && buf[ep] != b'.' {
+        ep += 1;
+    }
+    if n.is_sign_negative() {
+        cp -= 1;
+        buf[cp] = b'-';
+    }
+    Some(&buf[cp..ep])
 }
