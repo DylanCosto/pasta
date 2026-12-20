@@ -363,6 +363,9 @@ mod tests {
             let err = rec.append_sam_record(&h, &mut text).unwrap_err();
             assert_eq!(err.kind(), via_bam(&h, &rec).unwrap_err().kind());
             assert_eq!(text, b"prefix\n");
+            let error = rec.append_bam_record(&h, &mut text).unwrap_err();
+            assert_eq!(error.kind(), err.kind());
+            assert_eq!(text, b"prefix\n");
         }
     }
 
@@ -388,6 +391,13 @@ mod tests {
             ..Record::default()
         };
         assert!(rec.try_append_sam_record(&h, &mut Vec::new()).is_none());
+        let mut body = Vec::new();
+        rec.encode_bam_record(&h, &mut body)?;
+        let mut framed = b"prefix".to_vec();
+        rec.append_bam_record(&h, &mut framed)?;
+        assert_eq!(&framed[..6], b"prefix");
+        assert_eq!(framed[6..10], (body.len() as u32).to_le_bytes());
+        assert!(framed[10..] == body);
         let mut text = Vec::new();
         rec.append_sam_record(&h, &mut text)?;
         assert_eq!(text, via_bam(&h, &rec)?);

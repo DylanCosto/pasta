@@ -52,6 +52,7 @@ impl<R: Read + Seek + Send> Reader<R> {
             &decoder,
             workers,
             self.fold_read_ahead,
+            None,
             |src| Selected::read(&mut self.inner, &decoder, src),
             fold,
             merge,

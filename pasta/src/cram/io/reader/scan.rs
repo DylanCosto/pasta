@@ -11,6 +11,7 @@ use super::container::{Slice, slice::records::Selection};
 use super::{Container, Fields, MdNm, Reader, Tags};
 use crate::util::ordered;
 use crate::{
+    bgzf::io::WorkerPool,
     cram::{Record, container::CompressionHeader},
     fasta, sam,
 };
@@ -239,11 +240,50 @@ impl<R: Read + Send> Reader<R> {
         M: FnMut(T) -> Result<(), E>,
         E: From<io::Error>,
     {
+        self.fold_records_with_pool(header, workers, None, fold, merge)
+    }
+
+    /// Like [`Self::fold_records`] with idle CRAM workers available to an
+    /// existing BGZF pool. For example, the merger can feed compressed
+    /// output through a [`crate::bgzf::io::MultithreadedWriter`] using `pool`.
+    /// The CRAM workers are additional to the pool's background threads.
+    pub fn fold_records_shared<T, F, M, E>(
+        &mut self,
+        header: &sam::Header,
+        workers: NonZeroUsize,
+        pool: &WorkerPool,
+        fold: F,
+        merge: M,
+    ) -> Result<(), E>
+    where
+        T: Default + Send,
+        F: Fn(&mut T, &Record<'_>) -> io::Result<()> + Sync,
+        M: FnMut(T) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.fold_records_with_pool(header, workers, Some(pool), fold, merge)
+    }
+
+    fn fold_records_with_pool<T, F, M, E>(
+        &mut self,
+        header: &sam::Header,
+        workers: NonZeroUsize,
+        pool: Option<&WorkerPool>,
+        fold: F,
+        merge: M,
+    ) -> Result<(), E>
+    where
+        T: Default + Send,
+        F: Fn(&mut T, &Record<'_>) -> io::Result<()> + Sync,
+        M: FnMut(T) -> Result<(), E>,
+        E: From<io::Error>,
+    {
         let decoder = Decoder::new(self, header);
         fold_batches(
             &decoder,
             workers,
             self.fold_read_ahead,
+            pool,
             |src| {
                 let mut batch = Container {
                     src,
@@ -305,6 +345,7 @@ fn fold_batches<T, C, F, M, E>(
     decoder: &Decoder<'_>,
     workers: NonZeroUsize,
     read_ahead: Option<usize>,
+    pool: Option<&WorkerPool>,
     mut read: impl FnMut(Vec<u8>) -> io::Result<Option<C>> + Send,
     fold: F,
     merge: M,
@@ -320,9 +361,11 @@ where
     // The result still holds its permit until it is merged in order.
     // Never wait on the reader, which may have already stopped.
     let (recycle, spares) = crossbeam_channel::bounded::<Vec<u8>>(2);
-    ordered::run(
+    let jobs = pool.map(|p| p.ready_jobs());
+    ordered::run_with_jobs(
         workers,
         read_ahead,
+        jobs.as_ref(),
         |permits, tx| {
             for id in 0.. {
                 if permits.recv().is_err() {
@@ -386,6 +429,60 @@ mod tests {
             STARTED.fetch_add(1, Ordering::SeqCst);
             Self(Vec::new())
         }
+    }
+
+    #[test]
+    fn shared_workers_append_framed_records_in_order() -> io::Result<()> {
+        use crate::{bam, bgzf};
+        use std::io::Write;
+
+        let header = sam::Header::default();
+        let mut options = Options::new(Version::new(3, 0), Profile::Fast);
+        options.records_per_slice = 3;
+        options.level = 0;
+        let mut src = cram::io::writer::Builder::default()
+            .set_compression_options(options)
+            .build_from_writer(Vec::new());
+        src.write_header(&header)?;
+        for i in 0..36 {
+            let len = if i % 7 == 0 { 131073 } else { i + 1 };
+            let record = RecordBuf::builder()
+                .set_flags(Flags::UNMAPPED)
+                .set_sequence(vec![b"ACTG"[i % 4]; len].into())
+                .set_quality_scores(QualityScores::from(vec![i as u8; len]))
+                .build();
+            src.write_alignment_record(&header, &record)?;
+        }
+        src.try_finish(&header)?;
+        let bytes = src.into_inner();
+
+        let mut expected = bam::io::Writer::from(Vec::new());
+        let mut serial = Reader::new(bytes.as_slice());
+        let header = serial.read_header()?;
+        serial.for_each_record(&header, |record| {
+            expected.write_alignment_record(&header, record)
+        })?;
+
+        let mut reader = Reader::new(bytes.as_slice());
+        let header = reader.read_header()?;
+        let pool = bgzf::io::WorkerPool::new(NonZeroUsize::MIN)?;
+        let mut writer = bgzf::io::multithreaded_writer::Builder::default()
+            .set_worker_pool(&pool)
+            .build_from_writer(Vec::new());
+        reader.set_fold_read_ahead(Some(1));
+        reader.fold_records_shared(
+            &header,
+            NonZeroUsize::new(3).unwrap(),
+            &pool,
+            |chunk: &mut Vec<u8>, record| record.append_bam_record(&header, chunk),
+            |chunk| writer.write_all(&chunk),
+        )?;
+        let compressed = writer.finish()?;
+        let mut actual = Vec::new();
+        bgzf::io::Reader::new(compressed.as_slice()).read_to_end(&mut actual)?;
+        assert_eq!(actual.len(), expected.get_ref().len());
+        assert!(actual == *expected.get_ref());
+        Ok(())
     }
 
     #[test]

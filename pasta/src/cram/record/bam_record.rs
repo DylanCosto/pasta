@@ -51,16 +51,50 @@ impl Record<'_> {
         // Rare or invalid records (overflowing CIGARs, quality scores stored as read features,
         // out-of-range values) are left to the generic encoder, which also reports the errors.
         if self.try_encode_bam_record(header, dst).is_none() {
-            self.encode_bam_record_generically(header, dst)?;
+            dst.clear();
+            self.append_bam_record_generically(header, dst)?;
+            dst.drain(..mem::size_of::<u32>());
         }
 
         Ok(())
+    }
+
+    /// Appends a complete BAM record, including its little-endian `block_size`.
+    ///
+    /// Use this when collecting a batch for a single BGZF stream. For a
+    /// standalone record without the size, use [`Self::encode_bam_record`].
+    ///
+    /// # Errors
+    ///
+    /// If the record cannot be represented in BAM, returns an error and
+    /// leaves the previous contents of `dst` intact.
+    pub fn append_bam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> io::Result<()> {
+        let start = dst.len();
+        dst.extend([0; 4]);
+        let body = dst.len();
+
+        let result = if self.try_encode_bam_record(header, dst).is_some() {
+            u32::try_from(dst.len() - body)
+                .map(|n| dst[start..body].copy_from_slice(&n.to_le_bytes()))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        } else {
+            dst.truncate(start);
+            self.append_bam_record_generically(header, dst)
+        };
+
+        // Validate the layout just as a conversion to bam::Record would.
+        let result = result.and_then(|()| bam::io::reader::record::validate(&dst[body..]));
+        if result.is_err() {
+            dst.truncate(start);
+        }
+        result
     }
 
     fn try_encode_bam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> Option<()> {
         const CIGAR_OP_COUNT_RANGE: std::ops::Range<usize> = 12..14;
         const READ_LENGTH_RANGE: std::ops::Range<usize> = 16..20;
 
+        let start = dst.len();
         let reference_sequence_count = header.reference_sequences().len();
 
         let reference_sequence_id =
@@ -102,7 +136,7 @@ impl Record<'_> {
 
         let (op_count, cigar_read_length) = self.write_bam_cigar(dst)?;
         let op_count = u16::try_from(op_count).ok()?;
-        dst[CIGAR_OP_COUNT_RANGE].copy_from_slice(&op_count.to_le_bytes());
+        dst[start..][CIGAR_OP_COUNT_RANGE].copy_from_slice(&op_count.to_le_bytes());
 
         let base_count = self.write_bam_sequence(dst);
 
@@ -112,7 +146,7 @@ impl Record<'_> {
         }
 
         let n = u32::try_from(base_count).ok()?;
-        dst[READ_LENGTH_RANGE].copy_from_slice(&n.to_le_bytes());
+        dst[start..][READ_LENGTH_RANGE].copy_from_slice(&n.to_le_bytes());
 
         self.write_bam_quality_scores(base_count, dst)?;
         self.write_bam_data(dst)?;
@@ -262,7 +296,7 @@ impl Record<'_> {
         Some(())
     }
 
-    fn encode_bam_record_generically(
+    fn append_bam_record_generically(
         &self,
         header: &sam::Header,
         dst: &mut Vec<u8>,
@@ -272,15 +306,10 @@ impl Record<'_> {
         let mut sequence = Vec::new();
         let record = self.with_sequence(&mut sequence);
 
-        dst.clear();
         let mut writer = bam::io::Writer::from(mem::take(dst));
         let result = writer.write_alignment_record(header, &record);
         *dst = writer.into_inner();
-        result?;
-
-        dst.drain(..mem::size_of::<u32>());
-
-        Ok(())
+        result
     }
 }
 
