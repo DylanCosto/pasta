@@ -77,8 +77,8 @@ impl<R: Read + Seek> Reader<R> {
     /// ends at EOF on success.
     ///
     /// As with [`Self::fold_selected_records`], **unselected external blocks
-    /// are skipped without checking their CRCs**. Use [`Self::fold_records`]
-    /// to check all block CRCs. The same field, tag and MD/NM settings apply.
+    /// are skipped without checking their CRCs**. Use [`Self::fold_indexed_records`]
+    /// to keep the independent reads and verify all blocks. The same field, tag and MD/NM settings apply.
     ///
     /// # Errors
     ///
@@ -123,10 +123,112 @@ impl<R: Read + Seek> Reader<R> {
         workers: NonZeroUsize,
         open: impl Fn() -> io::Result<S> + Sync,
         fold: F,
-        mut merge: M,
+        merge: M,
     ) -> Result<(), E>
     where
         S: Read + Seek + Send,
+        T: Default + Send,
+        F: Fn(&mut T, &Record<'_>) -> io::Result<()> + Sync,
+        M: FnMut(T) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.fold_indexed_batches(header, index, workers, open, Selected::read, (fold, merge))
+    }
+
+    /// Folds all records using independent reads at CRAI container boundaries.
+    ///
+    /// Call this immediately after [`Self::read_header`]. The projection is
+    /// the same as for [`Self::fold_records`]. Each worker reads whole
+    /// containers and verifies the CRCs of all their blocks, including those
+    /// that are not decoded. This can help on storage that supports many
+    /// simultaneous reads. A single [`Self::fold_records`] stream may be
+    /// faster when sequential access is important.
+    ///
+    /// Supply a complete matching CRAI and a fresh, independently seekable
+    /// handle to the same immutable input from each `open` call. Do not
+    /// use [`std::fs::File::try_clone`], which shares a file position.
+    /// The caller merges one result per container, in file order. The
+    /// reader ends at EOF on success.
+    ///
+    /// # Errors
+    ///
+    /// Reports index coverage, worker, I/O and callback errors as for
+    /// [`Self::fold_indexed_selected_records`]. Earlier merges can have
+    /// completed and later workers may already have called `fold`.
+    ///
+    /// # Panics
+    ///
+    /// Worker panics resume on the caller in container order.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{fs::File, io::{self, BufReader}, num::NonZeroUsize};
+    /// use pasta::{cram::{self, io::reader::Fields}, sam::alignment::Record as _};
+    ///
+    /// let open = || File::open("reads.cram").map(BufReader::new);
+    /// let mut reader = cram::io::Reader::new(open()?);
+    /// let header = reader.read_header()?;
+    /// let index = cram::fs::read_associated_index("reads.cram")?;
+    /// reader.set_required_fields(Fields::FLAGS);
+    /// let mut mapped = 0;
+    /// reader.fold_indexed_records(
+    ///     &header, &index, NonZeroUsize::new(4).unwrap(), open,
+    ///     |n: &mut u64, record| {
+    ///         *n += u64::from(!record.flags()?.is_unmapped());
+    ///         Ok(())
+    ///     },
+    ///     |n| {
+    ///         mapped += n;
+    ///         Ok::<_, io::Error>(())
+    ///     },
+    /// )?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn fold_indexed_records<S, T, F, M, E>(
+        &mut self,
+        header: &sam::Header,
+        index: &crai::Index,
+        workers: NonZeroUsize,
+        open: impl Fn() -> io::Result<S> + Sync,
+        fold: F,
+        merge: M,
+    ) -> Result<(), E>
+    where
+        S: Read + Seek + Send,
+        T: Default + Send,
+        F: Fn(&mut T, &Record<'_>) -> io::Result<()> + Sync,
+        M: FnMut(T) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.fold_indexed_batches(
+            header,
+            index,
+            workers,
+            open,
+            |input, _, src| {
+                let mut batch = container::Container {
+                    src,
+                    ..Default::default()
+                };
+                Ok((container::read_container(input, &mut batch)? != 0).then_some(batch))
+            },
+            (fold, merge),
+        )
+    }
+
+    fn fold_indexed_batches<S, B, T, F, M, E>(
+        &mut self,
+        header: &sam::Header,
+        index: &crai::Index,
+        workers: NonZeroUsize,
+        open: impl Fn() -> io::Result<S> + Sync,
+        read: impl Fn(&mut S, &Decoder<'_>, Vec<u8>) -> io::Result<Option<B>> + Sync,
+        (fold, mut merge): (F, M),
+    ) -> Result<(), E>
+    where
+        S: Read + Seek + Send,
+        B: super::Batch,
         T: Default + Send,
         F: Fn(&mut T, &Record<'_>) -> io::Result<()> + Sync,
         M: FnMut(T) -> Result<(), E>,
@@ -165,7 +267,7 @@ impl<R: Read + Seek> Reader<R> {
                     if input.seek(SeekFrom::Start(offset))? != offset {
                         return Err(index_coverage_error());
                     }
-                    let batch = Selected::read(input, &decoder, std::mem::take(buf))
+                    let batch = read(input, &decoder, std::mem::take(buf))
                         .map_err(|e| {
                             io::Error::new(e.kind(), format!("reading CRAM container {id}: {e}"))
                         })?

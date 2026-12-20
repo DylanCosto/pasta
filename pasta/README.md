@@ -35,6 +35,8 @@ cargo run --release -p pasta-hts --example scan -- bam long-reads.bam 4
 cargo run --release -p pasta-hts --example scan -- bam-indexed long-reads.bam 16
 cargo run --release -p pasta-hts --example scan -- cram sample.cram
 cargo run --release -p pasta-hts --example scan -- cram-fold sample.cram 4
+# This indexed mode checks every block.
+cargo run --release -p pasta-hts --example scan -- cram-indexed-checked long-reads.cram 4
 # Both commands below skip the CRCs of unused external blocks.
 cargo run --release -p pasta-hts --example scan -- cram-select long-reads.cram 4
 cargo run --release -p pasta-hts --example scan -- cram-indexed long-reads.cram 16
@@ -54,6 +56,7 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 | A whole indexed BAM on fast storage | `bam::io::fold_indexed_chunks` | Each worker reads independent record ranges. Uses BAI or CSI split points and includes unplaced records. |
 | Expensive per-record work on BAM | `bam::io::Reader::fold_records` | Copies batches of checked encoded records to workers, then merges results in order. |
 | A FLAG or MAPQ count on CRAM | `set_required_fields(Fields::FLAGS \| Fields::MAPPING_QUALITY)`, then `for_each_record` | Decodes the requested fields and their dependencies. Use `set_required_tags` for a tag subset. |
+| An indexed CRAM scan with all block checks | `fold_indexed_records` | Each worker reads complete containers from its own handle. Uses CRAI offsets and checks their coverage. |
 | Selected CRAM fields on a seekable file | `fold_selected_records` or `fold_indexed_selected_records` | Skip unneeded external payloads **and their checksums**. The second uses CRAI for independent reads. |
 | A summary per CRAM container | `fold_records` | Decodes containers on workers and merges the results in file order. Put ordered output in the merge callback. Use `for_each_slice` to work on borrowed batches serially. |
 | Site positions and alleles in VCF or BCF | `variant::io::Reader::for_each_record` with `Unpack::STR` | Stops parsing VCF after QUAL. BCF still reads and checks both blocks. |
@@ -125,7 +128,15 @@ containers, try `cram-fold` with several workers.
 
 For scans that only need a few CRAM fields, choose `set_required_fields`
 and `set_required_tags` before scanning. Use `fold_records` to verify every
-block's CRC. On immutable, seekable input, `fold_selected_records` can seek
+block's CRC on a single input stream. On immutable files with a complete
+matching CRAI, `fold_indexed_records` also verifies all blocks and lets
+each worker read whole containers from a separate handle. The example
+mode is `cram-indexed-checked`. This can help when data is cached or the
+storage handles concurrent reads well. Compare it with `cram-fold` on
+your own files. Open the same file independently in each worker. Cloning
+a file handle can share its position.
+
+On immutable, seekable input, `fold_selected_records` can seek
 past unused external blocks. It still checks headers and the blocks it reads.
 Try `cram-select` for this path. `cram-indexed` also looks for a `.cram.crai`
 beside the input. Both modes skip checksums for the payloads they skip.

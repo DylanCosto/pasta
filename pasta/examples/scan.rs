@@ -24,7 +24,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     const MODES: &str = "expected alignments, alignments-seq, ml-sum, ml-sum-seq, bam, bam-indexed, cram, cram-fold, cram-select, \
-        cram-indexed, sites, gt, ac or ac-fold";
+        cram-indexed-checked, cram-indexed, sites, gt, ac or ac-fold";
     let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
 
@@ -64,6 +64,7 @@ fn main() -> Result<()> {
         "cram" => mapped_cram(&path, CramScan::Serial)?,
         "cram-fold" => mapped_cram(&path, CramScan::Checked(workers()?))?,
         "cram-select" => mapped_cram(&path, CramScan::Selected(workers()?))?,
+        "cram-indexed-checked" => mapped_cram(&path, CramScan::IndexedChecked(workers()?))?,
         "cram-indexed" => mapped_cram(&path, CramScan::Indexed(workers()?))?,
         "sites" => biallelic_sites(&path)?,
         "gt" => non_reference_alleles(&path)?,
@@ -190,6 +191,7 @@ fn ml_sum(mut reader: ParallelReader) -> io::Result<u64> {
 enum CramScan {
     Serial,
     Checked(NonZeroUsize),
+    IndexedChecked(NonZeroUsize),
     Selected(NonZeroUsize),
     Indexed(NonZeroUsize),
 }
@@ -216,6 +218,10 @@ fn mapped_cram(path: &str, scan: CramScan) -> io::Result<u64> {
     match scan {
         CramScan::Serial => reader.for_each_record(&header, |r| count(&mut total, r))?,
         CramScan::Checked(n) => reader.fold_records(&header, n, count, merge)?,
+        CramScan::IndexedChecked(n) => {
+            let index = cram::fs::read_associated_index(path)?;
+            reader.fold_indexed_records(&header, &index, n, open, count, merge)?;
+        }
         // These last two modes seek past unused external blocks and their
         // CRCs. Use a trusted, immutable file and a complete matching CRAI
         // for the indexed scan.

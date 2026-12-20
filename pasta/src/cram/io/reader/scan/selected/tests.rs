@@ -75,19 +75,18 @@ fn flags(data: &[u8], index: Option<&crai::Index>, checked: bool) -> io::Result<
         Ok::<_, io::Error>(())
     };
     if let Some(index) = index {
-        reader.fold_indexed_selected_records(
-            &header,
-            index,
-            workers,
-            || Ok(Cursor::new(data)),
-            fold,
-            merge,
-        )?;
+        let open = || Ok(Cursor::new(data));
+        if checked {
+            reader.fold_indexed_records(&header, index, workers, open, fold, merge)?;
+        } else {
+            reader.fold_indexed_selected_records(&header, index, workers, open, fold, merge)?;
+        }
     } else if checked {
         reader.fold_records(&header, workers, fold, merge)?;
     } else {
         reader.fold_selected_records(&header, workers, fold, merge)?;
     }
+    assert_eq!(reader.position()?, data.len() as u64);
     Ok(result)
 }
 
@@ -99,21 +98,27 @@ fn duplicate_offsets_do_not_repeat_containers_and_gaps_fail() -> io::Result<()> 
     for i in [0, 1, 3, 4] {
         let mut incomplete = index.clone();
         incomplete.remove(i);
-        let err = flags(&data, Some(&incomplete), false).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        for checked in [false, true] {
+            let err = flags(&data, Some(&incomplete), checked).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
     }
     let mut wrong = index.clone();
     wrong[1] = crai::Record::new(None, None, 0, index[1].offset() + 1, 0, 0);
-    assert_eq!(
-        flags(&data, Some(&wrong), false).unwrap_err().kind(),
-        ErrorKind::InvalidData
-    );
+    for checked in [false, true] {
+        assert_eq!(
+            flags(&data, Some(&wrong), checked).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
     index.extend(index.clone());
     index.reverse();
     assert_eq!(flags(&data, Some(&index), false)?, expected);
+    assert_eq!(flags(&data, Some(&index), true)?, expected);
     assert_eq!(flags(&data, None, false)?, expected);
     let (empty, index) = fixture(0)?;
     assert!(flags(&empty, Some(&index), false)?.is_empty());
+    assert!(flags(&empty, Some(&index), true)?.is_empty());
     assert!(flags(&empty, None, false)?.is_empty());
     Ok(())
 }
@@ -136,11 +141,11 @@ fn only_skipped_external_payloads_can_have_an_unchecked_crc() -> io::Result<()> 
         let block = read_block(&mut blocks)?;
         let mut broken = data.clone();
         broken[end - blocks.len() - 1] ^= 1;
-        assert_eq!(
-            flags(&broken, None, true).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
         for idx in [None, Some(&index)] {
+            assert_eq!(
+                flags(&broken, idx, true).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
             let result = flags(&broken, idx, false);
             if block.content_type == ContentType::ExternalData
                 && !selection.reads_block(block.content_id)
@@ -156,7 +161,12 @@ fn only_skipped_external_payloads_can_have_an_unchecked_crc() -> io::Result<()> 
     assert!(skipped > 0 && verified > 0);
     for idx in [None, Some(&index)] {
         assert!(flags(&data[..end - 1], idx, false).is_err());
-        assert!(flags(&data[..data.len() - 32], idx, false).is_err());
+        assert!(flags(&data[..end - 1], idx, true).is_err());
+        for checked in [false, true] {
+            for removed in [1, 15, 32] {
+                assert!(flags(&data[..data.len() - removed], idx, checked).is_err());
+            }
+        }
     }
     Ok(())
 }
@@ -231,10 +241,48 @@ fn projected_scans_do_less_io_and_bound_the_number_of_opens() -> io::Result<()> 
 }
 
 #[test]
+fn checked_index_reads_full_records_in_file_order() -> io::Result<()> {
+    let (data, index) = fixture(9)?;
+    for threads in [1, 3, 16] {
+        let mut reader = Reader::new(Cursor::new(&data));
+        let header = reader.read_header()?;
+        reader.set_fold_read_ahead(Some(0));
+        let opens = AtomicUsize::default();
+        let mut next = 0;
+        reader.fold_indexed_records(
+            &header,
+            &index,
+            NonZeroUsize::new(threads).unwrap(),
+            || {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(Cursor::new(&data))
+            },
+            |part: &mut (Vec<u8>, usize, usize), r| {
+                part.0.extend_from_slice(r.name().unwrap());
+                part.1 = r.sequence().len();
+                part.2 = r.quality_scores().len();
+                Ok(())
+            },
+            |(name, bases, qualities)| {
+                assert_eq!(name, format!("n{next}").into_bytes());
+                assert_eq!(bases, 32_768 + next);
+                assert_eq!(qualities, bases);
+                next += 1;
+                Ok::<_, io::Error>(())
+            },
+        )?;
+        assert_eq!(next, index.len());
+        assert_eq!(reader.position()?, data.len() as u64);
+        assert!((1..=threads.min(index.len())).contains(&opens.load(Ordering::Relaxed)));
+    }
+    Ok(())
+}
+
+#[test]
 fn earlier_merges_precede_callback_and_input_errors() -> io::Result<()> {
     let (data, index) = fixture(6)?;
     let workers = NonZeroUsize::new(3).unwrap();
-    for indexed in [false, true] {
+    for (indexed, checked) in [(false, false), (true, false), (true, true)] {
         let mut reader = Reader::new(Cursor::new(&data));
         let header = reader.read_header()?;
         reader.set_required_fields(Fields::NAME);
@@ -250,7 +298,16 @@ fn earlier_merges_precede_callback_and_input_errors() -> io::Result<()> {
             names.push(name);
             Ok::<_, io::Error>(())
         };
-        let result = if indexed {
+        let result = if checked {
+            reader.fold_indexed_records(
+                &header,
+                &index,
+                workers,
+                || Ok(Cursor::new(&data)),
+                fold,
+                merge,
+            )
+        } else if indexed {
             reader.fold_indexed_selected_records(
                 &header,
                 &index,
