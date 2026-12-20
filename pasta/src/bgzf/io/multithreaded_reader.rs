@@ -53,9 +53,9 @@ enum State<R> {
     // A deferred reader has no pool until its serial prefix is exhausted.
     Paused((R, Option<worker::Pool>)),
     Running {
-        reader_handle: JoinHandle<(R, worker::Pool)>,
+        reader_handle: JoinHandle<R>,
         read_rx: ReadRx,
-        ready: worker::ReadyJobs,
+        pool: worker::Pool,
         recycle_tx: RecycleTx,
         /// The buffers the reader thread has not taken, drained on pausing so that it reads no
         /// further than it has.
@@ -117,11 +117,27 @@ pub struct MultithreadedReader<R> {
 }
 
 impl<R> MultithreadedReader<R> {
+    /// Returns a handle to the current BGZF worker pool, if any.
+    ///
+    /// A downstream writer can reuse the decompression workers by passing
+    /// the handle to [`set_worker_pool`](super::multithreaded_writer::Builder::set_worker_pool).
+    /// Obtaining the handle starts no workers and reads no input. A reader
+    /// with a deferred start returns `None` until the pool has started.
+    /// After [`Self::finish`] this returns `None`. Existing handles stay usable.
+    pub fn worker_pool(&self) -> Option<super::WorkerPool> {
+        match &self.state {
+            State::Paused((_, Some(pool))) | State::Running { pool, .. } => {
+                Some(super::WorkerPool(pool.clone()))
+            }
+            State::Paused((_, None)) | State::Done => None,
+        }
+    }
+
     // Available before the first read for an eager pool. A deferred
     // reader can lend jobs only once its worker pool has started.
     pub(crate) fn ready_jobs(&mut self, helpers: NonZero<usize>) -> Option<worker::ReadyJobs> {
         match &self.state {
-            State::Running { ready, .. } => Some(ready.clone()),
+            State::Running { pool, .. } => Some(pool.ready_jobs()),
             State::Paused((_, Some(pool))) => {
                 // At most double the usual window. A batched decoder
                 // already has more room per worker.
@@ -213,7 +229,7 @@ impl<R> MultithreadedReader<R> {
                 recycle_rx.try_iter().for_each(drop);
 
                 let err = read_rx_drain(&read_rx);
-                let (inner, _) = reader_handle
+                let inner = reader_handle
                     .join()
                     .unwrap_or_else(|p| panic::resume_unwind(p));
 
@@ -314,7 +330,7 @@ where
         Self::paused(
             inner,
             pool.worker_count(),
-            Some(pool.0.share()),
+            Some(pool.0.clone()),
             INITIAL_BLOCKS,
         )
     }
@@ -455,15 +471,14 @@ where
                     return Err(e);
                 }
             };
-        let ready = pool.ready_jobs();
         start_tx
-            .send((inner, pool))
+            .send((inner, pool.clone()))
             .expect("the reader thread waits for its reader");
 
         self.state = State::Running {
             reader_handle,
             read_rx,
-            ready,
+            pool,
             recycle_tx,
             recycle_rx,
         };
@@ -483,7 +498,7 @@ where
             read_rx,
             recycle_tx,
             recycle_rx,
-            ..
+            pool,
         } = state
         else {
             panic!("invalid state");
@@ -501,7 +516,7 @@ where
             self.read_ahead.push_back(buffered);
         }
 
-        let (inner, pool) = reader_handle
+        let inner = reader_handle
             .join()
             .unwrap_or_else(|p| panic::resume_unwind(p));
 
@@ -556,11 +571,11 @@ where
                     return Ok(());
                 }
 
-                let State::Running { read_rx, ready, .. } = &self.state else {
+                let State::Running { read_rx, pool, .. } = &self.state else {
                     panic!("invalid state");
                 };
 
-                recv_buffer(read_rx, ready)?
+                recv_buffer(read_rx, pool)?
             };
 
             if let Some(mut buffer) = next {
@@ -774,7 +789,7 @@ where
 /// # Panics
 ///
 /// Re-raises the panic of the job that decompressed the block or of the reader thread.
-fn recv_buffer(read_rx: &ReadRx, ready: &worker::ReadyJobs) -> io::Result<Option<Buffer>> {
+fn recv_buffer(read_rx: &ReadRx, pool: &worker::Pool) -> io::Result<Option<Buffer>> {
     let Ok(buffered_rx) = read_rx.recv() else {
         return Ok(None);
     };
@@ -783,7 +798,7 @@ fn recv_buffer(read_rx: &ReadRx, ready: &worker::ReadyJobs) -> io::Result<Option
     // channel. It can finish without the reader consuming another
     // result. Errors and panics still arrive in file order.
     if buffered_rx.is_empty() {
-        ready.try_run();
+        pool.try_run();
     }
 
     // Every job sends its result, a panic included.
@@ -860,7 +875,7 @@ fn spawn_reader<R>(
     read_tx: ReadTx,
     recycle_rx: RecycleRx,
     max_batch: usize,
-) -> io::Result<JoinHandle<(R, worker::Pool)>>
+) -> io::Result<JoinHandle<R>>
 where
     R: Read + Send + 'static,
 {
@@ -923,7 +938,7 @@ where
             }
         }
 
-        (reader, pool)
+        reader
     })
 }
 
@@ -1202,6 +1217,43 @@ mod tests {
             let mut rest = Vec::new();
             reader.read_to_end(&mut rest)?;
             assert!(rest.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn sharing_a_deferred_pool_preserves_pauses_and_finish() -> io::Result<()> {
+        within_timeout(|| {
+            let mut input = crate::bgzf::io::Writer::new(Vec::new());
+            input.write_all(b"one")?;
+            input.flush()?;
+            input.write_all(b"two")?;
+            let mut reader = MultithreadedReader::with_deferred_start(
+                NonZero::<usize>::MIN,
+                1,
+                Cursor::new(input.finish()?),
+            );
+            assert!(reader.worker_pool().is_none());
+            assert_eq!(reader.fill_buf()?, b"one");
+            reader.consume(3);
+            assert!(reader.worker_pool().is_none());
+            assert_eq!(reader.fill_buf()?, b"two");
+            let pool = reader.worker_pool().unwrap();
+            assert_eq!(pool.worker_count(), NonZero::<usize>::MIN);
+
+            let _ = reader.get_mut();
+            assert!(reader.worker_pool().is_some());
+            reader.finish()?;
+            assert!(reader.worker_pool().is_none());
+            let mut output = crate::bgzf::io::multithreaded_writer::Builder::default()
+                .set_worker_pool(&pool)
+                .try_build_from_writer(Vec::new())?;
+            drop(pool);
+            output.write_all(b"after")?;
+            let mut verify = crate::bgzf::io::Reader::new(Cursor::new(output.finish()?));
+            let mut text = String::new();
+            verify.read_to_string(&mut text)?;
+            assert_eq!(text, "after");
             Ok(())
         })
     }

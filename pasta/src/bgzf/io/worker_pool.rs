@@ -25,6 +25,7 @@ use super::worker;
 /// writer.finish()?;
 /// # Ok::<(), io::Error>(())
 /// ```
+#[derive(Clone)]
 pub struct WorkerPool(pub(super) worker::Pool);
 
 impl std::fmt::Debug for WorkerPool {
@@ -49,12 +50,6 @@ impl WorkerPool {
     pub fn worker_count(&self) -> NonZeroUsize {
         NonZeroUsize::new(self.0.current_num_threads())
             .expect("an active pool has at least one worker")
-    }
-}
-
-impl Clone for WorkerPool {
-    fn clone(&self) -> Self {
-        Self(self.0.share())
     }
 }
 

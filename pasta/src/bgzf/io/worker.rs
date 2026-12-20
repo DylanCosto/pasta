@@ -52,7 +52,7 @@ impl threads::Job for Job {
     }
 }
 
-pub(super) type Pool = threads::Workers<Job>;
+pub(super) type Pool = std::sync::Arc<threads::Workers<Job>>;
 pub(crate) type ReadyJobs = threads::ReadyJobs<Job>;
 
 pub(super) fn pool(n: std::num::NonZeroUsize) -> std::io::Result<Pool> {
@@ -60,7 +60,7 @@ pub(super) fn pool(n: std::num::NonZeroUsize) -> std::io::Result<Pool> {
     // job already owns its input, and its reply has a free slot. Jobs
     // never submit further work or wait for a later result, so even a
     // shared pool can apply backpressure without blocking its workers.
-    threads::job_pool(n, Some(8))
+    threads::job_pool(n, Some(8)).map(std::sync::Arc::new)
 }
 
 /// Runs a job, returning its panic instead of unwinding. The job's state must not be used after

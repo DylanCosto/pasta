@@ -134,9 +134,11 @@ shares a file position and is unsuitable.
 
 To share BGZF workers across streams, create one `bgzf::io::WorkerPool`.
 Pass it to `MultithreadedReader::with_worker_pool` and the writer builder's
-`set_worker_pool`. Streams keep their own I/O threads and buffers. Waiting
-callers and I/O threads can help the pool, so a worker count alone does
-not cap CPU use.
+`set_worker_pool`. To reuse workers from an existing multithreaded reader,
+call `reader.worker_pool()`. This returns `None` before deferred startup
+and after finishing. Each stream keeps its own I/O thread and buffers.
+A caller or I/O thread waiting for a result can also process a queued
+block. Allow for those threads when setting a CPU budget.
 
 For a short BAM request, use a serial reader or
 `bgzf::io::MultithreadedReader::with_deferred_start` with a small block

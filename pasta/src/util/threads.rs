@@ -391,16 +391,6 @@ impl<J: Job> ReadyJobs<J> {
 }
 
 impl<J: Job> Workers<J> {
-    /// Another handle for a pipeline that uses only independent,
-    /// self-contained jobs. No additional threads are started.
-    pub(crate) fn share(&self) -> Self {
-        Self {
-            jobs: self.jobs.clone(),
-            ready: self.ready.clone(),
-            thread_count: self.thread_count,
-        }
-    }
-
     pub(crate) fn try_run(&self) -> bool {
         self.ready.try_run()
     }
