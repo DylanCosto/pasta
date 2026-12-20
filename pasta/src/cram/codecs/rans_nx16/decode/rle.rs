@@ -8,20 +8,33 @@ use crate::cram::{
     io::reader::num::{read_u8, read_uint7_as},
 };
 
-/// The longest run written as one block of this many bytes, wherever there is room for the
-/// block: what it writes past the run is written over by what follows.
-const BLOCK_LEN: usize = 32;
-
 /// Expands the runs of `src`: a symbol of the run-length alphabet is followed, in the context,
 /// by how many more times it repeats. A run past the end of the output is cut short.
 ///
 /// A symbol without a run is written as a run of one, and a run length of one byte is taken
 /// or left without a branch, so that the loop branches on little that the data decides.
 pub fn decode(src: &[u8], ctx: &Context<'_>) -> io::Result<Vec<u8>> {
+    let bytes = std::array::from_fn(|i| [i as u8]);
+    expand::<1, 32>(src, ctx, &bytes)
+}
+
+// Each input symbol maps to a group of N bytes. Where space allows,
+// write a fixed block of B groups for short runs. What follows overwrites
+// the excess. Never write outside the output, even for the final run.
+pub(super) fn expand<const N: usize, const B: usize>(
+    src: &[u8],
+    ctx: &Context<'_>,
+    table: &[[u8; N]; ALPHABET_SIZE],
+) -> io::Result<Vec<u8>> {
     let mut run_lens = &ctx.src[..];
     let rle_alphabet = read_rle_alphabet(&mut run_lens)?;
-
-    let mut dst = vec![0; ctx.len];
+    let size = ctx
+        .len
+        .checked_mul(N)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    let mut buf = vec![0; size];
+    let (dst, _) = buf.as_chunks_mut::<N>();
     let mut i = 0;
 
     for &sym in src {
@@ -43,11 +56,12 @@ pub fn decode(src: &[u8], ctx: &Context<'_>) -> io::Result<Vec<u8>> {
 
         let len = run_len.saturating_add(1);
 
-        match rest.first_chunk_mut::<BLOCK_LEN>() {
-            Some(block) if len <= BLOCK_LEN => *block = [sym; BLOCK_LEN],
+        let group = table[usize::from(sym)];
+        match rest.first_chunk_mut::<B>() {
+            Some(block) if len <= B => *block = [group; B],
             _ => {
                 let n = len.min(rest.len());
-                rest[..n].fill(sym);
+                rest[..n].fill(group);
             }
         }
 
@@ -58,7 +72,7 @@ pub fn decode(src: &[u8], ctx: &Context<'_>) -> io::Result<Vec<u8>> {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
     }
 
-    Ok(dst)
+    Ok(buf)
 }
 
 fn read_rle_alphabet(src: &mut &[u8]) -> io::Result<[bool; ALPHABET_SIZE]> {
