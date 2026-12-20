@@ -258,3 +258,62 @@ fn view_keeps_both_outputs_ordered_when_sharing_bgzf_workers() -> std::io::Resul
     }
     Ok(())
 }
+
+#[test]
+fn view_bam_to_sam_batches_keep_filtered_records_and_counts_in_order() -> std::io::Result<()> {
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let path = |name| tmp.path().join(name).to_string_lossy().into_owned();
+    let input = path("input.bam");
+    let counts = path("counts.json");
+    let mut sam = b"@SQ\tSN:ref\tLN:2000000\n".to_vec();
+    let mut selected = sam.clone();
+
+    // Include a record larger than the usual batch and a run that
+    // rejects several batches before the next accepted record.
+    for i in 0..92 {
+        let n = if i == 0 { 800_001 } else { 30_001 };
+        let mapq = if (4..72).contains(&i) { 20 } else { 30 };
+        let hp = 1 + i % 2;
+        let start = sam.len();
+        writeln!(
+            sam,
+            "read{i}\t0\tref\t1\t{mapq}\t{n}M\t*\t0\t0\t{}\t{}\tHP:i:{hp}\tML:B:C,0,9,99,255",
+            "A".repeat(n),
+            "I".repeat(n)
+        )?;
+        if hp == 1 && mapq == 30 {
+            selected.extend_from_slice(&sam[start..]);
+        }
+    }
+    ntools(&["view", "--no-PG", "-o", &input, "-"], &sam);
+    for n in ["0", "4", "5"] {
+        let output = ntools(&["view", "--no-PG", "-h", "-@", n, &input], &[]);
+        assert!(output.stdout == sam, "all records at {n} workers");
+        let filtered = ntools(
+            &[
+                "view",
+                "--no-PG",
+                "-h",
+                "-@",
+                n,
+                "--save-counts",
+                &counts,
+                "-e",
+                "mapq >= 30",
+                "-d",
+                "HP:1",
+                "-m",
+                "30001",
+                &input,
+            ],
+            &[],
+        );
+        assert!(filtered.stdout == selected, "filtered at {n} workers");
+        assert_eq!(
+            fs::read_to_string(&counts)?,
+            "{\n    \"records_processed\" : 92,\n    \"records_filter_accepted\" : 12,\n    \"records_filter_rejected\" : 80\n}\n"
+        );
+    }
+    Ok(())
+}

@@ -89,6 +89,13 @@ and compressed SAM outputs that use the same worker count. This includes
 the output for rejected records (`-U`). Each stream has its own I/O thread,
 so the process can use more than `N` threads.
 
+For a whole BAM file or standard input converted to plain SAM with
+`-@ 4` or higher, `view` gives half the workers to decompression and the
+rest to filtering and formatting. Idle formatters can also decompress
+blocks. Results and `--save-counts` totals are merged in input order.
+Region and BED queries, record edits and a separate rejected output keep
+their usual paths.
+
 A typical duplicate-marking pipeline is unchanged apart from the program name:
 
 ```sh

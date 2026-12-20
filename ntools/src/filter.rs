@@ -275,8 +275,8 @@ fn with_raw<T>(
     header: &sam::Header,
     f: impl FnOnce(&[u8]) -> io::Result<T>,
 ) -> io::Result<T> {
-    if let Rec::Bam(record) = record {
-        return f(record.as_ref());
+    if let Some(raw) = record.bam_bytes() {
+        return f(raw);
     }
 
     ENCODER.with_borrow_mut(|encoder| f(record.encode_raw(header, encoder)?))
@@ -289,9 +289,9 @@ fn query_length(record: &Rec<'_>) -> io::Result<i64> {
 
     const HARD_CLIP: u32 = 5;
 
-    if let Rec::Bam(record) = record {
+    if let Some(raw) = record.bam_bytes() {
         let mut ops = Vec::new();
-        bam_raw::Record::new(record.as_ref())?.read_cigar(&mut ops)?;
+        bam_raw::Record::new(raw)?.read_cigar(&mut ops)?;
 
         return Ok(ops
             .iter()

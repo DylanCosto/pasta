@@ -428,8 +428,27 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     // Short indexed requests often finish before a worker pool could
     // start. Limit synchronous work by actual blocks, regardless of depth.
     let initial_blocks = if args.regions.is_empty() { 0 } else { 8 };
+    // For full BAM to SAM scans split one worker budget between BGZF and
+    // formatting. Idle formatters can help with decompression. Parse edits
+    // here but report any errors in the same order as before.
+    let output_edits = OutputEdits::new(&args);
+    let edits = Edits::new(&args);
+    let split_workers = read_options.threads >= 4
+        && !args.count
+        && !args.header_only
+        && format.at_path(args.output.as_deref()) == OutputFormat::Sam
+        && args.regions.is_empty()
+        && args.bed.is_none()
+        && args.unselected_output.is_none()
+        && edits.is_none()
+        && matches!(output_edits, Ok(None));
+    let bam_threads = if split_workers {
+        read_options.threads / 2
+    } else {
+        read_options.threads
+    };
     let (mut reader, path) =
-        AlignmentReader::open_with_bam_prefix(&input, &read_options, initial_blocks)?;
+        AlignmentReader::open_with_bam_options(&input, &read_options, initial_blocks, bam_threads)?;
     args.input_format_options.apply(&mut reader)?;
     let mut header = reader.read_header()?;
 
@@ -450,8 +469,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     configure_filter(&mut filter, &args, &mut header)?;
     let filter = filter;
 
-    let output_edits = OutputEdits::new(&args)?;
-    let edits = Edits::new(&args);
+    let output_edits = output_edits?;
 
     if args.count {
         let (fields, tags) = count_fields(&filter, &traversal, edits.as_ref());
@@ -529,12 +547,19 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
 
     let mut write_options = write_options(&args, format, reference)?;
 
-    // The CRAM workers already format SAM. Send their ordered results
-    // straight to the sink without a second queue of whole containers.
-    // For BGZF output the compression workers are still needed.
-    if matches!(&reader, AlignmentReader::Cram(..))
-        && matches!(decoding, Decoding::Parallel(..))
-        && format.at_path(args.output.as_deref()) == OutputFormat::Sam
+    let bam_formatters = match (&reader, &traversal) {
+        (AlignmentReader::Bam(_), Traversal::All) if split_workers => {
+            NonZeroUsize::new(read_options.threads - bam_threads)
+        }
+        _ => None,
+    };
+
+    // Send ordered SAM text straight to the sink when the input workers
+    // have already formatted it. BGZF output still needs compression.
+    if bam_formatters.is_some()
+        || (matches!(&reader, AlignmentReader::Cram(..))
+            && matches!(decoding, Decoding::Parallel(..))
+            && format.at_path(args.output.as_deref()) == OutputFormat::Sam)
     {
         write_options.threads = 0;
     }
@@ -607,8 +632,25 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     if !args.header_only {
         let parallel_kind = writer.preformatted_kind();
 
-        if let (AlignmentReader::Cram(cram_reader, ..), Decoding::Parallel(workers), Some(kind)) =
-            (&mut reader, decoding, parallel_kind)
+        if let Some(workers) = bam_formatters
+            && let AlignmentReader::Bam(bam) = reader
+        {
+            let BgzfReader::Multi(input) = bam.into_inner() else {
+                unreachable!("a split worker budget always includes BGZF workers")
+            };
+            counts = write_bam_as_sam_in_parallel(
+                input,
+                &input_header,
+                &header,
+                &filter,
+                workers,
+                &mut writer,
+            )?;
+        } else if let (
+            AlignmentReader::Cram(cram_reader, ..),
+            Decoding::Parallel(workers),
+            Some(kind),
+        ) = (&mut reader, decoding, parallel_kind)
         {
             write_cram_in_parallel(
                 cram_reader,
@@ -706,6 +748,65 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Filter and format BAM batches on the same workers. Merge text and
+/// counters in input order without another copy of the encoded records.
+fn write_bam_as_sam_in_parallel<R: io::Read + Send + 'static>(
+    input: pasta::bgzf::io::MultithreadedReader<R>,
+    input_header: &sam::Header,
+    output_header: &sam::Header,
+    filter: &Filter,
+    workers: NonZeroUsize,
+    writer: &mut AlignmentWriter,
+) -> io::Result<Counts> {
+    #[derive(Default)]
+    struct Batch {
+        counts: Counts,
+        text: Vec<u8>,
+    }
+
+    // Most 512 KiB encoded batches fit in twice that space as SAM.
+    // Allow for a record crossing the boundary but release outlier buffers.
+    const CAPACITY: usize = 2 * (512 + 64) * 1024;
+    let (recycle, free) = crossbeam_channel::bounded(workers.get() * 2 + 1);
+    let mut counts = Counts::default();
+    let fixed = filter.fixed_fields_only();
+    bam::io::Reader::from(input).fold_records_shared(
+        workers,
+        |batch: &mut Batch, record| {
+            batch.counts.processed += 1;
+            let selected = if fixed {
+                filter.matches_flags(record.flags())
+                    && filter.matches_mapq(record.mapping_quality().map(u8::from))
+            } else {
+                filter.matches(&Rec::BamRef(record), input_header)?
+            };
+            if selected {
+                batch.counts.accepted += 1;
+                if batch.text.capacity() == 0 {
+                    batch.text = free
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(CAPACITY));
+                }
+                record.append_sam_record(output_header, &mut batch.text)?;
+            }
+            Ok(())
+        },
+        |mut batch| {
+            counts.processed += batch.counts.processed;
+            counts.accepted += batch.counts.accepted;
+            if !batch.text.is_empty() {
+                writer.write_sam_text(&mut batch.text)?;
+                if batch.text.capacity() <= 2 * CAPACITY {
+                    batch.text.clear();
+                    let _ = recycle.try_send(batch.text);
+                }
+            }
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    Ok(counts)
 }
 
 /// The numbers of records the filters saw and accepted (`--save-counts`).

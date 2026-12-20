@@ -46,6 +46,8 @@ pub struct ReadOptions {
 /// A borrowed alignment record from any supported format.
 pub enum Rec<'a> {
     Bam(&'a bam::Record),
+    /// An encoded record in a borrowed batch, with the same raw bytes as `Bam`.
+    BamRef(&'a bam::RecordRef<'a>),
     Sam(&'a sam::Record),
     Buf(&'a RecordBuf),
     /// Any other record, e.g., a CRAM record decoded on a worker.
@@ -53,10 +55,19 @@ pub enum Rec<'a> {
 }
 
 impl Rec<'_> {
+    pub fn bam_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bam(r) => Some(r.as_ref()),
+            Self::BamRef(r) => Some(r.as_ref()),
+            _ => None,
+        }
+    }
+
     /// Returns the record as a format-independent trait object.
     pub fn as_dyn(&self) -> &dyn sam::alignment::Record {
         match self {
             Self::Bam(r) => *r,
+            Self::BamRef(r) => *r,
             Self::Sam(r) => *r,
             Self::Buf(r) => *r,
             Self::Dyn(r) => *r,
@@ -66,6 +77,7 @@ impl Rec<'_> {
     pub fn flags(&self) -> io::Result<Flags> {
         match self {
             Self::Bam(r) => Ok(r.flags()),
+            Self::BamRef(r) => Ok(r.flags()),
             Self::Sam(r) => r.flags(),
             Self::Buf(r) => Ok(r.flags()),
             Self::Dyn(r) => r.flags(),
@@ -76,6 +88,7 @@ impl Rec<'_> {
     pub fn mapping_quality(&self) -> io::Result<Option<u8>> {
         match self {
             Self::Bam(r) => Ok(r.mapping_quality().map(u8::from)),
+            Self::BamRef(r) => Ok(r.mapping_quality().map(u8::from)),
             Self::Sam(r) => r.mapping_quality().transpose().map(|q| q.map(u8::from)),
             Self::Buf(r) => Ok(r.mapping_quality().map(u8::from)),
             Self::Dyn(r) => r.mapping_quality().transpose().map(|q| q.map(u8::from)),
@@ -103,16 +116,14 @@ impl Rec<'_> {
     ) -> io::Result<&'r [u8]> {
         use sam::alignment::io::Write as _;
 
-        match self {
-            Self::Bam(r) => Ok(r.as_ref()),
-            _ => {
-                encoder.writer.get_mut().clear();
-                encoder
-                    .writer
-                    .write_alignment_record(header, self.as_dyn())?;
-                Ok(&encoder.writer.get_ref()[mem::size_of::<u32>()..])
-            }
+        if let Some(bytes) = self.bam_bytes() {
+            return Ok(bytes);
         }
+        encoder.writer.get_mut().clear();
+        encoder
+            .writer
+            .write_alignment_record(header, self.as_dyn())?;
+        Ok(&encoder.writer.get_ref()[mem::size_of::<u32>()..])
     }
 }
 
@@ -184,14 +195,16 @@ fn warn_if_eof_marker_is_absent(stream: &Stream) {
 impl AlignmentReader {
     /// Opens `src` (`-` for stdin), detecting its format.
     pub fn open(src: &str, options: &ReadOptions) -> anyhow::Result<(Self, Option<PathBuf>)> {
-        Self::open_with_bam_prefix(src, options, 0)
+        Self::open_with_bam_options(src, options, 0, options.threads)
     }
 
-    /// Decode an initial number of BAM blocks before starting any workers.
-    pub fn open_with_bam_prefix(
+    /// Set the BAM worker count and how many initial blocks to decode
+    /// before starting workers. Other formats use `options.threads`.
+    pub fn open_with_bam_options(
         src: &str,
         options: &ReadOptions,
         blocks: usize,
+        bam_threads: usize,
     ) -> anyhow::Result<(Self, Option<PathBuf>)> {
         let input = Input::open(src)?;
 
@@ -200,18 +213,19 @@ impl AlignmentReader {
         }
 
         let path = input.path.clone();
-        let reader = Self::from_input_with_bam_prefix(input, options, blocks)?;
+        let reader = Self::from_input_with_bam_options(input, options, blocks, bam_threads)?;
         Ok((reader, path))
     }
 
     pub fn from_input(input: Input, options: &ReadOptions) -> anyhow::Result<Self> {
-        Self::from_input_with_bam_prefix(input, options, 0)
+        Self::from_input_with_bam_options(input, options, 0, options.threads)
     }
 
-    fn from_input_with_bam_prefix(
+    fn from_input_with_bam_options(
         input: Input,
         options: &ReadOptions,
         blocks: usize,
+        bam_threads: usize,
     ) -> anyhow::Result<Self> {
         let Input {
             path,
@@ -229,13 +243,13 @@ impl AlignmentReader {
                 warn_if_eof_marker_is_absent(reader.get_ref());
 
                 let reader = if blocks > 0
-                    && let Some(workers) = std::num::NonZero::new(options.threads)
+                    && let Some(workers) = std::num::NonZero::new(bam_threads)
                 {
                     BgzfReader::Multi(pasta::bgzf::io::MultithreadedReader::with_deferred_start(
                         workers, blocks, reader,
                     ))
                 } else {
-                    BgzfReader::new(reader, options.threads)
+                    BgzfReader::new(reader, bam_threads)
                 };
                 Self::Bam(bam::io::Reader::from(reader))
             }
