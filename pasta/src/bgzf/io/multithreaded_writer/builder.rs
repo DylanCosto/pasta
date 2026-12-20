@@ -1,7 +1,5 @@
 use std::{io::Write, num::NonZero};
 
-use bytes::BytesMut;
-
 use super::MultithreadedWriter;
 use crate::{bgzf::io::writer::CompressionLevel, util::threads};
 
@@ -104,27 +102,31 @@ impl Builder {
         // A slow block at the front of the queue must not drain all
         // compression work from the other workers. Limit queued buffers
         // even when the output is a slow pipe.
-        let (write_tx, write_rx) = crossbeam_channel::bounded(4 * worker_count + 1);
+        let capacity = 4 * worker_count + 1;
+        let (write_tx, write_rx) = crossbeam_channel::bounded(capacity);
         // The writer goes to its thread once it runs, so that it is returned when the thread
         // cannot be started.
         let (start_tx, start_rx) = crossbeam_channel::bounded(1);
         let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
-        let writer_handle = match spawn_writer(start_rx, write_rx, flushed_tx, pool.ready_jobs()) {
-            Ok(handle) => handle,
-            Err(e) => return Err(threads::StartError::new(e, writer)),
-        };
+        let (recycle, spares) = crossbeam_channel::bounded(capacity);
+        let writer_handle =
+            match spawn_writer(start_rx, write_rx, flushed_tx, pool.ready_jobs(), recycle) {
+                Ok(handle) => handle,
+                Err(e) => return Err(threads::StartError::new(e, writer)),
+            };
         start_tx
             .send(writer)
             .expect("the writer thread waits for its writer");
 
         Ok(MultithreadedWriter {
-            pool,
             state: State::Running {
+                pool,
+                spares,
                 writer_handle,
                 write_tx,
                 flushed_rx,
             },
-            buf: BytesMut::new(),
+            buffers: super::Buffers::default(),
             compression_level: self.compression_level,
         })
     }
