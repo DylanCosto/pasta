@@ -84,6 +84,11 @@ samtools mostly uses its threads for, ntools also formats SAM text, decodes CRAM
 (region queries a slice per task, so even one region uses every thread), encodes them, sorts,
 and fixes mates in parallel.
 
+When reading BAM, `view` shares the active BGZF worker pool with BAM
+and compressed SAM outputs that use the same worker count. This includes
+the output for rejected records (`-U`). Each stream has its own I/O thread,
+so the process can use more than `N` threads.
+
 A typical duplicate-marking pipeline is unchanged apart from the program name:
 
 ```sh

@@ -136,6 +136,20 @@ where
         }
     }
 
+    /// Use an existing BGZF pool for compression.
+    pub fn with_worker_pool(
+        inner: W,
+        level: CompressionLevel,
+        pool: &bgzf::io::WorkerPool,
+    ) -> Self {
+        Self::Multi(
+            bgzf::io::multithreaded_writer::Builder::default()
+                .set_compression_level(level)
+                .set_worker_pool(pool)
+                .build_from_writer(inner),
+        )
+    }
+
     /// Flushes remaining blocks, writes the EOF marker, and returns the inner writer.
     pub fn finish(self) -> io::Result<W> {
         match self {

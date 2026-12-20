@@ -557,7 +557,22 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         }
     }
 
-    let mut writer = AlignmentWriter::create(args.output.as_deref(), &write_options, &header)?;
+    // A BAM input and its BGZF outputs can use one worker budget.
+    // Leave deferred readers alone for short indexed requests.
+    let bgzf_pool = if let AlignmentReader::Bam(bam) = &reader
+        && let crate::bgzf_stream::BgzfReader::Multi(input) = bam.get_ref()
+    {
+        input.worker_pool()
+    } else {
+        None
+    };
+
+    let mut writer = AlignmentWriter::create_with_bgzf_pool(
+        args.output.as_deref(),
+        &write_options,
+        &header,
+        bgzf_pool.as_ref(),
+    )?;
 
     if selected.writes_header {
         writer.write_header(&header)?;
@@ -570,7 +585,12 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
                 ..write_options.clone()
             };
 
-            let mut unselected_writer = AlignmentWriter::create(Some(dst), &options, &header)?;
+            let mut unselected_writer = AlignmentWriter::create_with_bgzf_pool(
+                Some(dst),
+                &options,
+                &header,
+                bgzf_pool.as_ref(),
+            )?;
 
             if kind.writes_header {
                 unselected_writer.write_header(&header)?;

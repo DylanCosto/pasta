@@ -215,3 +215,46 @@ fn view_borrowed_bam_keeps_the_order_flags_and_missing_mapq() {
         assert_eq!(output.stdout, expected);
     }
 }
+
+#[test]
+fn view_keeps_both_outputs_ordered_when_sharing_bgzf_workers() -> std::io::Result<()> {
+    use std::{fs::File, io::Read};
+
+    let tmp = tempfile::tempdir()?;
+    let path = |name| tmp.path().join(name).to_string_lossy().into_owned();
+    let input = path("input.bam");
+    let high = path("high.bam");
+    let low = path("low.sam.gz");
+    let mut sam = b"@SQ\tSN:ref\tLN:2000000\n".to_vec();
+    let mut expected = [Vec::new(), Vec::new()];
+
+    // Exercise more frames than either output queue holds and include
+    // records spanning several frames on both sides of the filter.
+    for i in 0..128 {
+        let n = if i % 15 == 0 { 100_003 } else { 12_011 };
+        let mapq = if i % 2 == 0 { 30 } else { 29 };
+        let start = sam.len();
+        writeln!(
+            sam,
+            "q{i}\t0\tref\t1\t{mapq}\t{n}M\t*\t0\t0\t{}\t{}",
+            "A".repeat(n),
+            "I".repeat(n)
+        )?;
+        expected[i % 2].extend_from_slice(&sam[start..]);
+    }
+    ntools(&["view", "--no-PG", "-o", &input, "-"], &sam);
+    for n in ["1", "4"] {
+        ntools(
+            &[
+                "view", "--no-PG", "-@", n, "-o", &high, "-U", &low, "-q", "30", &input,
+            ],
+            &[],
+        );
+        let selected = ntools(&["view", &high], &[]);
+        let mut rejected = Vec::new();
+        flate2::read::MultiGzDecoder::new(File::open(&low)?).read_to_end(&mut rejected)?;
+        assert!(selected.stdout == expected[0], "BAM output at {n} workers");
+        assert!(rejected == expected[1], "SAM.gz output at {n} workers");
+    }
+    Ok(())
+}

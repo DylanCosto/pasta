@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::Context;
 use pasta::bam;
-use pasta::bgzf::io::writer::CompressionLevel;
+use pasta::bgzf::io::{WorkerPool, writer::CompressionLevel};
 use pasta::cram;
 use pasta::sam::{self as sam, alignment::io::Write as _};
 
@@ -217,7 +217,17 @@ impl AlignmentWriter {
         options: &WriteOptions,
         header: &sam::Header,
     ) -> anyhow::Result<Self> {
-        let (writer, created) = FormatWriter::create(dst, options, header)?;
+        Self::create_with_bgzf_pool(dst, options, header, None)
+    }
+
+    /// Like [`Self::create`], sharing a compatible pool for BGZF output.
+    pub fn create_with_bgzf_pool(
+        dst: Option<&Path>,
+        options: &WriteOptions,
+        header: &sam::Header,
+        pool: Option<&WorkerPool>,
+    ) -> anyhow::Result<Self> {
+        let (writer, created) = FormatWriter::create(dst, options, header, pool)?;
         Ok(Self { writer, created })
     }
 
@@ -627,6 +637,7 @@ impl FormatWriter {
         dst: Option<&Path>,
         options: &WriteOptions,
         header: &sam::Header,
+        pool: Option<&WorkerPool>,
     ) -> anyhow::Result<(Self, Option<Box<CreatedFile>>)> {
         let format = options.format.at_path(dst);
 
@@ -643,6 +654,11 @@ impl FormatWriter {
             _ => (raw_stdout()?, None),
         };
 
+        let bgzf_writer = |sink| match pool.filter(|p| p.worker_count().get() == options.threads) {
+            Some(pool) => BgzfWriter::with_worker_pool(sink, options.level, pool),
+            None => BgzfWriter::new(sink, options.level, options.threads),
+        };
+
         let writer = match format {
             OutputFormat::Sam if options.threads > 0 => Self::ParallelSam {
                 writer: ParallelSamWriter::new(sink, header, options.threads),
@@ -651,9 +667,7 @@ impl FormatWriter {
             OutputFormat::Sam | OutputFormat::SamGz => {
                 // BGZF SAM is formatted on this thread and compressed on the `threads` workers.
                 let sink = match format {
-                    OutputFormat::SamGz => {
-                        SamSink::Bgzf(BgzfWriter::new(sink, options.level, options.threads))
-                    }
+                    OutputFormat::SamGz => SamSink::Bgzf(bgzf_writer(sink)),
                     _ => SamSink::Plain(sink),
                 };
 
@@ -665,11 +679,7 @@ impl FormatWriter {
                     line: Vec::new(),
                 }
             }
-            OutputFormat::Bam => Self::Bam(bam::io::Writer::from(BgzfWriter::new(
-                sink,
-                options.level,
-                options.threads,
-            ))),
+            OutputFormat::Bam => Self::Bam(bam::io::Writer::from(bgzf_writer(sink))),
             OutputFormat::Cram => {
                 let (repository, reference) = match &options.reference {
                     Some(path) => (
