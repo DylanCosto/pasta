@@ -81,13 +81,13 @@ impl<'c> Block<'c> {
 pub fn read_block<'c>(src: &mut &'c [u8]) -> io::Result<Block<'c>> {
     let original_src = *src;
 
-    let compression_method = read_compression_method(src)?;
-
-    let content_type = read_content_type(src)?;
-    let content_id = read_itf8(src)?;
-
-    let compressed_size = read_itf8_as(src)?;
-    let uncompressed_size = read_itf8_as(src)?;
+    let BlockHeader {
+        compression_method,
+        content_type,
+        content_id,
+        compressed_size,
+        uncompressed_size,
+    } = read_block_header(src)?;
 
     let data = src
         .split_off(..compressed_size)
@@ -131,7 +131,25 @@ fn crc32(buf: &[u8]) -> u32 {
     crc.sum()
 }
 
-fn validate_content_type(actual: ContentType, expected: ContentType) -> io::Result<()> {
+pub(super) struct BlockHeader {
+    compression_method: CompressionMethod,
+    pub(super) content_type: ContentType,
+    pub(super) content_id: ContentId,
+    pub(super) compressed_size: usize,
+    uncompressed_size: usize,
+}
+
+pub(super) fn read_block_header(src: &mut &[u8]) -> io::Result<BlockHeader> {
+    Ok(BlockHeader {
+        compression_method: read_compression_method(src)?,
+        content_type: read_content_type(src)?,
+        content_id: read_itf8(src)?,
+        compressed_size: read_itf8_as(src)?,
+        uncompressed_size: read_itf8_as(src)?,
+    })
+}
+
+pub(super) fn validate_content_type(actual: ContentType, expected: ContentType) -> io::Result<()> {
     if actual == expected {
         Ok(())
     } else {

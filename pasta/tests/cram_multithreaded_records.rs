@@ -129,6 +129,69 @@ fn test_samtools_records_match_single_threaded() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn seekable_folds_match_checked_records_and_container_boundaries() -> io::Result<()> {
+    use cram::io::reader::{Fields, Tags};
+    use io::{BufReader, Cursor};
+
+    let repository = fasta_repository(&data_path("cram_multislice/ref.fa"))?;
+    for name in [
+        "cram_multislice/multislice-3.0.cram",
+        "cram_multislice/multislice-3.1-no-ref.cram",
+        "cram_multislice/multislice-3.1-embed-ref.cram",
+        "cram_codecs/multi-subexp-qsbeta.cram",
+    ] {
+        let path = data_path(name);
+        let src = fs::read(&path)?;
+        let index = cram::fs::index(&path)?;
+        for (fields, tags) in [
+            (Fields::empty(), Tags::All),
+            (Fields::FLAGS | Fields::MAPPING_QUALITY, Tags::All),
+            (
+                Fields::ALIGNMENT_START | Fields::CIGAR | Fields::NAME,
+                Tags::All,
+            ),
+            (Fields::DATA, Tags::Only(vec![Tag::EDIT_DISTANCE])),
+            (Fields::all(), Tags::All),
+        ] {
+            // Deliberately let the smallest blocks cross buffer boundaries.
+            let open = || Ok(BufReader::with_capacity(13, Cursor::new(&src[..])));
+            let mut expected = None;
+            for mode in 0..3 {
+                let mut reader = cram::io::Reader::new(open()?);
+                reader.set_reference_sequence_repository(repository.clone());
+                reader.set_required_fields(fields);
+                reader.set_required_tags(tags.clone());
+                let header = reader.read_header()?;
+                let workers = NonZero::new(4).unwrap();
+                let mut actual = Vec::new();
+                let fold = |part: &mut Vec<RecordBuf>, r: &cram::Record<'_>| {
+                    part.push(RecordBuf::try_from_alignment_record(&header, r)?);
+                    Ok(())
+                };
+                let merge = |part| {
+                    actual.push(part);
+                    Ok::<_, io::Error>(())
+                };
+                match mode {
+                    0 => reader.fold_records(&header, workers, fold, merge)?,
+                    1 => reader.fold_selected_records(&header, workers, fold, merge)?,
+                    _ => reader.fold_indexed_selected_records(
+                        &header, &index, workers, open, fold, merge,
+                    )?,
+                }
+                assert!(!actual.is_empty());
+                if let Some(baseline) = &expected {
+                    assert_eq!(&actual, baseline, "{name} {fields:?} mode {mode}");
+                } else {
+                    expected = Some(actual);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_visits_match_whole_slices_and_stop_at_a_container_boundary() -> io::Result<()> {
     use cram::io::reader::{Container, Fields};
     let src = fs::read(data_path("cram_multislice/multislice-3.0.cram"))?;

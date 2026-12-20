@@ -1,6 +1,7 @@
 pub mod block;
 pub mod compression_header;
 pub mod header;
+pub(super) mod projected;
 pub mod slice;
 
 use std::io::{self, Read};
@@ -108,6 +109,16 @@ where
             Ok(len)
         }
     }
+}
+
+pub(super) fn check_end<R: Read>(src: &mut R) -> io::Result<()> {
+    if read_header(src, &mut Header::default())? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected the CRAM EOF container after the last indexed offset",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

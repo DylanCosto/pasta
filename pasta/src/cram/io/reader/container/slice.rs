@@ -39,6 +39,14 @@ pub struct Slice<'c> {
 }
 
 impl<'c> Slice<'c> {
+    pub(super) fn from_parts(header: Header, src: &'c [u8]) -> Self {
+        Self { header, src }
+    }
+
+    pub(super) fn into_header(self) -> Header {
+        self.header
+    }
+
     pub(crate) fn header(&self) -> &Header {
         &self.header
     }

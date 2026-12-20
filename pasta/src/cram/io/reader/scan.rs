@@ -1,5 +1,7 @@
 //! Borrowed slice scans and ordered whole-file folds.
 
+mod selected;
+
 use std::{
     io::{self, Read},
     num::NonZeroUsize,
@@ -59,24 +61,38 @@ impl<'h> Decoder<'h> {
         f(&records)
     }
 
-    pub(super) fn visit_records<F, E>(&self, container: &Container, mut f: F) -> Result<bool, E>
+    pub(super) fn visit_records<F, E>(&self, container: &Container, f: F) -> Result<bool, E>
     where
         F: FnMut(&Record<'_>) -> Result<bool, E>,
         E: From<io::Error>,
     {
         let compression = container.compression_header()?;
         let selection = self.selection(&compression);
+        self.visit_slices(&compression, &selection, container.slices(), f)
+    }
+
+    pub(super) fn visit_slices<'a, F, E>(
+        &self,
+        compression: &CompressionHeader,
+        selection: &Selection,
+        slices: impl Iterator<Item = io::Result<Slice<'a>>>,
+        mut f: F,
+    ) -> Result<bool, E>
+    where
+        F: FnMut(&Record<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
         let narrow = (Fields::FLAGS | Fields::MAPPING_QUALITY).contains(self.fields);
-        for slice in container.slices() {
+        for slice in slices {
             let slice = slice?;
-            let (core, external) = slice.blocks_for(&selection)?;
+            let (core, external) = slice.blocks_for(selection)?;
             if narrow
                 && let Some(more) = slice.visit_flags(
                     self.header,
-                    &compression,
+                    compression,
                     &core,
                     &external,
-                    &selection,
+                    selection,
                     &mut f,
                 )?
             {
@@ -88,10 +104,10 @@ impl<'h> Decoder<'h> {
             let records = slice.records_for(
                 self.repository.clone(),
                 self.header,
-                &compression,
+                compression,
                 &core,
                 &external,
-                &selection,
+                selection,
             )?;
             for record in &records {
                 if !f(record)? {
@@ -174,6 +190,8 @@ impl<R: Read + Send> Reader<R> {
     ///
     /// Respects [`Self::set_required_fields`], [`Self::set_required_tags`] and
     /// [`Self::set_md_nm`]. See [`Self::fold_queries`] for indexed regions.
+    /// On seekable input [`Self::fold_selected_records`] can also skip reading
+    /// unneeded external blocks if you do not need their checksum verification.
     ///
     /// # Errors
     ///
@@ -222,59 +240,118 @@ impl<R: Read + Send> Reader<R> {
         E: From<io::Error>,
     {
         let decoder = Decoder::new(self, header);
-        // Keep up to two compressed buffers to reuse between containers.
-        // The result still holds its permit until it is merged in order.
-        // Never wait on the reader, which may have already stopped.
-        const MAX_SPARE: usize = 16 << 20;
-        let (recycle, spares) = crossbeam_channel::bounded::<Vec<u8>>(2);
-        ordered::run(
+        fold_batches(
+            &decoder,
             workers,
             self.fold_read_ahead,
-            |permits, tx| {
-                for id in 0.. {
-                    if permits.recv().is_err() {
-                        break;
-                    }
-                    let mut container = Container {
-                        src: spares.try_recv().unwrap_or_default(),
-                        ..Container::default()
-                    };
-                    let n = self.read_container(&mut container).map_err(|e| {
-                        (
-                            id,
-                            io::Error::new(e.kind(), format!("reading CRAM containers: {e}")),
-                        )
-                    })?;
-                    if n == 0 || tx.send((id, container)).is_err() {
-                        break;
-                    }
-                }
-                Ok(())
+            |src| {
+                let mut batch = Container {
+                    src,
+                    ..Default::default()
+                };
+                Ok((self.read_container(&mut batch)? != 0).then_some(batch))
             },
-            |_: &mut (), id, container| {
-                let mut acc = T::default();
-                // Keep the caller's error intact. Only decoding errors need
-                // container context.
-                let mut failure = None;
-                decoder
-                    .visit_records(&container, |record| {
-                        if let Err(e) = fold(&mut acc, record) {
-                            failure = Some(e);
-                            return Ok(false);
-                        }
-                        Ok::<_, io::Error>(true)
-                    })
-                    .map_err(|e| {
-                        io::Error::new(e.kind(), format!("decoding CRAM container {id}: {e}"))
-                    })?;
-                if container.src.capacity() <= MAX_SPARE {
-                    let _ = recycle.try_send(container.src);
-                }
-                failure.map_or(Ok(acc), Err)
-            },
+            fold,
             merge,
         )
     }
+}
+
+// Both paths return their staging vector to the reader only after every
+// reference held by the callback has expired.
+pub(super) trait Batch: Send {
+    fn visit(
+        self,
+        decoder: &Decoder<'_>,
+        f: impl FnMut(&Record<'_>) -> io::Result<bool>,
+    ) -> io::Result<Vec<u8>>;
+}
+
+impl Batch for Container {
+    fn visit(
+        self,
+        decoder: &Decoder<'_>,
+        f: impl FnMut(&Record<'_>) -> io::Result<bool>,
+    ) -> io::Result<Vec<u8>> {
+        decoder.visit_records(&self, f)?;
+        Ok(self.src)
+    }
+}
+
+const MAX_SPARE: usize = 16 << 20;
+
+fn fold_batch<T: Default>(
+    decoder: &Decoder<'_>,
+    id: u64,
+    batch: impl Batch,
+    fold: &impl Fn(&mut T, &Record<'_>) -> io::Result<()>,
+) -> io::Result<(T, Vec<u8>)> {
+    let mut acc = T::default();
+    // Leave callback errors intact. Only decoding errors need container context.
+    let mut failure = None;
+    let src = batch
+        .visit(decoder, |record| {
+            if let Err(e) = fold(&mut acc, record) {
+                failure = Some(e);
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .map_err(|e| io::Error::new(e.kind(), format!("decoding CRAM container {id}: {e}")))?;
+    failure.map_or(Ok((acc, src)), Err)
+}
+
+fn fold_batches<T, C, F, M, E>(
+    decoder: &Decoder<'_>,
+    workers: NonZeroUsize,
+    read_ahead: Option<usize>,
+    mut read: impl FnMut(Vec<u8>) -> io::Result<Option<C>> + Send,
+    fold: F,
+    merge: M,
+) -> Result<(), E>
+where
+    C: Batch,
+    T: Default + Send,
+    F: Fn(&mut T, &Record<'_>) -> io::Result<()> + Sync,
+    M: FnMut(T) -> Result<(), E>,
+    E: From<io::Error>,
+{
+    // Keep up to two compressed buffers to reuse between containers.
+    // The result still holds its permit until it is merged in order.
+    // Never wait on the reader, which may have already stopped.
+    let (recycle, spares) = crossbeam_channel::bounded::<Vec<u8>>(2);
+    ordered::run(
+        workers,
+        read_ahead,
+        |permits, tx| {
+            for id in 0.. {
+                if permits.recv().is_err() {
+                    break;
+                }
+                let Some(batch) = read(spares.try_recv().unwrap_or_default()).map_err(|e| {
+                    (
+                        id,
+                        io::Error::new(e.kind(), format!("reading CRAM containers: {e}")),
+                    )
+                })?
+                else {
+                    break;
+                };
+                if tx.send((id, batch)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        },
+        |_: &mut (), id, batch| {
+            let (acc, src) = fold_batch(decoder, id, batch, &fold)?;
+            if src.capacity() <= MAX_SPARE {
+                let _ = recycle.try_send(src);
+            }
+            Ok(acc)
+        },
+        merge,
+    )
 }
 
 #[cfg(test)]
