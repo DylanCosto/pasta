@@ -13,6 +13,22 @@ pub trait Values<'a, N> {
         None
     }
 
+    /// Appends the values to `dst`. On an error, `dst` can contain the
+    /// valid prefix, as with [`Self::iter`].
+    fn append_to(&self, dst: &mut Vec<N>) -> io::Result<()>
+    where
+        N: Copy,
+    {
+        if let Some(values) = self.as_slice() {
+            dst.extend_from_slice(values);
+        } else {
+            for result in self.iter() {
+                dst.push(result?);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns an iterator over values.
     fn iter(&self) -> Box<dyn Iterator<Item = io::Result<N>> + '_>;
 }

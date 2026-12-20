@@ -60,10 +60,11 @@ impl<'a> TryFrom<Array<'a>> for crate::sam::alignment::record_buf::data::field::
     fn try_from(array: Array<'a>) -> Result<Self, Self::Error> {
         match array {
             Array::Int8(values) => values.iter().collect::<Result<_, _>>().map(Self::Int8),
-            Array::UInt8(values) => match values.as_slice() {
-                Some(bytes) => Ok(Self::UInt8(bytes.to_vec())),
-                None => values.iter().collect::<Result<_, _>>().map(Self::UInt8),
-            },
+            Array::UInt8(values) => {
+                let mut buf = Vec::new();
+                values.append_to(&mut buf)?;
+                Ok(Self::UInt8(buf))
+            }
             Array::Int16(values) => values.iter().collect::<Result<_, _>>().map(Self::Int16),
             Array::UInt16(values) => values.iter().collect::<Result<_, _>>().map(Self::UInt16),
             Array::Int32(values) => values.iter().collect::<Result<_, _>>().map(Self::Int32),

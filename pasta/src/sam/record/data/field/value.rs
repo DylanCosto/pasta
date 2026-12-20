@@ -2,6 +2,7 @@
 
 mod array;
 pub mod base_modifications;
+pub(crate) mod byte_array;
 mod integer;
 
 pub use self::base_modifications::BaseModifications;

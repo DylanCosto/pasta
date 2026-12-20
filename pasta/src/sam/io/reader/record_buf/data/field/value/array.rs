@@ -5,6 +5,7 @@ pub mod subtype;
 use std::{error, fmt};
 
 use self::subtype::parse_subtype;
+use crate::sam::record::data::field::value::byte_array::try_append_bytes;
 use crate::sam::{
     alignment::record::data::field::value::array::Subtype,
     alignment::record_buf::data::field::value::Array,
@@ -77,6 +78,12 @@ pub(super) fn parse_array(src: &mut &[u8]) -> Result<Array, ParseError> {
         }
         Subtype::UInt8 => {
             let mut values = Vec::new();
+            if let Some(bytes) = src.strip_prefix(b",")
+                && try_append_bytes(bytes, &mut values)
+            {
+                *src = &[];
+                return Ok(Array::UInt8(values));
+            }
 
             while !src.is_empty() {
                 consume_delimiter(src)?;
@@ -159,6 +166,30 @@ pub(super) fn parse_array(src: &mut &[u8]) -> Result<Array, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_long_byte_array() {
+        // Compare with the single-element parser, including the input
+        // left unconsumed when a late element is invalid.
+        let prefix = b"C,1,22,255,127,5,0,99,000,009,080,254,28,7,240";
+        let prefix_values = [1, 22, 255, 127, 5, 0, 99, 0, 9, 80, 254, 28, 7, 240];
+        for tail in [
+            "", ",0", ",255", ",+42", ",00001", ",256", ",", ",-1", ",42x", ",0,",
+        ] {
+            let one = format!("C{tail}");
+            let mut rest = one.as_bytes();
+            let expected = parse_array(&mut rest).map(|array| {
+                let Array::UInt8(values) = array else {
+                    unreachable!()
+                };
+                Array::UInt8([&prefix_values[..], &values].concat())
+            });
+            let input = [prefix.as_slice(), tail.as_bytes()].concat();
+            let mut src = input.as_slice();
+            assert_eq!(parse_array(&mut src), expected, "{tail:?}");
+            assert_eq!(src, rest, "{tail:?}");
+        }
+    }
 
     #[test]
     fn test_parse_array() {

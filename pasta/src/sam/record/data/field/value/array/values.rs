@@ -2,6 +2,8 @@ use std::{io, iter, marker::PhantomData};
 
 use lexical_core::FromLexical;
 
+use super::super::byte_array::try_append_bytes;
+
 const DELIMITER: u8 = b',';
 
 #[derive(Debug, PartialEq)]
@@ -25,7 +27,7 @@ where
         if self.src.is_empty() {
             0
         } else {
-            self.src.iter().filter(|&&b| b == DELIMITER).count() + 1
+            memchr::memchr_iter(DELIMITER, self.src).count() + 1
         }
     }
 
@@ -53,6 +55,30 @@ where
     }
 }
 
+// The encoded form is still lazy when callers only inspect a tag.
+pub(super) struct Bytes<'a>(pub(super) Values<'a, u8>);
+
+impl<'a> crate::sam::alignment::record::data::field::value::array::Values<'a, u8> for Bytes<'a> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn iter(&self) -> Box<dyn Iterator<Item = io::Result<u8>> + '_> {
+        self.0.iter()
+    }
+
+    fn append_to(&self, dst: &mut Vec<u8>) -> io::Result<()> {
+        if try_append_bytes(self.0.src, dst) {
+            return Ok(());
+        }
+
+        for result in self.0.iter() {
+            dst.push(result?);
+        }
+        Ok(())
+    }
+}
+
 fn delimiter(b: &u8) -> bool {
     *b == DELIMITER
 }
@@ -73,6 +99,60 @@ mod tests {
         assert_eq!(Values::<'_, u8>::new(b"").len(), 0);
         assert_eq!(Values::<'_, u8>::new(b"0").len(), 1);
         assert_eq!(Values::<'_, u8>::new(b"0,0").len(), 2);
+    }
+
+    #[test]
+    fn test_append_bytes_matches_iter() {
+        use crate::sam::alignment::record::data::field::value::array::Values as _;
+
+        fn check(src: &[u8]) {
+            let values = Bytes(Values::new(src));
+            let mut expected = vec![71, 81];
+            let mut actual = expected.clone();
+
+            let want = values.iter().try_for_each(|v| v.map(|n| expected.push(n)));
+            let got = values.append_to(&mut actual);
+            assert_eq!(actual, expected);
+            assert_eq!(
+                got.map_err(|e| format!("{e:?}")),
+                want.map_err(|e| format!("{e:?}"))
+            );
+        }
+
+        // Include adjacent one-, two-, and three-digit values in both orders.
+        use std::fmt::Write;
+        let mut list = String::new();
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                write!(list, "{a},{b},").unwrap();
+            }
+        }
+        list.pop();
+        check(list.as_bytes());
+
+        let input = b"1,22,255,127,5,0,99,000,009,080,254,28,7,240";
+        for i in 0..=input.len() {
+            check(&input[..i]);
+        }
+        for b in 0..=u8::MAX {
+            for i in [0, 3, 4, 6, 7, 8, input.len() - 1] {
+                let mut bytes = *input;
+                bytes[i] = b;
+                check(&bytes);
+            }
+        }
+        for s in [
+            "+42",
+            "-1",
+            "000000000000000008",
+            "256",
+            "999",
+            "2x",
+            "",
+            "0,",
+        ] {
+            check(&[input.as_slice(), b",", s.as_bytes()].concat());
+        }
     }
 
     #[test]
