@@ -51,6 +51,17 @@ def smoke(d, cli, bench, hts_read=None, hts_gt=None):
         records, accepted, _ = subprocess.check_output([probe, op, src], cwd=d).split()
         if (int(records), int(accepted)) != (2048, expected):
             raise RuntimeError(f"unexpected counts in {src}")
+    # One common API must produce the same ordered result across formats.
+    reductions = set()
+    for op, path in [("unified-flags", "t.sam"), ("unified-records", "t.sam"),
+                     ("unified-flags", "t.bam"), ("unified-decode", "t.bam"),
+                     ("unified-flags", "t.cram"), ("unified-records", "t.cram")]:
+        args = [probe, op, path, "4"]
+        if path == "t.cram" and op == "unified-records":
+            args.append("t.fa")
+        reductions.add(subprocess.check_output(args, cwd=d))
+    if len(reductions) != 1:
+        raise RuntimeError("alignment scans disagree")
     arrays = set()
     for op in ("array", "array-iter", "noodles-array", "cram-array", "cram-array-iter",
                "cram-array-owned", "cram-array-select", "cram-array-index"):
@@ -80,7 +91,7 @@ def smoke(d, cli, bench, hts_read=None, hts_gt=None):
         if hts_gt:
             args.extend(["--hts-gt", hts_gt])
         if src == "t.bcf":
-            args.extend(["--bam", "t.bam", "--bai", "t.bam.bai", "--regions", "t:1-70", "t:60-100",
+            args.extend(["--sam", "t.sam", "--bam", "t.bam", "--bai", "t.bam.bai", "--regions", "t:1-70", "t:60-100",
                          "--cram", "t.cram", "--crai", "t.cram.crai",
                          "--reference", "t.fa", "--pipe"])
         subprocess.run(args, check=True, cwd=d)

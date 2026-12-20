@@ -29,6 +29,7 @@ def arguments():
     p.add_argument("--csv", type=Path, required=True)
     p.add_argument("--evict", action="store_true", help="advise eviction of the input before runs")
     p.add_argument("--pipe", action="store_true", help="also stream the alignment inputs on stdin")
+    p.add_argument("--sam", type=Path, help="plain uncompressed SAM with normalized placement fields")
     p.add_argument("--bam", type=Path)
     p.add_argument("--bai", type=Path, help="run partitioned BAM scans and optional --regions queries")
     p.add_argument("--regions", nargs="+", help="regions in an indexed BAM")
@@ -39,13 +40,13 @@ def arguments():
     p.add_argument("--gt", action="store_true", help="all records have GT")
     p.add_argument("--filter", metavar="EXPR", help="view -f PASS -i EXPR")
     a = p.parse_args()
-    if not any([a.bam, a.cram, a.variants]):
-        p.error("supply a BAM, CRAM, VCF or BCF")
+    if not any([a.sam, a.bam, a.cram, a.variants]):
+        p.error("supply a SAM, BAM, CRAM, VCF or BCF")
     if a.rounds < 0 or any(n < 0 for n in a.workers):
         p.error("rounds and worker counts must be nonnegative")
     if len(a.workers) != len(set(a.workers)):
         p.error("worker counts must be distinct")
-    if a.pipe and not (a.bam or a.cram):
+    if a.pipe and not (a.sam or a.bam or a.cram):
         p.error("--pipe needs an alignment input")
     if a.hts_gt and not a.gt:
         p.error("--hts-gt needs --gt")
@@ -106,9 +107,13 @@ def cases(suite, a):
                         "decode-fold": "decode", "decode-shared": "decode",
                         "decode-selected": "decode",
                         "first-deferred": "first"}
+            if name == "sam-flags":
+                fallback[op] = "sam-read"
             old = fallback.get(op, op) if a.legacy else op
             before_args = simple_args if a.legacy else args
             commands["before"] = [a.before / probe, old, *before_args]
+        if a.hts_read and name == "sam-flags":
+            commands["htslib"] = [a.hts_read, "scan", *args]
         if a.hts_gt and op in {"gt", "gt-fold", "ac"}:
             commands["htslib"] = [a.hts_gt, path, "ac" if op == "ac" else "gt", str(n)]
         if a.hts_read and op in {
@@ -136,6 +141,12 @@ def cases(suite, a):
         suite.case(f"{name}-{n}", commands, path, pipe=pipe)
 
     for n in a.workers:
+        if a.sam:
+            if n:
+                api("sam-flags", a.sam, n, "unified-flags",
+                    compare=["unified-records", "sam-prefix", "sam-read", "noodles-sam"])
+            else:
+                api("sam-flags", a.sam, n, "sam-prefix", compare=["sam-read", "noodles-sam"])
         if a.cram:
             api("cram-flags", a.cram, n, "cram-scan", compare=["cram-owned"])
             api("cram-array", a.cram, n, "cram-array", compare=["cram-array-iter", "cram-array-owned"])
@@ -187,7 +198,7 @@ def cases(suite, a):
                     api("gt-fold", a.variants, n, "gt-fold", compare=["gt"])
         if not a.cli:
             continue
-        for fmt, path in [("bam", a.bam), ("cram", a.cram)]:
+        for fmt, path in [("sam", a.sam), ("bam", a.bam), ("cram", a.cram)]:
             if path:
                 count = ["-c", "-F", "4", "-q", "30"]
                 cli(fmt + "-count", "ntools", path, n, count)

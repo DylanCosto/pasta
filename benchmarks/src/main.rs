@@ -173,6 +173,41 @@ fn verify_inflate(mut a: impl BufRead, mut b: impl BufRead) -> io::Result<()> {
     }
 }
 
+fn sam_scan(path: &str, mode: &str) -> Result<Check> {
+    let mut check = Check::default();
+    if mode == "noodles-sam" {
+        let mut reader = noodles_sam::io::Reader::new(open(path)?);
+        reader.read_header()?;
+        let mut record = noodles_sam::Record::default();
+        while reader.read_record(&mut record)? != 0 {
+            check.alignment(
+                record.flags()?.bits(),
+                record.mapping_quality().transpose()?.map_or(255, u8::from),
+            );
+        }
+    } else {
+        let mut reader = sam::io::Reader::new(open(path)?);
+        let header = reader.read_header()?;
+        let mut record = sam::Record::default();
+        loop {
+            let size = match mode {
+                #[cfg(feature = "scans")]
+                "sam-prefix" => reader.read_normalized_record_prefix(&header, &mut record)?,
+                "sam-read" => reader.read_normalized_record(&header, &mut record)?,
+                _ => return Err("SAM prefix scans require the scans feature".into()),
+            };
+            if size == 0 {
+                break;
+            }
+            check.alignment(
+                record.flags()?.bits(),
+                record.mapping_quality().transpose()?.map_or(255, u8::from),
+            );
+        }
+    }
+    Ok(check)
+}
+
 fn noodles<R: BufRead>(src: R, mode: &str) -> Result<Check> {
     let mut reader = noodles_bam::io::Reader::from(src);
     let header = reader.read_header()?;
@@ -798,6 +833,7 @@ fn main() -> Result<()> {
     let threads = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
     let workers = NonZeroUsize::new(threads);
     let check = match mode.as_str() {
+        "sam-read" | "sam-prefix" | "noodles-sam" => sam_scan(&path, &mode)?,
         #[cfg(feature = "scans")]
         "unified-flags" | "unified-decode" | "unified-records" => unified_scan(
             &path,

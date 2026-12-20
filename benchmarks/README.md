@@ -82,6 +82,8 @@ python3 benchmarks/run.py --csv benchmarks/results/sites.csv \
 python3 benchmarks/run.py --csv benchmarks/results/select.csv \
     --variants sample.vcf.gz --filter 'FMT/DP>40' --cli target/release \
     --before /path/to/baseline --legacy --gate --rounds 9 --only select
+python3 benchmarks/run.py --csv benchmarks/results/plain-sam.csv \
+    --sam long-reads.sam --workers 0 4 16 --cli target/release --pipe --only sam-flags sam-count sam-pipe
 python3 benchmarks/run.py --csv benchmarks/results/long-reads.csv \
     --bam long-reads.bam --workers 4 16 --only bgzf bam-core bam-scan bam-array bam-decode
 python3 benchmarks/run.py --bench benchmarks/target/release --csv benchmarks/results/indexed.csv \
@@ -130,6 +132,7 @@ python3 benchmarks/smoke.py --hts-read benchmarks/target/hts_read --hts-gt bench
 | `bam-index-core`, `bam-index-decode` | With `--bai` and a positive worker count, split a whole BAM by index offsets. Compare with a streaming fixed-field scan or full decode, including index open time. |
 | `bam-array` | Sum every element of `ML:B:C`. Combine lengths and sums in input order, distinguishing absent and empty arrays. Compare the borrowed bytes with the public array iterators and, when available, HTSlib. Use input with `ML` tags to measure array access. |
 | `bam-decode-selected` | Check FLAG and MAPQ on each borrowed BAM record, fully decode only mapped records with MAPQ at least 30, and compare against decoding all records. Use valid input because skipped variable fields are not decoded. |
+| `sam-flags` | Read FLAG and MAPQ from plain SAM. At zero workers read the first nine fields using `sam-prefix`. With workers use the shared alignment reader and compare its complete records. The `sam-read`, `sam-prefix` and `noodles-sam` controls remain serial. Use canonical reference names and normalized placements so both parsers report identical flags. |
 | `bam-decode-fold` | Fully decode records in ordered batches. Split the worker budget between BGZF (half, rounded down) and decoding. Compare with putting the whole budget on BGZF. Long reads can favor the latter. |
 | `bam-decode-shared` | Repeat the split with idle batch workers also decompressing BGZF. Compare both splits with a full allocation to BGZF. |
 | `cram-array` | Use `Fields::DATA` and `Tags::Only` for `ML:B:C`. Compare borrowed bytes, iterated elements and owned buffers. The optional HTSlib probe requests `SAM_AUX` and disables MD regeneration. |
