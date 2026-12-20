@@ -44,16 +44,12 @@ pub(crate) fn decode_batch(
 pub(crate) fn encode(
     src: &[u8],
     compression_level: CompressionLevel,
-    dst: &mut Vec<u8>,
-) -> io::Result<u32> {
-    dst.resize(zflate::deflate_compress_bound(src.len()), 0);
-    let len = with_compressor(compression_level.to_zflate(), |c| {
+    dst: &mut [u8],
+) -> io::Result<usize> {
+    with_compressor(compression_level.to_zflate(), |c| {
         c.deflate_compress(src, dst)
     })?
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    dst.truncate(len);
-
-    Ok(crc32(src))
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
 pub(crate) fn crc32(src: &[u8]) -> u32 {
@@ -73,8 +69,9 @@ mod tests {
     #[test]
     fn test_decode_must_fill_its_buffer() -> io::Result<()> {
         let data = b"noodles-bgzf ".repeat(100);
-        let mut compressed = Vec::new();
-        encode(&data, CompressionLevel::default(), &mut compressed)?;
+        let mut compressed = vec![0; zflate::deflate_compress_bound(data.len())];
+        let n = encode(&data, CompressionLevel::default(), &mut compressed)?;
+        compressed.truncate(n);
         let mut out = vec![0; data.len() + 1];
         let err = decode(&compressed, &mut out).expect_err("one byte short of the buffer");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -94,10 +91,10 @@ mod tests {
         let data = b"noodles-bgzf ".repeat(1000);
         for level in [0, 1, 5, 6, 12] {
             let level = CompressionLevel::new(level).expect("valid level");
-            let mut compressed = Vec::new();
-            assert_eq!(encode(&data, level, &mut compressed)?, crc32(&data));
+            let mut compressed = vec![0; zflate::deflate_compress_bound(data.len())];
+            let n = encode(&data, level, &mut compressed)?;
             let mut out = vec![0; data.len()];
-            decode(&compressed, &mut out)?;
+            decode(&compressed[..n], &mut out)?;
             assert_eq!(out, data);
         }
         Ok(())

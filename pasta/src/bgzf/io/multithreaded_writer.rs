@@ -19,7 +19,7 @@ use super::{
 };
 
 /// The result of compressing a block, or the panic of the job that compressed it.
-type Buffered = thread::Result<io::Result<FrameParts>>;
+type Buffered = thread::Result<io::Result<EncodedFrame>>;
 type BufferedRx = Receiver<Buffered>;
 type WriteTx = Sender<Message>;
 type WriteRx = Receiver<Message>;
@@ -38,9 +38,9 @@ struct Buffers {
     dst: Vec<u8>,
 }
 
-struct FrameParts {
+struct EncodedFrame {
     buffers: Buffers,
-    crc32: u32,
+    size: usize,
 }
 
 enum State<W> {
@@ -336,7 +336,7 @@ fn spawn_writer<W>(
 where
     W: Write + Send + 'static,
 {
-    use super::writer::{BGZF_EOF, write_frame};
+    use super::writer::BGZF_EOF;
 
     crate::util::threads::spawn(move || {
         let mut writer = start_rx
@@ -362,10 +362,10 @@ where
             let result = buffered_rx
                 .recv()
                 .map_err(|_| io::Error::other("BGZF compression job ended without a result"))?;
-            let FrameParts { mut buffers, crc32 } =
+            let EncodedFrame { mut buffers, size } =
                 result.unwrap_or_else(|p| panic::resume_unwind(p))?;
 
-            write_frame(&mut writer, &buffers.dst, crc32, buffers.src.len())?;
+            writer.write_all(&buffers.dst[..size])?;
             buffers.src.clear();
             let _ = recycle.try_send(buffers);
         }
@@ -379,7 +379,7 @@ where
 pub(crate) struct EncodeJob {
     buffers: Buffers,
     compression_level: CompressionLevel,
-    buffered_tx: worker::Reply<FrameParts>,
+    buffered_tx: worker::Reply<EncodedFrame>,
 }
 
 impl EncodeJob {
@@ -397,10 +397,9 @@ impl EncodeJob {
     }
 }
 
-fn compress(mut buffers: Buffers, compression_level: CompressionLevel) -> io::Result<FrameParts> {
-    use crate::bgzf::deflate;
-    let crc32 = deflate::encode(&buffers.src, compression_level, &mut buffers.dst)?;
-    Ok(FrameParts { buffers, crc32 })
+fn compress(mut buffers: Buffers, compression_level: CompressionLevel) -> io::Result<EncodedFrame> {
+    let size = super::writer::encode_frame(&buffers.src, compression_level, &mut buffers.dst)?;
+    Ok(EncodedFrame { buffers, size })
 }
 
 #[cfg(test)]

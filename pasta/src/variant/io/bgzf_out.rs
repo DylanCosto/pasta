@@ -28,7 +28,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use crate::{
     bgzf::io::{
         worker,
-        writer::{BGZF_EOF, CompressionLevel, write_frame},
+        writer::{BGZF_EOF, CompressionLevel, encode_frame},
     },
     util::threads,
 };
@@ -36,17 +36,11 @@ use crate::{
 /// The uncompressed size of a full block (HTSlib's `BGZF_BLOCK_SIZE`).
 pub const BLOCK_SIZE: usize = 0xff00;
 
-/// Compresses a block into a complete BGZF frame.
-fn compress_frame(
-    data: &[u8],
-    level: CompressionLevel,
-    scratch: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) -> io::Result<()> {
-    let crc = crate::bgzf::deflate::encode(data, level, scratch)?;
-    out.clear();
-    write_frame(out, scratch, crc, data.len())?;
-    Ok(())
+// Compressed blocks keep their workspace for reuse. Raw frames pass
+// through once and never enter the pool.
+struct Frame {
+    bytes: Vec<u8>,
+    size: usize,
 }
 
 struct Job {
@@ -54,24 +48,24 @@ struct Job {
     data: Vec<u8>,
     /// Whether `data` holds complete BGZF frames to pass through as they are.
     raw: bool,
+    frame: Vec<u8>,
 }
 
 struct Done {
     seq: u64,
     /// The frame, or the panic of the worker that compressed it.
-    frame: thread::Result<io::Result<Vec<u8>>>,
+    frame: thread::Result<io::Result<Frame>>,
     data: Vec<u8>,
 }
 
 enum Mode<W: Write + Send + 'static> {
     Single {
         inner: W,
-        scratch: Vec<u8>,
         frame: Vec<u8>,
     },
     Multi {
         jobs: Option<Sender<Job>>,
-        recycled: Receiver<Vec<u8>>,
+        recycled: Receiver<(Vec<u8>, Vec<u8>)>,
         sizes: Receiver<(u64, u64)>,
         workers: Vec<JoinHandle<()>>,
         writer: Option<JoinHandle<Result<W, Failure>>>,
@@ -144,7 +138,6 @@ impl<W: Write + Send + 'static> BlockWriter<W> {
         let mode = match NonZero::new(threads) {
             None => Mode::Single {
                 inner,
-                scratch: Vec::new(),
                 frame: Vec::new(),
             },
             Some(n) => spawn(inner, level, n),
@@ -327,21 +320,18 @@ impl<W: Write + Send + 'static> BlockWriter<W> {
         let seq = self.block_no;
         self.block_no += 1;
         match &mut self.mode {
-            Mode::Single {
-                inner,
-                scratch,
-                frame,
-            } => {
-                compress_frame(&self.block, self.level, scratch, frame)?;
-                inner.write_all(frame).inspect_err(log_block_failure)?;
-                let size = frame.len() as u64;
+            Mode::Single { inner, frame } => {
+                let size = encode_frame(&self.block, self.level, frame)?;
+                inner
+                    .write_all(&frame[..size])
+                    .inspect_err(log_block_failure)?;
                 self.block.clear();
-                push_size(&mut self.addresses, seq, size);
+                push_size(&mut self.addresses, seq, size as u64);
             }
             Mode::Multi { jobs, recycled, .. } => {
-                let next = recycled
+                let (next, frame) = recycled
                     .try_recv()
-                    .unwrap_or_else(|_| Vec::with_capacity(BLOCK_SIZE));
+                    .unwrap_or_else(|_| (Vec::with_capacity(BLOCK_SIZE), Vec::new()));
                 let data = std::mem::replace(&mut self.block, next);
                 self.block.clear();
                 let sent = jobs
@@ -351,6 +341,7 @@ impl<W: Write + Send + 'static> BlockWriter<W> {
                         seq,
                         data,
                         raw: false,
+                        frame,
                     });
                 if sent.is_err() {
                     return Err(self.writer_stopped());
@@ -389,6 +380,7 @@ impl<W: Write + Send + 'static> BlockWriter<W> {
                         seq,
                         data: frames.to_vec(),
                         raw: true,
+                        frame: Vec::new(),
                     });
                 if sent.is_err() {
                     return Err(self.writer_stopped());
@@ -511,7 +503,6 @@ fn spawn<W: Write + Send + 'static>(
 ) -> Mode<W> {
     let single = |inner| Mode::Single {
         inner,
-        scratch: Vec::new(),
         frame: Vec::new(),
     };
     let started = threads::start(threads, |count| {
@@ -522,15 +513,24 @@ fn spawn<W: Write + Send + 'static>(
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
             move || {
-                let mut scratch = Vec::new();
-                while let Ok(Job { seq, data, raw }) = job_rx.recv() {
+                while let Ok(Job {
+                    seq,
+                    data,
+                    raw,
+                    mut frame,
+                }) = job_rx.recv()
+                {
                     let (frame, data) = if raw {
-                        (Ok(Ok(data)), Vec::new())
+                        let frame = Frame {
+                            size: data.len(),
+                            bytes: data,
+                        };
+                        (Ok(Ok(frame)), Vec::new())
                     } else {
                         let frame = worker::catch(|| {
                             worker::panic_if_marked(&data);
-                            let mut frame = Vec::with_capacity(BLOCK_SIZE / 2);
-                            compress_frame(&data, level, &mut scratch, &mut frame).map(|()| frame)
+                            let size = encode_frame(&data, level, &mut frame)?;
+                            Ok(Frame { bytes: frame, size })
                         });
                         (frame, data)
                     };
@@ -549,7 +549,7 @@ fn spawn<W: Write + Send + 'static>(
     let Ok((threads, workers, job_tx, done_rx)) = started else {
         return single(inner);
     };
-    let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(threads * 8);
+    let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(threads * 8);
     let (size_tx, size_rx) = crossbeam_channel::unbounded::<(u64, u64)>();
     // The first compression or write error, or a panic of a compression job, ends the writer
     // thread. That closes the sizes channel, so the main thread stops waiting for sizes and joins
@@ -575,10 +575,12 @@ fn spawn<W: Write + Send + 'static>(
                 let frame = frame
                     .unwrap_or_else(|p| panic::resume_unwind(p))
                     .map_err(failure)?;
-                inner.write_all(&frame).map_err(failure)?;
-                let _ = size_tx.send((next, frame.len() as u64));
+                inner
+                    .write_all(&frame.bytes[..frame.size])
+                    .map_err(failure)?;
+                let _ = size_tx.send((next, frame.size as u64));
                 if data.capacity() > 0 {
-                    let _ = recycle_tx.try_send(data);
+                    let _ = recycle_tx.try_send((data, frame.bytes));
                 }
                 next += 1;
             }
