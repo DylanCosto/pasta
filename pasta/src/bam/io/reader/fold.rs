@@ -13,6 +13,31 @@ use crate::{bam::RecordRef, util::ordered};
 const TARGET: usize = 512 * 1024;
 const CAPACITY: usize = TARGET + 64 * 1024;
 
+impl<R> Reader<R> {
+    /// Limits batches read ahead of the active workers in [`Self::fold_records`]
+    /// and [`Self::fold_records_shared`].
+    ///
+    /// Pass `Some(n)` for at most `n` extra batches in total, including
+    /// completed results waiting for earlier batches to merge. `Some(0)`
+    /// allows one batch per worker. `None` restores the default limit of
+    /// four batches per worker, also the maximum. A batch includes the
+    /// complete record crossing its size target, even a very large one.
+    /// This setting leaves the underlying BGZF buffers unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pasta::bam;
+    ///
+    /// let mut reader = bam::io::Reader::from(std::io::empty());
+    /// // With four batch workers, keep at most six batches in flight.
+    /// reader.set_fold_read_ahead(Some(2));
+    /// ```
+    pub fn set_fold_read_ahead(&mut self, extra: Option<usize>) {
+        self.fold_read_ahead = extra;
+    }
+}
+
 impl<R: BufRead + Send> Reader<R> {
     /// Processes batches of borrowed records in parallel, merging results in file order.
     ///
@@ -80,7 +105,7 @@ impl<R: BufRead + Send> Reader<R> {
         let (recycle, free) = crossbeam_channel::unbounded::<Vec<u8>>();
         ordered::run_with_jobs(
             workers,
-            None,
+            self.fold_read_ahead,
             ready,
             |permits, tx| {
                 for id in 0.. {
@@ -139,6 +164,31 @@ impl<R: io::Read + Send + 'static> Reader<crate::bgzf::io::MultithreadedReader<R
     ///
     /// Returns the first read, fold or merge error in file order, with the
     /// same read-ahead and partial-batch behavior as [`Self::fold_records`].
+    ///
+    /// # Examples
+    ///
+    /// Use four BGZF workers and four batch workers to format SAM lines.
+    /// Only the calling thread writes to stdout.
+    ///
+    /// ```no_run
+    /// use std::{fs::File, io::{self, BufReader, Write}, num::NonZeroUsize};
+    /// use pasta::{bam, bgzf};
+    ///
+    /// let workers = NonZeroUsize::new(4).unwrap();
+    /// let file = BufReader::with_capacity(256 * 1024, File::open("reads.bam")?);
+    /// let blocks = bgzf::io::MultithreadedReader::try_with_worker_count(workers, file)?;
+    /// let mut reader = bam::io::Reader::from(blocks);
+    /// let header = reader.read_header()?;
+    /// reader.set_fold_read_ahead(Some(2));
+    /// let mut out = io::BufWriter::new(io::stdout().lock());
+    /// reader.fold_records_shared(
+    ///     workers,
+    ///     |text: &mut Vec<u8>, record| record.append_sam_record(&header, text),
+    ///     |text| out.write_all(&text),
+    /// )?;
+    /// out.flush()?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
     pub fn fold_records_shared<T, F, M, E>(
         &mut self,
         workers: NonZeroUsize,
@@ -170,6 +220,46 @@ mod tests {
         }
         out.extend_from_slice(&(record.len() as u32).to_le_bytes());
         out.extend_from_slice(&record);
+    }
+
+    #[test]
+    fn read_ahead_includes_waiting_bam_results() -> io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let workers = NonZeroUsize::new(2).unwrap();
+        let mut src = Vec::new();
+        for i in 0..16 {
+            // Exactly one record per batch.
+            append(&mut src, i, TARGET);
+        }
+
+        let mut reader = Reader::from(src.as_slice());
+        for extra in [Some(0), Some(1), Some(usize::MAX), None] {
+            *reader.get_mut() = src.as_slice();
+            reader.set_fold_read_ahead(extra);
+            let bound = workers
+                .get()
+                .saturating_add(extra.unwrap_or(usize::MAX))
+                .min(workers.get() * ordered::IN_FLIGHT_PER_WORKER);
+            let started = AtomicUsize::new(0);
+            let mut merged = 0;
+            reader.fold_records(
+                workers,
+                |q: &mut u8, record| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    *q = record.mapping_quality().map_or(255, u8::from);
+                    Ok(())
+                },
+                |q| {
+                    assert_eq!(usize::from(q), merged);
+                    assert!(started.load(Ordering::SeqCst) - merged <= bound);
+                    merged += 1;
+                    Ok::<_, io::Error>(())
+                },
+            )?;
+            assert_eq!(merged, 16);
+        }
+        Ok(())
     }
 
     #[test]
@@ -306,6 +396,7 @@ mod tests {
                     bgzf::io::MultithreadedReader::try_with_worker_count(workers, input)?
                 };
                 let mut reader = Reader::from(inner);
+                reader.set_fold_read_ahead(prefix.map(|_| 0));
                 if prefix == Some(0) {
                     // Materialize the deferred pool without consuming a byte.
                     assert!(!reader.get_mut().fill_buf()?.is_empty());

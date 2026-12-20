@@ -87,6 +87,7 @@ use crate::bam::{Record, RecordRef};
 pub struct Reader<R> {
     inner: R,
     buf: Vec<u8>,
+    fold_read_ahead: Option<usize>,
 }
 
 impl<R> Reader<R> {
@@ -556,6 +557,7 @@ impl<R> From<R> for Reader<R> {
         Self {
             inner,
             buf: Vec::new(),
+            fold_read_ahead: None,
         }
     }
 }

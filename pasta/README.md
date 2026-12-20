@@ -118,6 +118,10 @@ With `bgzf::io::MultithreadedReader`, try `fold_records_shared` to let
 idle batch workers decompress queued blocks. For a four-worker budget,
 two workers in the reader plus two in the fold can process batches and
 help with decompression. The fold still copies records into batches.
+Both BAM folds support `reader.set_fold_read_ahead(Some(2))` to allow
+just two batches beyond the active workers. This can reduce memory use
+when each batch produces a large buffer of SAM text. A single long record
+always fits in its batch, which can grow beyond the usual size.
 
 The `bam-indexed` example looks for `.bam.bai` and then `.bam.csi`.
 With either index, `bam::io::fold_indexed_chunks`
