@@ -44,7 +44,14 @@ where
     M: FnMut(T) -> Result<(), E>,
     E: From<io::Error>,
 {
-    run_with_jobs(workers, read_ahead, None, send, decode, merge)
+    run_with_jobs(
+        workers,
+        read_ahead,
+        None::<&threads::ReadyJobs>,
+        send,
+        decode,
+        merge,
+    )
 }
 
 /// As `run`, with a queue of independent decompression jobs available
@@ -52,7 +59,7 @@ where
 pub(crate) fn run_with_jobs<State, Task, T, S, D, M, E>(
     workers: NonZeroUsize,
     read_ahead: Option<usize>,
-    jobs: Option<&threads::ReadyJobs>,
+    jobs: Option<&threads::ReadyJobs<impl threads::Job>>,
     send: S,
     decode: D,
     mut merge: M,

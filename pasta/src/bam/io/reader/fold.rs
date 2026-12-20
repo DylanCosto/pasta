@@ -65,7 +65,7 @@ impl<R: BufRead + Send> Reader<R> {
     fn fold_records_inner<T, F, M, E>(
         &mut self,
         workers: NonZeroUsize,
-        ready: Option<&crate::util::threads::ReadyJobs>,
+        ready: Option<&crate::bgzf::io::worker::ReadyJobs>,
         fold: F,
         mut merge: M,
     ) -> Result<(), E>

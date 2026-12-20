@@ -106,7 +106,7 @@ impl Builder {
         let pool = if let Some(pool) = self.pool {
             pool.0
         } else {
-            match threads::pool(self.worker_count) {
+            match super::worker::pool(self.worker_count) {
                 Ok(pool) => pool,
                 Err(e) => return Err(threads::StartError::new(e, writer)),
             }
@@ -136,6 +136,11 @@ impl Builder {
             state: State::Running {
                 pool,
                 spares,
+                // One more than the queue for the block being written.
+                slots: (0..=capacity)
+                    .map(|_| crossbeam_channel::bounded(1))
+                    .collect(),
+                next: 0,
                 writer_handle,
                 write_tx,
                 flushed_rx,

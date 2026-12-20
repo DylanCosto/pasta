@@ -9,7 +9,11 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 
-use super::{Block, reader::frame::block_initialize, worker};
+use super::{
+    Block,
+    reader::frame::block_initialize,
+    worker::{self, Reply},
+};
 use crate::{
     bgzf::{VirtualPosition, gzi},
     util::threads,
@@ -47,11 +51,11 @@ fn buffer_count(worker_count: usize, max_batch: usize) -> usize {
 
 enum State<R> {
     // A deferred reader has no pool until its serial prefix is exhausted.
-    Paused((R, Option<threads::Pool>)),
+    Paused((R, Option<worker::Pool>)),
     Running {
-        reader_handle: JoinHandle<(R, threads::Pool)>,
+        reader_handle: JoinHandle<(R, worker::Pool)>,
         read_rx: ReadRx,
-        ready: threads::ReadyJobs,
+        ready: worker::ReadyJobs,
         recycle_tx: RecycleTx,
         /// The buffers the reader thread has not taken, drained on pausing so that it reads no
         /// further than it has.
@@ -61,7 +65,7 @@ enum State<R> {
 }
 
 #[derive(Debug, Default)]
-struct Buffer {
+pub(crate) struct Buffer {
     buf: Vec<u8>,
     block: Block,
 }
@@ -115,7 +119,7 @@ pub struct MultithreadedReader<R> {
 impl<R> MultithreadedReader<R> {
     // Available before the first read for an eager pool. A deferred
     // reader can lend jobs only once its worker pool has started.
-    pub(crate) fn ready_jobs(&mut self, helpers: NonZero<usize>) -> Option<threads::ReadyJobs> {
+    pub(crate) fn ready_jobs(&mut self, helpers: NonZero<usize>) -> Option<worker::ReadyJobs> {
         match &self.state {
             State::Running { ready, .. } => Some(ready.clone()),
             State::Paused((_, Some(pool))) => {
@@ -287,7 +291,7 @@ where
         worker_count: NonZero<usize>,
         inner: R,
     ) -> Result<Self, threads::StartError<R>> {
-        let pool = match threads::pool(worker_count) {
+        let pool = match worker::pool(worker_count) {
             Ok(pool) => pool,
             Err(e) => return Err(threads::StartError::new(e, inner)),
         };
@@ -346,7 +350,7 @@ where
     fn paused(
         inner: R,
         worker_count: NonZero<usize>,
-        pool: Option<threads::Pool>,
+        pool: Option<worker::Pool>,
         initial_blocks: usize,
     ) -> Self {
         Self {
@@ -410,7 +414,7 @@ where
 
         let pool = match pool {
             Some(pool) => pool,
-            None => match threads::pool(self.worker_count) {
+            None => match worker::pool(self.worker_count) {
                 Ok(pool) => {
                     self.worker_count =
                         NonZero::new(pool.current_num_threads()).unwrap_or(self.worker_count);
@@ -770,7 +774,7 @@ where
 /// # Panics
 ///
 /// Re-raises the panic of the job that decompressed the block or of the reader thread.
-fn recv_buffer(read_rx: &ReadRx, ready: &threads::ReadyJobs) -> io::Result<Option<Buffer>> {
+fn recv_buffer(read_rx: &ReadRx, ready: &worker::ReadyJobs) -> io::Result<Option<Buffer>> {
     let Ok(buffered_rx) = read_rx.recv() else {
         return Ok(None);
     };
@@ -822,26 +826,29 @@ fn read_ahead_error(read_ahead: VecDeque<Buffered>) -> Option<io::Error> {
     err
 }
 
-/// If a job drops a frame before returning its result, report the
-/// failure in its slot. The reader may still hold a sender for reuse.
-struct Reply(Option<Sender<Buffered>>);
+/// A frame read, and the channel for its block (or its error, or the panic of its job).
+type Work = (Buffer, Reply<Buffer>);
 
-impl Reply {
-    fn send(mut self, result: Buffered) {
-        let _ = self.0.take().unwrap().send(result);
-    }
+pub(crate) enum DecodeJob {
+    One(Work),
+    Batch(Receiver<Work>, usize),
 }
 
-impl Drop for Reply {
-    fn drop(&mut self) {
-        if let Some(tx) = self.0.take() {
-            let _ = tx.send(Ok(Err(job_ended_error())));
+impl DecodeJob {
+    pub(super) fn run(self) {
+        match self {
+            Self::One((mut buffer, reply)) => {
+                let result = worker::catch(|| {
+                    super::reader::frame::parse_block(&buffer.buf, &mut buffer.block)?;
+                    worker::panic_if_marked(buffer.block.data().as_ref());
+                    Ok(buffer)
+                });
+                reply.send(result);
+            }
+            Self::Batch(work, count) => decode_queued(&work, count),
         }
     }
 }
-
-/// A frame read, and the channel for its block (or its error, or the panic of its job).
-type Work = (Buffer, Reply);
 
 /// Starts the thread that reads frames and hands them to the pool, once it is sent the reader and
 /// the pool on `start_rx`. Every frame goes to a queue as soon as it is read, and a job is
@@ -849,11 +856,11 @@ type Work = (Buffer, Reply);
 /// together. Frames are thus decoded in batches only while the workers are behind, and a frame
 /// never waits for the next to be read (from a pipe, say).
 fn spawn_reader<R>(
-    start_rx: Receiver<(R, threads::Pool)>,
+    start_rx: Receiver<(R, worker::Pool)>,
     read_tx: ReadTx,
     recycle_rx: RecycleRx,
     max_batch: usize,
-) -> io::Result<JoinHandle<(R, threads::Pool)>>
+) -> io::Result<JoinHandle<(R, worker::Pool)>>
 where
     R: Read + Send + 'static,
 {
@@ -895,25 +902,20 @@ where
                 break;
             }
 
-            let buffered_tx = Reply(Some(tx.clone()));
+            let buffered_tx = Reply::new(tx);
             if max_batch == 1 {
                 // No other job can help with this frame. Pass it to the
                 // worker directly, avoiding a second queue and batch vectors.
-                pool.spawn(move || {
-                    let result = worker::catch(|| {
-                        super::reader::frame::parse_block(&buffer.buf, &mut buffer.block)?;
-                        worker::panic_if_marked(buffer.block.data().as_ref());
-                        Ok(buffer)
-                    });
-                    buffered_tx.send(result);
-                });
+                pool.submit(worker::Job::Read(DecodeJob::One((buffer, buffered_tx))));
             } else {
                 work_tx
                     .send((buffer, buffered_tx))
                     .expect("the queue's receiver lives on this thread");
                 // A job running before this one may take the frame into its batch.
-                let work_rx = work_rx.clone();
-                pool.spawn(move || decode_queued(&work_rx, max_batch));
+                pool.submit(worker::Job::Read(DecodeJob::Batch(
+                    work_rx.clone(),
+                    max_batch,
+                )));
             }
 
             if read_tx.send(rx.clone()).is_err() {
@@ -1468,10 +1470,10 @@ mod tests {
     #[test]
     fn missing_reply_reports_an_error_even_when_the_channel_is_reused() {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        drop(Reply(Some(tx.clone())));
+        drop(Reply::<Buffer>::new(&tx));
         let e = rx.try_recv().unwrap().unwrap().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Other);
-        Reply(Some(tx)).send(Ok(Ok(Buffer::default())));
+        Reply::new(&tx).send(Ok(Ok(Buffer::default())));
         assert!(matches!(rx.try_recv(), Ok(Ok(Ok(_)))));
         assert!(rx.try_recv().is_err());
     }

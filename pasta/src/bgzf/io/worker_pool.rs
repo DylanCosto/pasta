@@ -1,6 +1,6 @@
 use std::{io, num::NonZeroUsize};
 
-use crate::util::threads;
+use super::worker;
 
 /// A reusable pool of BGZF workers for multiple readers and writers.
 ///
@@ -25,8 +25,15 @@ use crate::util::threads;
 /// writer.finish()?;
 /// # Ok::<(), io::Error>(())
 /// ```
-#[derive(Debug)]
-pub struct WorkerPool(pub(super) threads::Pool);
+pub struct WorkerPool(pub(super) worker::Pool);
+
+impl std::fmt::Debug for WorkerPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerPool")
+            .field("worker_count", &self.worker_count())
+            .finish()
+    }
+}
 
 impl WorkerPool {
     /// Starts up to `workers` background worker threads.
@@ -35,7 +42,7 @@ impl WorkerPool {
     ///
     /// Returns an error if no threads could be started.
     pub fn new(workers: NonZeroUsize) -> io::Result<Self> {
-        threads::pool(workers).map(Self)
+        worker::pool(workers).map(Self)
     }
 
     /// Returns the number of workers that started.

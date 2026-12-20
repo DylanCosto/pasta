@@ -19,7 +19,8 @@ use super::{
 };
 
 /// The result of compressing a block, or the panic of the job that compressed it.
-type BufferedRx = Receiver<thread::Result<io::Result<FrameParts>>>;
+type Buffered = thread::Result<io::Result<FrameParts>>;
+type BufferedRx = Receiver<Buffered>;
 type WriteTx = Sender<Message>;
 type WriteRx = Receiver<Message>;
 
@@ -46,8 +47,10 @@ enum State<W> {
     Running {
         writer_handle: JoinHandle<io::Result<W>>,
         write_tx: WriteTx,
-        pool: crate::util::threads::Pool,
+        pool: worker::Pool,
         spares: Receiver<Buffers>,
+        slots: Box<[(Sender<Buffered>, BufferedRx)]>,
+        next: usize,
         /// Acknowledges each [`Message::Flush`]; disconnected once the writer thread ends.
         flushed_rx: Receiver<()>,
     },
@@ -218,13 +221,15 @@ where
             write_tx,
             pool,
             spares,
+            slots,
+            next,
             ..
-        } = &self.state
+        } = &mut self.state
         else {
             return Err(self.done_error());
         };
 
-        let (buffered_tx, buffered_rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = &slots[*next];
 
         // The queue is full when compression or output falls behind.
         // A queued job only needs its private one-slot result channel.
@@ -232,9 +237,15 @@ where
             pool.try_run();
         }
 
-        if write_tx.send(Message::Block(buffered_rx)).is_err() {
+        if write_tx.send(Message::Block(rx.clone())).is_err() {
             return self.finish_inner().map(|_| ());
         }
+
+        // At most one frame is on the writer thread and the rest
+        // are in its bounded queue. A successful enqueue means the
+        // writer has consumed the previous result using this slot.
+        let buffered_tx = worker::Reply::new(tx);
+        *next = (*next + 1) % slots.len();
 
         // Only completed writes return buffers. Never wait to reuse
         // them, even if the output thread has stopped.
@@ -242,13 +253,11 @@ where
         let buffers = mem::replace(&mut self.buffers, spare);
         let compression_level = self.compression_level;
 
-        pool.spawn(move || {
-            let result = worker::catch(|| {
-                worker::panic_if_marked(&buffers.src);
-                compress(buffers, compression_level)
-            });
-            buffered_tx.send(result).ok();
-        });
+        pool.submit(worker::Job::Write(EncodeJob {
+            buffers,
+            compression_level,
+            buffered_tx,
+        }));
 
         Ok(())
     }
@@ -321,7 +330,7 @@ fn spawn_writer<W>(
     start_rx: Receiver<W>,
     write_rx: WriteRx,
     flushed_tx: Sender<()>,
-    ready: crate::util::threads::ReadyJobs,
+    ready: worker::ReadyJobs,
     recycle: Sender<Buffers>,
 ) -> io::Result<JoinHandle<io::Result<W>>>
 where
@@ -367,6 +376,27 @@ where
     })
 }
 
+pub(crate) struct EncodeJob {
+    buffers: Buffers,
+    compression_level: CompressionLevel,
+    buffered_tx: worker::Reply<FrameParts>,
+}
+
+impl EncodeJob {
+    pub(super) fn run(self) {
+        let Self {
+            buffers,
+            compression_level,
+            buffered_tx,
+        } = self;
+        let result = worker::catch(|| {
+            worker::panic_if_marked(&buffers.src);
+            compress(buffers, compression_level)
+        });
+        buffered_tx.send(result);
+    }
+}
+
 fn compress(mut buffers: Buffers, compression_level: CompressionLevel) -> io::Result<FrameParts> {
     use crate::bgzf::deflate;
     let crc32 = deflate::encode(&buffers.src, compression_level, &mut buffers.dst)?;
@@ -377,6 +407,85 @@ fn compress(mut buffers: Buffers, compression_level: CompressionLevel) -> io::Re
 mod tests {
     use super::*;
     use crate::bgzf::io::worker::{MARKER_PANIC, PANIC_MARKER, assert_panics_with, within_timeout};
+
+    #[test]
+    fn writer_reuses_slots_across_laps_and_flushes() {
+        use std::io::Read;
+
+        for n in [1, 4] {
+            within_timeout(move || {
+                let mut writer =
+                    MultithreadedWriter::with_worker_count(NonZero::new(n).unwrap(), Vec::new());
+                let mut expected = Vec::new();
+                let mut block = vec![0; MAX_BUF_SIZE];
+                for i in 0..64 {
+                    block.fill(i);
+                    writer.write_all(&block).unwrap();
+                    expected.extend_from_slice(&block);
+                    if i % 13 == 0 {
+                        writer.write_all(&[i, 3, 5]).unwrap();
+                        expected.extend_from_slice(&[i, 3, 5]);
+                        writer.flush().unwrap();
+                    }
+                }
+                let encoded = writer.finish().unwrap();
+                let mut actual = Vec::new();
+                crate::bgzf::io::Reader::new(&encoded[..])
+                    .read_to_end(&mut actual)
+                    .unwrap();
+                assert!(actual == expected);
+            });
+        }
+    }
+
+    #[test]
+    fn write_failure_after_reusing_slots_reaches_the_caller() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct Sink(Arc<AtomicBool>);
+
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0.load(Ordering::Acquire) {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        within_timeout(|| {
+            let broken = Arc::new(AtomicBool::new(false));
+            let mut writer = MultithreadedWriter::with_worker_count(
+                NonZero::new(2).unwrap(),
+                Sink(Arc::clone(&broken)),
+            );
+            let block = vec![9; MAX_BUF_SIZE];
+            for _ in 0..32 {
+                writer.write_all(&block).unwrap();
+            }
+            writer.flush().unwrap();
+            broken.store(true, Ordering::Release);
+            writer.write_all(b"last").unwrap();
+            assert!(
+                writer
+                    .flush()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert!(
+                writer
+                    .finish()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            );
+        });
+    }
 
     /// A writer that panics on its first write.
     struct Panicking;

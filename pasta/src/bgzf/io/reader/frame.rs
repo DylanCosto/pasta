@@ -11,11 +11,16 @@ pub(crate) fn read_frame_into<R>(reader: &mut R, buf: &mut Vec<u8>) -> io::Resul
 where
     R: Read,
 {
-    buf.resize(BGZF_HEADER_SIZE, 0);
+    // Recycled buffers already contain initialized bytes. Keep them for
+    // the payload instead of clearing and zero-filling the whole frame.
+    if buf.len() < BGZF_HEADER_SIZE {
+        buf.resize(BGZF_HEADER_SIZE, 0);
+    }
+    let header = &mut buf[..BGZF_HEADER_SIZE];
 
     // The stream may end before a header, but not inside one: a partial header means the input
     // was truncated.
-    match read_header_bytes(reader, buf)? {
+    match read_header_bytes(reader, header)? {
         0 => return Ok(None),
         BGZF_HEADER_SIZE => {}
         _ => {
@@ -26,8 +31,7 @@ where
         }
     }
 
-    // SAFETY: `buf.len() == BGZF_HEADER_SIZE >= mem::size_of::<u16>()`.
-    let bsize = buf.last_chunk().map(|b| u16::from_le_bytes(*b)).unwrap();
+    let bsize = header.last_chunk().map(|b| u16::from_le_bytes(*b)).unwrap();
     let block_size = usize::from(bsize) + 1;
 
     if block_size < MIN_FRAME_SIZE {
