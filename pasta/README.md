@@ -30,6 +30,7 @@ The APIs below are in the source checkout, pending release. Run the
 ```sh
 cargo run --release -p pasta-hts --example scan -- bam sample.bam
 cargo run --release -p pasta-hts --example scan -- cram sample.cram
+cargo run --release -p pasta-hts --example scan -- cram-fold sample.cram 4
 cargo run --release -p pasta-hts --example scan -- sites cohort.vcf.gz
 cargo run --release -p pasta-hts --example scan -- gt cohort.bcf
 cargo run --release -p pasta-hts --example scan -- ac cohort.bcf
@@ -67,12 +68,30 @@ the owned iterator for whole records. To stop early, use `for_each_record_while`
 BAM and variant scans resume at the next record. CRAM resumes at the next
 container, skipping the rest of the one already read.
 
+The `cram` and `cram-fold` examples count mapped records with MAPQ at
+least 30. They need neither a FASTA nor an index. A flags or mapping-quality
+scan uses compact rows for mate resolution when the file layout allows it.
+For small inputs try the serial callback first. For large inputs with many
+containers, try `cram-fold` with several workers.
+
+If each CRAM fold result holds many MiB of output, use
+`reader.set_fold_read_ahead(Some(2))`. Four workers then allow at most
+six unmerged tasks, including completed results waiting for earlier ones.
+A task is a container for `fold_records` and a slice for `fold_queries`.
+`None` restores the default limit of four tasks per worker.
+
 For BAM, set the number of BGZF workers separately from the number of
-`fold_records` workers. Splitting four workers evenly can help with SAM
-formatting or full decoding of short reads. For light predicates or long
-reads where inflation takes most of the time, keep the workers on BGZF
-and use `for_each_record`. Compare `bam-decode` and `bam-decode-fold`
+`fold_records` workers. Start with `for_each_record` and the workers on
+BGZF. Splitting the workers can help if the callback does expensive work
+such as SAM formatting. Copying batches can slow down light predicates
+or a decode dominated by inflation. Compare `bam-decode` and `bam-decode-fold`
 on your own inputs with the [benchmark suite](../benchmarks/README.md).
+
+For a short BAM request, use a serial reader or
+`bgzf::io::MultithreadedReader::with_deferred_start` with a small block
+count. The ordinary multithreaded constructor starts the pool immediately
+and reads the first eight blocks on the caller. The deferred constructor
+can also avoid creating the pool when the request ends early.
 
 For nearby indexed BAM queries, keep one reader open. After a seek, both
 BGZF readers can reuse the current block. To keep more blocks, call

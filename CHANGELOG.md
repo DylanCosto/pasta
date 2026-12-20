@@ -17,6 +17,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - CRAM readers also offer `for_each_slice`, `for_each_slice_while` and
   `fold_records`. Parallel folds merge container results in input order.
   Stopping a serial CRAM scan skips the rest of the current container.
+  `set_fold_read_ahead` limits queued containers or indexed slices for
+  applications that accumulate large outputs on each worker.
 - `bam::Record::as_record_ref` and `append_sam_record` on owned and borrowed
   BAM records and decoded CRAM records. The latter appends a complete line
   to a byte buffer and restores the previous length on error.
@@ -63,8 +65,17 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   buffers, including across short changes in tag order. It checks array
   bounds before allocation and skips duplicate lookups for unchanged tags.
   Borrowed BAM records compute alignment spans without boxing the CIGAR.
-- Reduced CRAM tag, read-name and mate processing costs. Single-frame
+- CRAM scans reuse field selections across slices. Flags and mapping quality
+  scans retain compact rows when fields can be decoded independently.
+  Huffman tables are built once per compression header. The rANS decoder
+  unpacks repeated symbols directly into the output buffer.
+- Parallel CRAM to SAM output reuses text buffers and limits read-ahead
+  in `ntools view`. Plain SAM no longer needs a second formatting pool.
+- BAM readers reuse matching header dictionaries. Multithreaded BGZF
+  readers process the first eight blocks on the caller. Single-frame
   BGZF workers avoid an extra scheduling queue.
+- BCF readers copy complete buffered rows in one pass and decode INFO
+  and FORMAT directly from the record.
 - `ntools` caches up to eight additional BGZF blocks when querying nearby
   BAM intervals. Indexed readers skip copying nonmatching records when
   the whole record is buffered. Multithreaded readers start with less read-ahead
@@ -80,6 +91,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - VCF records projected through QUAL support later unpacking, editing
   and BCF encoding. Omitted fields remain empty.
 - `calc_ac` ignores INFO and FORMAT fields marked for removal before sync.
+- Missing CRAM qualities stay missing on output. Sparse quality features
+  fill gaps with a score of 30 and respect the read length, including
+  when a record has a CIGAR and no sequence.
 - A retry on a BGZF reader after an inflate or checksum error no longer
   exposes data from the failed block.
 - When writing SAM, `ntools view` now rejects BAM reference IDs below

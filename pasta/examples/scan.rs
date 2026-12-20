@@ -19,23 +19,25 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    const MODES: &str = "expected bam, cram, sites, gt, ac or ac-fold";
+    const MODES: &str = "expected bam, cram, cram-fold, sites, gt, ac or ac-fold";
     let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
 
+    let mut workers = || -> Result<NonZeroUsize> {
+        Ok(args
+            .next()
+            .ok_or("expected the number of decoding workers")?
+            .parse()?)
+    };
+
     let count = match mode.as_str() {
         "bam" => mapped_bam(&path)?,
-        "cram" => mapped_cram(&path)?,
+        "cram" => mapped_cram(&path, None)?,
+        "cram-fold" => mapped_cram(&path, Some(workers()?))?,
         "sites" => biallelic_sites(&path)?,
         "gt" => non_reference_alleles(&path)?,
         "ac" => count_alternates(&path, None)?,
-        "ac-fold" => {
-            let workers = args
-                .next()
-                .ok_or("expected the number of decoding workers")?
-                .parse()?;
-            count_alternates(&path, Some(workers))?
-        }
+        "ac-fold" => count_alternates(&path, Some(workers()?))?,
         _ => return Err(MODES.into()),
     };
 
@@ -58,19 +60,29 @@ fn mapped_bam(path: &str) -> io::Result<u64> {
     Ok(n)
 }
 
-fn mapped_cram(path: &str) -> io::Result<u64> {
+fn mapped_cram(path: &str, workers: Option<NonZeroUsize>) -> io::Result<u64> {
     let mut reader = cram::io::Reader::new(BufReader::new(File::open(path)?));
     let header = reader.read_header()?;
     reader.set_required_fields(Fields::FLAGS | Fields::MAPPING_QUALITY);
-    let mut n = 0;
-    reader.for_each_record(&header, |r| {
+    let count = |n: &mut u64, r: &cram::Record<'_>| {
         if !r.flags()?.is_unmapped() && r.mapping_quality().transpose()?.map_or(255, u8::from) >= 30
         {
-            n += 1;
+            *n += 1;
         }
         Ok::<_, io::Error>(())
-    })?;
-    Ok(n)
+    };
+    let mut total = 0;
+    if let Some(workers) = workers {
+        // Each worker counts one container at a time. Only the totals move
+        // to this thread. Neither scan needs the reference or an index.
+        reader.fold_records(&header, workers, count, |n| {
+            total += n;
+            Ok::<_, io::Error>(())
+        })?;
+    } else {
+        reader.for_each_record(&header, |r| count(&mut total, r))?;
+    }
+    Ok(total)
 }
 
 fn biallelic_sites(path: &str) -> Result<u64> {
