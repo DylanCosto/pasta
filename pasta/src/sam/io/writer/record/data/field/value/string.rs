@@ -16,11 +16,9 @@ where
 
 // § 1.5 "The alignment section: optional fields" (2023-05-24): "`[ !-~]*`".
 fn is_valid(buf: &[u8]) -> bool {
-    fn is_valid_char(b: u8) -> bool {
-        matches!(b, b' '..=b'~')
-    }
-
-    buf.iter().copied().all(is_valid_char)
+    // A reduction lets the compiler check long fields (e.g., MM) in parallel.
+    buf.iter()
+        .fold(true, |valid, &b| valid & (b' '..=b'~').contains(&b))
 }
 
 #[cfg(test)]

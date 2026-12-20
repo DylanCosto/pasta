@@ -12,7 +12,7 @@ use crate::{
         },
         io::writer::{
             num,
-            record::{write_field, write_op},
+            record::{append_u8_array_field, write_field, write_op},
         },
     },
 };
@@ -20,6 +20,7 @@ use crate::{
 use super::{
     Record,
     bam_record::{self, MAX_OP_LENGTH, MISSING_MAPPING_QUALITY},
+    data::field::{Value as CramValue, value::Array},
 };
 
 impl Record<'_> {
@@ -133,7 +134,11 @@ impl Record<'_> {
             for (tag, value) in &self.data {
                 if *tag != Tag::CIGAR {
                     dst.push(b'\t');
-                    write_field(dst, *tag, &value.into()).ok()?;
+                    if let CramValue::Array(Array::UInt8(values)) = value {
+                        append_u8_array_field(dst, *tag, values.as_bytes())?;
+                    } else {
+                        write_field(dst, *tag, &value.into()).ok()?;
+                    }
                 }
             }
             if let Some(i) = self.read_group_id {
@@ -167,7 +172,7 @@ mod tests {
     use super::*;
     use crate::{
         core::Position,
-        cram::record::{Feature, Flags, data::field::Value as CramValue},
+        cram::record::{Feature, Flags, data::field::value::array::Values},
     };
 
     fn via_bam(header: &sam::Header, rec: &Record<'_>) -> io::Result<Vec<u8>> {
@@ -220,6 +225,39 @@ mod tests {
             }
         }
         assert_eq!(text, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn array_text_matches_bam_and_preserves_surrounding_fields() -> io::Result<()> {
+        let header = sam::Header::default();
+        for n in [0u32, 1, 256, 65_537] {
+            let mut buf = b"C".to_vec();
+            buf.extend_from_slice(&n.to_le_bytes());
+            buf.extend((0..n).map(|i| i as u8));
+            let values = Values::try_new(Cow::Borrowed(&buf), n as usize)?;
+            let mut rec = Record {
+                header: Some(&header),
+                data: vec![
+                    (
+                        Tag::from(*b"MM"),
+                        CramValue::String(Cow::Borrowed("C+m,0;".into())),
+                    ),
+                    (Tag::from(*b"ML"), CramValue::Array(Array::UInt8(values))),
+                    (Tag::from(*b"MN"), CramValue::Int32(100)),
+                ],
+                ..Record::default()
+            };
+            let mut text = Vec::new();
+            rec.try_append_sam_record(&header, &mut text)
+                .expect("direct path");
+            assert_eq!(text, via_bam(&header, &rec)?);
+
+            rec.data[1].0 = Tag::from(*b"?L");
+            let before = text.clone();
+            assert!(rec.append_sam_record(&header, &mut text).is_err());
+            assert_eq!(text, before);
+        }
         Ok(())
     }
 

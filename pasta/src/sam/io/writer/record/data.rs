@@ -3,7 +3,7 @@ mod typed_map_encoded;
 
 use std::io::{self, Write};
 
-pub(crate) use self::field::write_field;
+pub(crate) use self::field::{append_u8_array_field, write_field};
 use self::typed_map_encoded::write_typed_map_encoded_data;
 use crate::sam::alignment::record::{Data, DataRef};
 

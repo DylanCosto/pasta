@@ -16,6 +16,13 @@ where
     write_value(writer, value)
 }
 
+/// Append a contiguous `B:C` field without boxing an array or its iterator.
+pub(crate) fn append_u8_array_field(dst: &mut Vec<u8>, tag: Tag, values: &[u8]) -> Option<()> {
+    let [a, b] = tag::encode(tag).ok()?;
+    dst.extend_from_slice(&[a, b, b':', b'B', b':', b'C']);
+    crate::sam::io::writer::num::append_u8_array(dst, values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

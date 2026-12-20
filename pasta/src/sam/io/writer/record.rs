@@ -14,7 +14,10 @@ mod template_length;
 use std::io::{self, Write};
 
 pub use self::cigar::write_cigar;
-pub(crate) use self::{cigar::write_op, data::write_field};
+pub(crate) use self::{
+    cigar::write_op,
+    data::{append_u8_array_field, write_field},
+};
 use self::{
     data::write_data,
     flags::write_flags,
