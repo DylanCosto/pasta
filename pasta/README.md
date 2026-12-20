@@ -68,6 +68,10 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 | BAM output from CRAM | `cram::Record::append_bam_record` | Appends the size and encoded body to a reusable buffer. Use `fold_records_shared` to help with BGZF output compression while waiting for CRAM input. |
 | SAM output from BAM or CRAM | `append_sam_record` on a complete record | Appends a newline-terminated record to a reusable byte buffer. Configure the CRAM reference repository when needed. |
 
+From the repository root, run `python3 benchmarks/tune.py reads.bam`
+to compare worker settings on your own data. Pass `--help` for the ML
+task, sequential hint and index options.
+
 For the `alignments` example, start with
 `util::alignment::io::reader::Builder::build_parallel_from_path`. Use
 `build_parallel_from_reader` for a pipe or another owned stream. The worker

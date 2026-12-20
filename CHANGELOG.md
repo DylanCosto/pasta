@@ -7,6 +7,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Added
 
+- `benchmarks/tune.py` compares worker counts for full-file alignment
+  scans and verifies the result of each run.
 - `cram::io::Reader::fold_indexed_records` reads and checks whole
   containers on independent handles using a complete CRAI.
 - `bam::bai::fs::read_packed` returns a `PackedIndex` for queries and

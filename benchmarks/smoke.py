@@ -51,6 +51,23 @@ def smoke(d, cli, bench, hts_read=None, hts_gt=None):
         records, accepted, _ = subprocess.check_output([probe, op, src], cwd=d).split()
         if (int(records), int(accepted)) != (2048, expected):
             raise RuntimeError(f"unexpected counts in {src}")
+    for op in ("core", "array", "decode", "cram-scan", "cram-array", "cram-scan-full"):
+        path = "t.cram" if op.startswith("cram-") else "t.bam"
+        args = [op, path, "2"]
+        if op == "cram-scan-full":
+            args.append("t.fa")
+        control = subprocess.check_output([probe, *args], cwd=d)
+        for hint in ("--sequential", "--prefetch"):
+            if subprocess.check_output([probe, hint, *args], cwd=d) != control:
+                raise RuntimeError(f"{hint} scan differs in {op}")
+        if op in ("cram-scan", "cram-array"):
+            checked = [probe, op + "-checked-index", path, "2", "t.cram.crai"]
+            if subprocess.check_output(checked, cwd=d) != control:
+                raise RuntimeError(f"checked indexed scan differs in {op}")
+        if op == "cram-scan":
+            random_index = [probe, "cram-scan-random-index", path, "2", "t.cram.crai"]
+            if subprocess.check_output(random_index, cwd=d) != control:
+                raise RuntimeError("random access hint changed the count")
     # One common API must produce the same ordered result across formats.
     reductions = set()
     for op, path in [("unified-flags", "t.sam"), ("unified-records", "t.sam"),

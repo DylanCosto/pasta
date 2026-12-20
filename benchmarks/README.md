@@ -12,6 +12,61 @@ python3 -m unittest discover -s benchmarks
 python3 benchmarks/smoke.py
 ```
 
+## Choose workers for a long-read scan
+
+Run this from the workspace root with a representative local file.
+The script builds the release `scan` example once. Pass `--scan PATH`
+to reuse a binary built with a specific codec or profile.
+
+```sh
+python3 benchmarks/tune.py reads.bam --workers 1 4 8 16 --csv flags.csv
+python3 benchmarks/tune.py reads.bam --workers 4 16 --indexed
+python3 benchmarks/tune.py reads.cram --task ml --sequential --workers 4 8 16
+```
+
+Each setting reads the entire input once to warm up and three more times
+by default. Use `--rounds` to change the number of timed scans. The default
+task counts mapped records with MAPQ at least 30. The `ml` task sums the
+bytes in `ML:B:C`. The script rejects mismatched totals and changes to the
+input file or index. A matching total alone cannot verify all record fields.
+
+The table shows median wall time, median absolute deviation and the ratio
+to the ordinary scan with the fewest workers. The recommendation for
+each mode uses the smallest setting within 5% of its fastest median.
+The warm-up also measures peak resident memory where GNU time or macOS
+time is available. CSV output includes round zero for that warm-up.
+Process startup, opening the file and reading any index are included.
+Use a new CSV path for each study.
+
+On Linux, `--sequential` compares the ordinary stream with an additional
+whole-file scan using the read-ahead hint. `--prefetch` adds a scan
+that requests a bounded window of data in advance. `--indexed` on BAM tries the
+associated BAI or CSI. On CRAM, `--indexed` uses a complete matching
+CRAI and checks all blocks. For trusted inputs only, `--selective-cram`
+also tries seeking over unused external blocks **without checking their
+CRCs**. Both indexed and selective modes require the count task. Keep
+the file and index immutable during the run. On Linux, requesting both
+`--indexed` and `--selective-cram` also tests the random access hint on
+the selective scan.
+
+To check ordered reductions directly, run `pasta-io-bench` with and
+without `--sequential` or `--prefetch` before the operation. It accepts `core`, `decode`
+and `array` on BAM, and `cram-scan`, `cram-array` and `cram-scan-full` on
+CRAM. Supply the reference FASTA after the worker count for a full CRAM
+decode. For example, compare these two invocations.
+
+```sh
+cargo build --locked --release --manifest-path benchmarks/Cargo.toml
+benchmarks/target/release/pasta-io-bench cram-scan reads.cram 8
+benchmarks/target/release/pasta-io-bench --sequential cram-scan reads.cram 8
+```
+
+For independent CRAM reads with every block checked, run `cram-scan-checked-index`
+or `cram-array-checked-index` with the matching CRAI after the worker count. The
+older `cram-scan-index` and `cram-array-index` operations also seek past
+unused external blocks and skip their checksums. `cram-scan-random-index`
+adds the Linux random access hint to that selective FLAG and MAPQ scan.
+
 ## Build the configurations separately
 
 The release probes use Cargo's ordinary downstream release profile. The CLI
@@ -137,6 +192,7 @@ python3 benchmarks/smoke.py --hts-read benchmarks/target/hts_read --hts-gt bench
 | `bam-decode-shared` | Repeat the split with idle batch workers also decompressing BGZF. Compare both splits with a full allocation to BGZF. |
 | `cram-array` | Use `Fields::DATA` and `Tags::Only` for `ML:B:C`. Compare borrowed bytes, iterated elements and owned buffers. The optional HTSlib probe requests `SAM_AUX` and disables MD regeneration. |
 | `cram-array-select`, `cram-array-indexed` | With workers, repeat the same array reduction while seeking past unselected external blocks and their CRCs. Supply `--crai` for independent readers. |
+| `cram-checked-index`, `cram-array-checked-index` | With `--crai` and workers, compare independent and sequential reads for FLAG and MAPQ or ML. Both paths check all blocks. |
 | `cram-select`, `cram-indexed` | With workers, compare FLAG and MAPQ on seekable CRAM with a full CRC scan. The selective paths skip unused external payloads and their CRCs. Add `--crai` for independent readers. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
 | `synced-sites` | Visit coordinate-sorted rows with a single-input `SyncedReader` and compare the ordered result with `sites`. |
@@ -148,8 +204,8 @@ python3 benchmarks/smoke.py --hts-read benchmarks/target/hts_read --hts-gt bench
 | `bam-sam`, `cram-sam` | Convert every record to headerless SAM text. CRAM needs the indexed reference. |
 | `bam-sam-filter`, `cram-sam-filter` | Convert records that pass the count filter. Check the complete text including tags, not just the count. |
 | `bam-regions` | Supply `--bai` and `--regions`. Compare eight extra BGZF blocks with the default on one open reader, including the header and index reads. Check the order of positions, flags and MAPQ against noodles and optionally HTSlib. |
-| `bam-regions-scan` | Borrow complete query hits on the cached reader and start any workers after the first eight blocks. |
-| `bam-regions-fold` | With one or more workers, compare parallel queries with a single multithreaded BGZF reader using the same ordered checksum. |
+| `bam-regions-scan` | Load the packed BAI, borrow complete query hits on the cached reader and start any workers after the first eight blocks. Retain up to 128 blocks for four or more regions, otherwise eight. |
+| `bam-regions-fold` | With one or more workers, compare parallel queries on a packed BAI with a single multithreaded BGZF reader using the same ordered checksum. |
 | `regions` | Count an ordered list of regions in an indexed BAM. Overlaps can report a record multiple times. |
 | `query` | Print CHROM, POS, REF and ALT. The bcftools comparison is serial since its query has no worker option. |
 | `view`, `select` | Print all VCF body lines or only those passing `-f PASS -i EXPR`. Verify the entire output. |

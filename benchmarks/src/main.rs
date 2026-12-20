@@ -134,6 +134,31 @@ impl Check {
     }
 }
 
+fn scan_bam<R: io::Read + Send + 'static>(
+    src: R,
+    mode: &str,
+    workers: Option<NonZeroUsize>,
+) -> Result<Check> {
+    match workers {
+        Some(n) => pasta_bam(
+            bgzf::io::MultithreadedReader::with_worker_count(n, src),
+            mode,
+        ),
+        None => pasta_bam(bgzf::io::Reader::new(src), mode),
+    }
+}
+
+fn open_scan(path: &str, sequential: bool) -> io::Result<Source> {
+    #[cfg(feature = "scans")]
+    if sequential {
+        return pasta::util::io::open_sequential(path)
+            .map(|file| BufReader::with_capacity(BUFFER, file));
+    }
+    #[cfg(not(feature = "scans"))]
+    let _ = sequential;
+    open(path)
+}
+
 fn open(path: &str) -> io::Result<Source> {
     File::open(path).map(|file| BufReader::with_capacity(BUFFER, file))
 }
@@ -307,7 +332,7 @@ fn query_noodles<R: noodles_bgzf::io::BufRead + noodles_bgzf::io::Seek>(
 // for two requested intervals must contribute twice, in order.
 fn query_bam<R: bgzf::io::BufRead + bgzf::io::Seek>(
     src: R,
-    index: &bam::bai::Index,
+    index: &impl pasta::csi::BinningIndex,
     regions: impl Iterator<Item = String>,
     borrowed: bool,
 ) -> Result<Check> {
@@ -554,12 +579,15 @@ fn invalid_array() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "expected ML:B:C")
 }
 
-fn pasta_cram(
+fn pasta_cram<R: io::Read + io::Seek + Send>(
     path: &str,
     mode: &str,
     workers: Option<NonZeroUsize>,
     auxiliary: Option<&str>,
+    src: R,
 ) -> Result<Check> {
+    #[cfg(not(feature = "scans"))]
+    let _ = path;
     use cram::io::reader::{Fields, Tags};
     #[cfg(feature = "scans")]
     use sam::alignment::Record as _;
@@ -573,15 +601,6 @@ fn pasta_cram(
         Fields::all()
     } else {
         Fields::FLAGS | Fields::MAPPING_QUALITY
-    };
-    let selective = mode.ends_with("-select") || mode.ends_with("-index");
-    if selective && workers.is_none() {
-        return Err("selective scans require workers".into());
-    }
-    let src = if selective {
-        BufReader::with_capacity(8 * 1024, File::open(path)?)
-    } else {
-        open(path)?
     };
     let mut reader = cram::io::Reader::new(src);
     let mut check = Check::default();
@@ -618,16 +637,26 @@ fn pasta_cram(
                 "cram-scan-select" | "cram-array-select" => {
                     reader.fold_selected_records(&header, n, fold, merge)?
                 }
-                "cram-scan-index" | "cram-array-index" => {
+                "cram-scan-index"
+                | "cram-array-index"
+                | "cram-scan-random-index"
+                | "cram-scan-checked-index"
+                | "cram-array-checked-index" => {
                     let idx = cram::crai::fs::read(auxiliary.ok_or("provide a CRAI")?)?;
-                    reader.fold_indexed_selected_records(
-                        &header,
-                        &idx,
-                        n,
-                        || File::open(path).map(|file| BufReader::with_capacity(8 * 1024, file)),
-                        fold,
-                        merge,
-                    )?;
+                    let open = || {
+                        let file = if mode == "cram-scan-random-index" {
+                            pasta::util::io::open_random_access(path)?
+                        } else {
+                            File::open(path)?
+                        };
+                        Ok(BufReader::with_capacity(8 * 1024, file))
+                    };
+                    if mode.ends_with("-checked-index") {
+                        reader.fold_indexed_records(&header, &idx, n, open, fold, merge)?;
+                    } else {
+                        reader
+                            .fold_indexed_selected_records(&header, &idx, n, open, fold, merge)?;
+                    }
                 }
                 _ => reader.fold_records(&header, n, fold, merge)?,
             }
@@ -828,11 +857,35 @@ fn variants(path: &str, mode: &str, threads: usize) -> Result<Check> {
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    let mode = args.next().ok_or("provide a mode")?;
+    let mut mode = args.next().ok_or("provide a mode")?;
+    let sequential = mode == "--sequential";
+    let prefetch = mode == "--prefetch";
+    if sequential || prefetch {
+        if !cfg!(feature = "scans") {
+            return Err("file hints require the scans feature".into());
+        }
+        mode = args.next().ok_or("provide a whole-file scan")?;
+        if !matches!(
+            mode.as_str(),
+            "core" | "decode" | "array" | "cram-scan" | "cram-scan-full" | "cram-array"
+        ) {
+            return Err("unsupported operation with a file hint".into());
+        }
+    }
     let path = args.next().ok_or("provide an input")?;
     let threads = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
     let workers = NonZeroUsize::new(threads);
     let check = match mode.as_str() {
+        #[cfg(feature = "scans")]
+        _ if prefetch => {
+            let file = pasta::util::io::PrefetchedFile::open(&path)?;
+            let src = BufReader::with_capacity(BUFFER, file);
+            if mode.starts_with("cram-") {
+                pasta_cram(&path, &mode, workers, args.next().as_deref(), src)?
+            } else {
+                scan_bam(src, &mode, workers)?
+            }
+        }
         "sam-read" | "sam-prefix" | "noodles-sam" => sam_scan(&path, &mode)?,
         #[cfg(feature = "scans")]
         "unified-flags" | "unified-decode" | "unified-records" => unified_scan(
@@ -854,14 +907,34 @@ fn main() -> Result<()> {
         "gt-fold" => genotype_fold(&path, threads)?,
         "synced-sites" => synced_sites(&path, threads)?,
         "sites" | "sites-full" | "ac" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
-        "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" | "cram-scan-select"
-        | "cram-scan-index" | "cram-array" | "cram-array-iter" | "cram-array-owned"
-        | "cram-array-select" | "cram-array-index" => {
-            pasta_cram(&path, &mode, workers, args.next().as_deref())?
+        "cram-full"
+        | "cram-owned"
+        | "cram-scan"
+        | "cram-scan-full"
+        | "cram-scan-select"
+        | "cram-scan-index"
+        | "cram-array"
+        | "cram-array-iter"
+        | "cram-array-owned"
+        | "cram-array-select"
+        | "cram-array-index"
+        | "cram-scan-random-index"
+        | "cram-scan-checked-index"
+        | "cram-array-checked-index" => {
+            let seek = mode.ends_with("-select") || mode.ends_with("-index");
+            if seek && workers.is_none() {
+                return Err("seekable scans require workers".into());
+            }
+            let src = if seek {
+                BufReader::with_capacity(8 * 1024, File::open(&path)?)
+            } else {
+                open_scan(&path, sequential)?
+            };
+            pasta_cram(&path, &mode, workers, args.next().as_deref(), src)?
         }
         #[cfg(feature = "scans")]
         "regions-fold" => {
-            let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
+            let index = bam::bai::fs::read_packed(args.next().ok_or("provide a BAI")?)?;
             let regions = args
                 .map(|s| s.parse())
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -901,11 +974,25 @@ fn main() -> Result<()> {
             }
         }
         "regions" | "regions-default" | "regions-scan" => {
-            let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
+            let bai = args.next().ok_or("provide a BAI")?;
+            #[cfg(feature = "scans")]
+            let index: Box<dyn pasta::csi::BinningIndex> = if mode == "regions-scan" {
+                Box::new(bam::bai::fs::read_packed(bai)?)
+            } else {
+                Box::new(bam::bai::fs::read(bai)?)
+            };
+            #[cfg(not(feature = "scans"))]
+            let index = bam::bai::fs::read(bai)?;
             if args.len() == 0 {
                 return Err("provide at least one region".into());
             }
             let src = open(&path)?;
+            #[cfg(feature = "scans")]
+            let capacity = if mode == "regions-scan" && args.len() >= 4 {
+                128
+            } else {
+                8
+            };
             // With the legacy feature set both modes use the unmodified API.
             match workers {
                 Some(n) => {
@@ -919,7 +1006,7 @@ fn main() -> Result<()> {
                             bgzf::io::MultithreadedReader::with_worker_count(n, src)
                         };
                         if mode != "regions-default" {
-                            reader.set_seek_cache_capacity(8);
+                            reader.set_seek_cache_capacity(capacity);
                         }
                         reader
                     };
@@ -931,7 +1018,7 @@ fn main() -> Result<()> {
                     let reader = {
                         let mut reader = reader;
                         if mode != "regions-default" {
-                            reader.set_seek_cache_capacity(8);
+                            reader.set_seek_cache_capacity(capacity);
                         }
                         reader
                     };
@@ -992,13 +1079,7 @@ fn main() -> Result<()> {
                 None => noodles(noodles_bgzf::io::Reader::new(open(&path)?), &mode)?,
             }
         }
-        op => match workers {
-            Some(n) => pasta_bam(
-                bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
-                op,
-            )?,
-            None => pasta_bam(bgzf::io::Reader::new(open(&path)?), op)?,
-        },
+        op => scan_bam(open_scan(&path, sequential)?, op, workers)?,
     };
     println!("{} {} {:016x}", check.records, check.accepted, check.digest);
     Ok(())

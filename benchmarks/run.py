@@ -88,7 +88,8 @@ def cases(suite, a):
             return
         args = [path, str(n), *extra]
         # The index is an argument only for the new whole-file scan.
-        simple_args = args[:2] if op in ("index-core", "index-decode", "cram-scan-index", "cram-array-index") else args
+        indexed = op in ("index-core", "index-decode") or op.endswith("-index")
+        simple_args = args[:2] if indexed else args
         if op == "inflate":
             subprocess.run([a.bench / probe, "verify-inflate", *args], check=True)
         if op in {"gt", "gt-fold", "ac"} and not verified_gt:
@@ -99,6 +100,8 @@ def cases(suite, a):
             fallback = {"scan": "reuse", "core": "reuse", "array": "array-iter",
                         "cram-array": "cram-array-owned", "cram-array-select": "cram-array-owned",
                         "cram-array-index": "cram-array-owned",
+                        "cram-array-checked-index": "cram-array-owned",
+                        "cram-scan-checked-index": "cram-owned",
                         "cram-scan": "cram-owned", "cram-scan-select": "cram-owned",
                         "cram-scan-index": "cram-owned", "index-core": "reuse",
                         "index-decode": "decode",
@@ -154,6 +157,10 @@ def cases(suite, a):
                 api("cram-select", a.cram, n, "cram-scan-select", compare=["cram-scan"])
                 api("cram-array-select", a.cram, n, "cram-array-select", compare=["cram-array"])
                 if a.crai:
+                    api("cram-checked-index", a.cram, n, "cram-scan-checked-index", a.crai,
+                        compare=["cram-scan"])
+                    api("cram-array-checked-index", a.cram, n, "cram-array-checked-index", a.crai,
+                        compare=["cram-array"])
                     api("cram-array-indexed", a.cram, n, "cram-array-index", a.crai,
                         compare=["cram-array", "cram-array-select"])
                     api("cram-indexed", a.cram, n, "cram-scan-index", a.crai,
