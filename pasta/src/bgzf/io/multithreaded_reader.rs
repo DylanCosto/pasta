@@ -280,6 +280,20 @@ where
         ))
     }
 
+    /// Creates a reader sharing an existing BGZF worker pool.
+    ///
+    /// As in [`Self::with_worker_count`], the first few blocks are read
+    /// synchronously. Dropping or finishing a reader leaves the pool
+    /// available to other streams.
+    pub fn with_worker_pool(pool: &super::WorkerPool, inner: R) -> Self {
+        Self::paused(
+            inner,
+            pool.worker_count(),
+            Some(pool.0.share()),
+            INITIAL_BLOCKS,
+        )
+    }
+
     /// Starts on the calling thread, then starts up to `worker_count` workers
     /// when another block is needed after `initial_blocks` data blocks.
     ///

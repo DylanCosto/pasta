@@ -10,13 +10,14 @@ mod read;
 pub mod reader;
 mod seek;
 pub(crate) mod worker;
+mod worker_pool;
 pub mod writer;
 
 pub(crate) use self::block::Block;
 pub use self::{
     buf_read::BufRead, indexed_reader::IndexedReader, multithreaded_reader::MultithreadedReader,
     multithreaded_writer::MultithreadedWriter, read::Read, reader::Reader, seek::Seek,
-    writer::Writer,
+    worker_pool::WorkerPool, writer::Writer,
 };
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use crate::{bgzf::io::writer::CompressionLevel, util::threads};
 pub struct Builder {
     compression_level: CompressionLevel,
     worker_count: NonZero<usize>,
+    pool: Option<super::super::WorkerPool>,
 }
 
 impl Builder {
@@ -25,19 +26,28 @@ impl Builder {
         self
     }
 
-    /// Sets the worker count.
+    /// Sets the worker count for a new pool, replacing any shared pool.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::num::NonZero;
-    /// use pasta::bgzf;;
+    /// use pasta::bgzf;
     ///
     /// let builder = bgzf::io::multithreaded_writer::Builder::default()
     ///     .set_worker_count(NonZero::<usize>::MIN);
     /// ```
     pub fn set_worker_count(mut self, worker_count: NonZero<usize>) -> Self {
         self.worker_count = worker_count;
+        self.pool = None;
+        self
+    }
+
+    /// Uses an existing BGZF worker pool for compression.
+    ///
+    /// A later call to [`Self::set_worker_count`] requests a new pool instead.
+    pub fn set_worker_pool(mut self, pool: &super::super::WorkerPool) -> Self {
+        self.pool = Some(pool.clone());
         self
     }
 
@@ -93,9 +103,13 @@ impl Builder {
     {
         use super::{State, spawn_writer};
 
-        let pool = match threads::pool(self.worker_count) {
-            Ok(pool) => pool,
-            Err(e) => return Err(threads::StartError::new(e, writer)),
+        let pool = if let Some(pool) = self.pool {
+            pool.0
+        } else {
+            match threads::pool(self.worker_count) {
+                Ok(pool) => pool,
+                Err(e) => return Err(threads::StartError::new(e, writer)),
+            }
         };
         let worker_count = pool.current_num_threads();
 
@@ -137,6 +151,7 @@ impl Default for Builder {
         Self {
             compression_level: CompressionLevel::default(),
             worker_count: NonZero::<usize>::MIN,
+            pool: None,
         }
     }
 }

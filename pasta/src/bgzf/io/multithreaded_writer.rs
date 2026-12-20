@@ -137,7 +137,8 @@ where
 
     /// Finishes the output stream by flushing any remaining buffers.
     ///
-    /// This shuts down the writer and deflater workers and appends the final BGZF EOF block.
+    /// Appends the final BGZF EOF block and releases this writer's workers.
+    /// Other streams can continue to use a shared pool.
     ///
     /// # Examples
     ///
