@@ -345,6 +345,10 @@ impl ReadyJobs {
 }
 
 impl Pool {
+    pub(crate) fn try_run(&self) -> bool {
+        self.ready.try_run()
+    }
+
     pub(crate) fn ready_jobs(&self) -> ReadyJobs {
         self.ready.clone()
     }

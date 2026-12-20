@@ -53,6 +53,10 @@ enum State<W> {
 ///
 /// This is much more basic than [`super::Writer`] but uses a thread pool to compress block data.
 ///
+/// When waiting on compression, the calling and output threads can
+/// compress queued blocks. Each such thread may allocate a compressor.
+/// This does not create additional threads.
+///
 /// A panic on a compression thread is re-raised on the calling thread by a later write, flush,
 /// or [`Self::finish`].
 ///
@@ -209,6 +213,12 @@ where
 
         let (buffered_tx, buffered_rx) = crossbeam_channel::bounded(1);
 
+        // The queue is full when compression or output falls behind.
+        // A queued job only needs its private one-slot result channel.
+        if write_tx.is_full() {
+            self.pool.try_run();
+        }
+
         if write_tx.send(Message::Block(buffered_rx)).is_err() {
             return self.finish_inner().map(|_| ());
         }
@@ -295,6 +305,7 @@ fn spawn_writer<W>(
     start_rx: Receiver<W>,
     write_rx: WriteRx,
     flushed_tx: Sender<()>,
+    ready: crate::util::threads::ReadyJobs,
 ) -> io::Result<JoinHandle<io::Result<W>>>
 where
     W: Write + Send + 'static,
@@ -315,6 +326,11 @@ where
                     continue;
                 }
             };
+            // A compression job cannot block on another block. Work on
+            // one before waiting for this block, keeping output in order.
+            if buffered_rx.is_empty() {
+                ready.try_run();
+            }
             // A job sends its result unless it panicked, which `worker::catch` turns into a
             // result; this thread re-raises it, and `finish` raises it again.
             let result = buffered_rx
@@ -509,5 +525,36 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn short_flushes_and_long_blocks_match_serial_output() -> io::Result<()> {
+        use crate::bgzf::io::{Reader, Writer};
+        use std::io::Read;
+
+        let data: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        let mut expected = Vec::new();
+        let mut serial = Writer::new(Vec::new());
+        let mut parallel =
+            MultithreadedWriter::with_worker_count(NonZero::new(2).unwrap(), Vec::new());
+        // Repeatedly alternate short and full blocks. Finish enough
+        // writes for the same buffers to return many times.
+        for i in 0..96 {
+            let n = [1, MAX_BUF_SIZE, 3, MAX_BUF_SIZE + 1, 0, 17][i % 6];
+            let bytes = &data[i..][..n];
+            expected.extend_from_slice(bytes);
+            serial.write_all(bytes)?;
+            parallel.write_all(bytes)?;
+            if i % 4 != 3 {
+                serial.flush()?;
+                parallel.flush()?;
+            }
+        }
+        let actual = parallel.finish()?;
+        assert_eq!(actual, serial.finish()?);
+        let mut decoded = Vec::new();
+        Reader::new(&actual[..]).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, expected);
+        Ok(())
     }
 }

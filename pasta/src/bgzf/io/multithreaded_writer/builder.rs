@@ -101,12 +101,15 @@ impl Builder {
         };
         let worker_count = pool.current_num_threads();
 
-        let (write_tx, write_rx) = crossbeam_channel::bounded(worker_count);
+        // A slow block at the front of the queue must not drain all
+        // compression work from the other workers. Limit queued buffers
+        // even when the output is a slow pipe.
+        let (write_tx, write_rx) = crossbeam_channel::bounded(4 * worker_count + 1);
         // The writer goes to its thread once it runs, so that it is returned when the thread
         // cannot be started.
         let (start_tx, start_rx) = crossbeam_channel::bounded(1);
         let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
-        let writer_handle = match spawn_writer(start_rx, write_rx, flushed_tx) {
+        let writer_handle = match spawn_writer(start_rx, write_rx, flushed_tx, pool.ready_jobs()) {
             Ok(handle) => handle,
             Err(e) => return Err(threads::StartError::new(e, writer)),
         };
