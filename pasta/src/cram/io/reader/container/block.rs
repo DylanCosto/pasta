@@ -3,8 +3,6 @@ pub(crate) mod content_type;
 
 use std::{borrow::Cow, io};
 
-use flate2::Crc;
-
 use self::{compression_method::read_compression_method, content_type::read_content_type};
 use crate::cram::{
     container::block::{CompressionMethod, ContentId, ContentType},
@@ -94,7 +92,7 @@ pub fn read_block<'c>(src: &mut &'c [u8]) -> io::Result<Block<'c>> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
 
     let end = original_src.len() - src.len();
-    let actual_crc32 = crc32(&original_src[..end]);
+    let actual_crc32 = zflate::crc32(0, &original_src[..end]);
 
     let expected_crc32 = read_u32_le(src)?;
 
@@ -123,12 +121,6 @@ pub(crate) fn read_block_as<'c>(
     let block = read_block(src)?;
     validate_content_type(block.content_type, content_type)?;
     Ok(block)
-}
-
-fn crc32(buf: &[u8]) -> u32 {
-    let mut crc = Crc::new();
-    crc.update(buf);
-    crc.sum()
 }
 
 pub(super) struct BlockHeader {
@@ -163,6 +155,27 @@ pub(super) fn validate_content_type(actual: ContentType, expected: ContentType) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc_includes_header_payload_and_tail() -> io::Result<()> {
+        // Raw external data of length 65553, with both sizes encoded as ITF8.
+        let mut bytes = vec![0, 4, 1, 0xc1, 0, 17, 0xc1, 0, 17];
+        bytes.extend((0..65553).map(|i| (i * 137) as u8));
+        let mut crc = flate2::Crc::new();
+        crc.update(&bytes);
+        let end = bytes.len();
+        bytes.extend(crc.sum().to_le_bytes());
+        let block = read_block(&mut &bytes[..])?;
+        assert_eq!(block.src, &bytes[9..end]);
+        for offset in [2, 9, 4096, end - 1, end] {
+            bytes[offset] ^= 1;
+            let e = read_block(&mut &bytes[..]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert!(e.to_string().contains("checksum mismatch"));
+            bytes[offset] ^= 1;
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_read_block() -> io::Result<()> {
