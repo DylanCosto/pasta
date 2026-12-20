@@ -798,8 +798,26 @@ fn read_ahead_error(read_ahead: VecDeque<Buffered>) -> Option<io::Error> {
     err
 }
 
+/// If a job drops a frame before returning its result, report the
+/// failure in its slot. The reader may still hold a sender for reuse.
+struct Reply(Option<Sender<Buffered>>);
+
+impl Reply {
+    fn send(mut self, result: Buffered) {
+        let _ = self.0.take().unwrap().send(result);
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(Ok(Err(job_ended_error())));
+        }
+    }
+}
+
 /// A frame read, and the channel for its block (or its error, or the panic of its job).
-type Work = (Buffer, Sender<Buffered>);
+type Work = (Buffer, Reply);
 
 /// Starts the thread that reads frames and hands them to the pool, once it is sent the reader and
 /// the pool on `start_rx`. Every frame goes to a queue as soon as it is read, and a job is
@@ -823,7 +841,14 @@ where
             .expect("the reader and the pool are sent once the thread runs");
         let (work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
         let ready = pool.ready_jobs();
-        loop {
+        // One result slot per buffer in flight. The consumer releases a
+        // buffer only after receiving the oldest result, so the next lap
+        // never reuses a channel before the previous result was taken.
+        let capacity = recycle_rx.capacity().expect("bounded buffer queue");
+        let slots: Vec<_> = (0..capacity)
+            .map(|_| crossbeam_channel::bounded(1))
+            .collect();
+        for (tx, rx) in slots.iter().cycle() {
             // No free buffer. The consumer may be waiting for decompression,
             // so run one queued job before blocking on a recycled buffer.
             if recycle_rx.is_empty() {
@@ -841,13 +866,12 @@ where
             };
 
             if let Some(error) = error {
-                let (buffered_tx, buffered_rx) = crossbeam_channel::bounded(1);
-                let _ = buffered_tx.send(error);
-                let _ = read_tx.send(buffered_rx);
+                let _ = tx.send(error);
+                let _ = read_tx.send(rx.clone());
                 break;
             }
 
-            let (buffered_tx, buffered_rx) = crossbeam_channel::bounded(1);
+            let buffered_tx = Reply(Some(tx.clone()));
             if max_batch == 1 {
                 // No other job can help with this frame. Pass it to the
                 // worker directly, avoiding a second queue and batch vectors.
@@ -857,7 +881,7 @@ where
                         worker::panic_if_marked(buffer.block.data().as_ref());
                         Ok(buffer)
                     });
-                    let _ = buffered_tx.send(result);
+                    buffered_tx.send(result);
                 });
             } else {
                 work_tx
@@ -868,7 +892,7 @@ where
                 pool.spawn(move || decode_queued(&work_rx, max_batch));
             }
 
-            if read_tx.send(buffered_rx).is_err() {
+            if read_tx.send(rx.clone()).is_err() {
                 break;
             }
         }
@@ -907,7 +931,7 @@ fn decode_queued(work_rx: &Receiver<Work>, max_batch: usize) {
                     worker::panic_if_marked(buffer.block.data().as_ref());
                     Ok(buffer)
                 });
-                let _ = tx.send(buffered);
+                tx.send(buffered);
             }
         }
         // The decompression itself panicked: the first block re-raises it, and the others,
@@ -915,10 +939,10 @@ fn decode_queued(work_rx: &Receiver<Work>, max_batch: usize) {
         Err(p) => {
             let mut txs = batch.into_iter().map(|(_, tx)| tx);
             if let Some(tx) = txs.next() {
-                let _ = tx.send(Err(p));
+                tx.send(Err(p));
             }
             for tx in txs {
-                let _ = tx.send(Ok(Err(job_ended_error())));
+                tx.send(Ok(Err(job_ended_error())));
             }
         }
     }
@@ -1395,5 +1419,46 @@ mod tests {
         );
 
         Ok(())
+    }
+    #[test]
+    fn missing_reply_reports_an_error_even_when_the_channel_is_reused() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        drop(Reply(Some(tx.clone())));
+        let e = rx.try_recv().unwrap().unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Other);
+        Reply(Some(tx)).send(Ok(Ok(Buffer::default())));
+        assert!(matches!(rx.try_recv(), Ok(Ok(Ok(_)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn results_stay_in_frame_order_after_many_laps_and_pauses() -> io::Result<()> {
+        use crate::bgzf::io::Writer;
+        within_timeout(|| {
+            let mut writer = Writer::new(Vec::new());
+            for i in 0..400u16 {
+                writer.write_all(&i.to_le_bytes())?;
+                writer.flush()?;
+            }
+            let encoded = writer.finish()?;
+            for batch in [1, 8] {
+                let mut reader = MultithreadedReader::with_worker_count(
+                    NonZero::new(2).unwrap(),
+                    io::Cursor::new(encoded.clone()),
+                );
+                reader.max_batch = batch;
+                let mut pair = [0; 2];
+                for i in 0..400u16 {
+                    if i % 73 == 28 {
+                        let _ = reader.get_mut();
+                    }
+                    reader.read_exact(&mut pair)?;
+                    assert_eq!(u16::from_le_bytes(pair), i);
+                }
+                assert_eq!(reader.read(&mut pair)?, 0);
+                reader.finish()?;
+            }
+            Ok(())
+        })
     }
 }
