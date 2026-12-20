@@ -33,6 +33,28 @@ pub(crate) fn run<State, Task, T, S, D, M, E>(
     read_ahead: Option<usize>,
     send: S,
     decode: D,
+    merge: M,
+) -> Result<(), E>
+where
+    State: Default + Send,
+    Task: Send,
+    T: Send,
+    S: FnOnce(&Receiver<()>, &Sender<(u64, Task)>) -> Result<(), (u64, io::Error)> + Send,
+    D: Fn(&mut State, u64, Task) -> io::Result<T> + Sync,
+    M: FnMut(T) -> Result<(), E>,
+    E: From<io::Error>,
+{
+    run_with_jobs(workers, read_ahead, None, send, decode, merge)
+}
+
+/// As `run`, with a queue of independent decompression jobs available
+/// to record workers while they wait for more input.
+pub(crate) fn run_with_jobs<State, Task, T, S, D, M, E>(
+    workers: NonZeroUsize,
+    read_ahead: Option<usize>,
+    jobs: Option<&threads::ReadyJobs>,
+    send: S,
+    decode: D,
     mut merge: M,
 ) -> Result<(), E>
 where
@@ -58,7 +80,11 @@ where
             let mut state = State::default();
 
             t.run(move || {
-                for (id, task) in work_rx {
+                let next = || match jobs {
+                    Some(jobs) => jobs.recv(&work_rx),
+                    None => work_rx.recv(),
+                };
+                while let Ok((id, task)) = next() {
                     // A panic is sent on to be raised on the calling thread in order: a
                     // task that never arrives would leave it waiting forever.
                     let outcome =

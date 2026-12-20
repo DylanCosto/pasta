@@ -334,6 +334,24 @@ pub struct Pool {
 pub(crate) struct ReadyJobs(crossbeam_channel::Receiver<Job>);
 
 impl ReadyJobs {
+    /// While waiting for an item, help with the queued jobs. Check
+    /// `input` first so neither an item nor cancellation waits behind
+    /// the backlog. A job must be able to finish without this receiver.
+    pub(crate) fn recv<T>(
+        &self,
+        input: &crossbeam_channel::Receiver<T>,
+    ) -> Result<T, crossbeam_channel::RecvError> {
+        loop {
+            crossbeam_channel::select_biased! {
+                recv(input) -> item => return item,
+                recv(self.0) -> job => match job {
+                    Ok(job) => run_job(job),
+                    Err(_) => return input.recv(),
+                }
+            }
+        }
+    }
+
     /// Run at most one job, without waiting for one to arrive.
     pub(crate) fn try_run(&self) -> bool {
         let Ok(job) = self.0.try_recv() else {
@@ -519,5 +537,26 @@ mod tests {
         let mut results: Vec<i32> = rx.iter().collect();
         results.sort_unstable();
         assert_eq!(results, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ready_jobs_yield_to_input_and_cancellation() {
+        let (enqueue, jobs) = crossbeam_channel::unbounded::<Job>();
+        let ready = ReadyJobs(jobs);
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        tx.send(1).unwrap();
+        enqueue.send(Box::new(move || tx.send(2).unwrap())).unwrap();
+        // Prefer an existing item. When the input is empty, the queued
+        // job supplies the next one.
+        assert_eq!(ready.recv(&rx).unwrap(), 1);
+        assert_eq!(ready.0.len(), 1);
+        assert_eq!(ready.recv(&rx).unwrap(), 2);
+        enqueue.send(Box::new(|| {})).unwrap();
+        assert!(ready.recv(&rx).is_err());
+        assert!(ready.try_run());
+        drop(enqueue);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(3).unwrap();
+        assert_eq!(ready.recv(&rx).unwrap(), 3);
     }
 }

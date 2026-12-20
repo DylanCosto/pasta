@@ -107,9 +107,30 @@ pub struct MultithreadedReader<R> {
     initial_blocks: usize,
     /// The most blocks one decompression job takes: [`MAX_BATCH`], or more in tests.
     max_batch: usize,
+    // Idle BAM fold workers can take decompression jobs. Reserve space
+    // for them only when starting the next read-ahead window.
+    next_helpers: usize,
 }
 
 impl<R> MultithreadedReader<R> {
+    // Available before the first read for an eager pool. A deferred
+    // reader can lend jobs only once its worker pool has started.
+    pub(crate) fn ready_jobs(&mut self, helpers: NonZero<usize>) -> Option<threads::ReadyJobs> {
+        match &self.state {
+            State::Running { ready, .. } => Some(ready.clone()),
+            State::Paused((_, Some(pool))) => {
+                // At most double the usual window. A batched decoder
+                // already has more room per worker.
+                if self.max_batch < 2 * BLOCKS_PER_WORKER {
+                    self.next_helpers = helpers.get().min(self.worker_count.get());
+                }
+                Some(pool.ready_jobs())
+            }
+            State::Paused((_, None)) => None,
+            State::Done => None,
+        }
+    }
+
     /// Sets how many extra decoded blocks to retain for overlapping seeks.
     ///
     /// The default is zero. After the first absolute seek, up to `blocks`
@@ -342,6 +363,7 @@ where
             serial: false,
             initial_blocks,
             max_batch: MAX_BATCH,
+            next_helpers: 0,
         }
     }
 
@@ -400,7 +422,8 @@ where
                 }
             },
         };
-        let buffer_count = buffer_count(self.worker_count.get(), self.max_batch);
+        let helpers = mem::take(&mut self.next_helpers);
+        let buffer_count = buffer_count(self.worker_count.get() + helpers, self.max_batch);
         self.expand_after = self.expand_after.min(buffer_count);
 
         let (read_tx, read_rx) = crossbeam_channel::bounded(buffer_count);
@@ -492,7 +515,7 @@ where
         self.expand_after -= 1;
         if self.expand_after == 0 {
             let initial = self.worker_count.get() + NON_WORKER_COUNT;
-            let full = buffer_count(self.worker_count.get(), self.max_batch);
+            let full = recycle_tx.capacity().expect("bounded buffer queue");
             // The channel has capacity for `full` buffers. An indexed seek
             // only started `initial` of them. Release the remainder once.
             for _ in initial..full {
@@ -682,6 +705,7 @@ where
     R: Read + Send + Seek + 'static,
 {
     fn seek_to_virtual_position(&mut self, pos: VirtualPosition) -> io::Result<VirtualPosition> {
+        self.next_helpers = 0;
         // Overlapping queries often revisit the current block. Keep its
         // validated bytes and all the frames already being decoded.
         if self.can_rewind && self.buffer.block.seek_within(pos) {

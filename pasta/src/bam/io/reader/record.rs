@@ -151,7 +151,7 @@ where
                 let Some(len) = checked_size(reader)? else {
                     return Ok(());
                 };
-                read_core(reader, &mut head, len).map_err(|e| body_error(e, len))?;
+                read_split(reader, &mut head, len, |_| {}).map_err(|e| body_error(e, len))?;
                 &head[..]
             } else {
                 read_record_bytes(reader, &mut scratch)?
@@ -164,17 +164,18 @@ where
 }
 
 // Keep the same validation order as read_block, including for malformed
-// records larger than MAX_STEP. Always consume the whole body before the
-// callback so it cannot report a truncated record or leave a partial tail.
-fn read_core(
+// records larger than MAX_STEP. The caller discards any partial bytes on error.
+fn read_split(
     reader: &mut impl BufRead,
     head: &mut [u8; MIN_BLOCK_SIZE],
     len: usize,
+    mut append: impl FnMut(&[u8]),
 ) -> io::Result<()> {
     reader.read_exact(head)?;
     if len > MAX_STEP {
         check_fixed_fields(head, len)?;
     }
+    append(head);
     let mut remaining = len - MIN_BLOCK_SIZE;
     while remaining != 0 {
         let bytes = match reader.fill_buf() {
@@ -185,11 +186,62 @@ fn read_core(
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let n = remaining.min(bytes.len());
+        append(&bytes[..n]);
         reader.consume(n);
         remaining -= n;
     }
     if len <= MAX_STEP {
         check_fixed_fields(head, len)?;
+    }
+    Ok(())
+}
+
+// Put complete, checked records into a batch. Copy contiguous
+// records together, including their original length prefixes. Append a
+// split body directly in fragments so it never needs a second buffer.
+pub(super) fn read_batch(
+    reader: &mut impl BufRead,
+    dst: &mut Vec<u8>,
+    target: usize,
+) -> io::Result<()> {
+    while dst.len() < target {
+        let src = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if src.is_empty() {
+            break;
+        }
+        let mut rest = src;
+        while let Some((record, next)) = split_record(rest) {
+            if let Err(e) = check_fixed_fields(record, record.len()) {
+                dst.extend_from_slice(&src[..src.len() - rest.len()]);
+                let used = src.len() - next.len();
+                reader.consume(used);
+                return Err(e);
+            }
+            rest = next;
+            if src.len() - rest.len() >= target - dst.len() {
+                break;
+            }
+        }
+        let used = src.len() - rest.len();
+        if used != 0 {
+            dst.extend_from_slice(&src[..used]);
+            reader.consume(used);
+        } else {
+            let Some(len) = checked_size(reader)? else {
+                break;
+            };
+            let start = dst.len();
+            dst.extend_from_slice(&(len as u32).to_le_bytes());
+            if let Err(e) = read_split(reader, &mut [0; MIN_BLOCK_SIZE], len, |part| {
+                dst.extend_from_slice(part)
+            }) {
+                dst.truncate(start);
+                return Err(body_error(e, len));
+            }
+        }
     }
     Ok(())
 }

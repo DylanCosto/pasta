@@ -51,6 +51,22 @@ impl<R: BufRead + Send> Reader<R> {
         &mut self,
         workers: NonZeroUsize,
         fold: F,
+        merge: M,
+    ) -> Result<(), E>
+    where
+        T: Default + Send,
+        F: Fn(&mut T, &RecordRef<'_>) -> io::Result<()> + Sync,
+        M: FnMut(T) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.fold_records_inner(workers, None, fold, merge)
+    }
+
+    fn fold_records_inner<T, F, M, E>(
+        &mut self,
+        workers: NonZeroUsize,
+        ready: Option<&crate::util::threads::ReadyJobs>,
+        fold: F,
         mut merge: M,
     ) -> Result<(), E>
     where
@@ -62,9 +78,10 @@ impl<R: BufRead + Send> Reader<R> {
         // Each buffer originates with a permit. Slow early batches thus
         // bound both queued data and the number of recycled buffers.
         let (recycle, free) = crossbeam_channel::unbounded::<Vec<u8>>();
-        ordered::run(
+        ordered::run_with_jobs(
             workers,
             None,
+            ready,
             |permits, tx| {
                 for id in 0.. {
                     if permits.recv().is_err() {
@@ -73,13 +90,7 @@ impl<R: BufRead + Send> Reader<R> {
                     let mut bytes = free
                         .try_recv()
                         .unwrap_or_else(|_| Vec::with_capacity(CAPACITY));
-                    let read = self.for_each_record_while(|record| {
-                        let src = record.as_ref();
-                        // The reader has checked the signed 32-bit length and fixed fields.
-                        bytes.extend_from_slice(&(src.len() as u32).to_le_bytes());
-                        bytes.extend_from_slice(src);
-                        Ok::<_, io::Error>(bytes.len() < TARGET)
-                    });
+                    let read = record::read_batch(self.get_mut(), &mut bytes, TARGET);
                     if bytes.is_empty() {
                         return read.map_err(|e| (id, e));
                     }
@@ -109,6 +120,39 @@ impl<R: BufRead + Send> Reader<R> {
                 read.map_err(Into::into)
             },
         )
+    }
+}
+
+impl<R: io::Read + Send + 'static> Reader<crate::bgzf::io::MultithreadedReader<R>> {
+    /// Folds BAM batches like [`Self::fold_records`], letting idle batch workers
+    /// help decompress BGZF blocks.
+    ///
+    /// `workers` is the number of batch workers in addition to the configured
+    /// BGZF workers. For example, use two of each to split four workers. Each
+    /// batch worker checks for a new batch before taking a decompression job.
+    /// When the BGZF pool exists but read-ahead has yet to start, it may
+    /// keep up to twice as many blocks in flight to feed the extra workers.
+    /// A deferred BGZF reader shares work only if its pool is already running
+    /// at the start of the fold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, fold or merge error in file order, with the
+    /// same read-ahead and partial-batch behavior as [`Self::fold_records`].
+    pub fn fold_records_shared<T, F, M, E>(
+        &mut self,
+        workers: NonZeroUsize,
+        fold: F,
+        merge: M,
+    ) -> Result<(), E>
+    where
+        T: Default + Send,
+        F: Fn(&mut T, &RecordRef<'_>) -> io::Result<()> + Sync,
+        M: FnMut(T) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        let ready = self.get_mut().ready_jobs(workers);
+        self.fold_records_inner(workers, ready.as_ref(), fold, merge)
     }
 }
 
@@ -197,5 +241,100 @@ mod tests {
                 assert_eq!(err.to_string(), fail);
             }
         }
+    }
+
+    #[test]
+    fn batch_errors_preserve_only_complete_checked_frames() -> io::Result<()> {
+        use std::io::BufReader;
+        let mut prefix = Vec::new();
+        append(&mut prefix, 8, 0);
+        append(&mut prefix, 10, 12);
+        let mut body = Vec::new();
+        append(&mut body, 12, 100);
+        for capacity in [1, 3, 4, 32, 33, 128, 512] {
+            for end in 1..body.len() {
+                let data = [prefix.as_slice(), &body[..end]].concat();
+                let mut reader = BufReader::with_capacity(capacity, data.as_slice());
+                let mut batch = Vec::new();
+                let err = record::read_batch(&mut reader, &mut batch, TARGET).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(batch, prefix);
+            }
+
+            let mut malformed = body.clone();
+            malformed[4 + 8] = 0; // Empty read name, including the missing NUL.
+            let data = [prefix.as_slice(), &malformed, &body].concat();
+            let mut reader = BufReader::with_capacity(capacity, data.as_slice());
+            let mut batch = Vec::new();
+            assert_eq!(
+                record::read_batch(&mut reader, &mut batch, TARGET)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(batch, prefix);
+            batch.clear();
+            record::read_batch(&mut reader, &mut batch, TARGET)?;
+            assert_eq!(batch, body);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_workers_keep_order_with_deferred_and_active_bgzf() -> io::Result<()> {
+        use crate::bgzf;
+        use std::io::{Cursor, Read, Write};
+
+        let mut raw = Vec::new();
+        let expected: Vec<_> = (0..64)
+            .map(|i| {
+                let q = (i * 31 % 251) as u8;
+                append(&mut raw, q, if i == 21 { TARGET + 3 } else { 65_387 });
+                q
+            })
+            .collect();
+        let mut compressed = bgzf::io::Writer::new(Vec::new());
+        compressed.write_all(&raw)?;
+        let bytes = compressed.finish()?;
+        for n in [1, 2, 4] {
+            let workers = NonZeroUsize::new(n).unwrap();
+            for prefix in [None, Some(0), Some(8)] {
+                let input = Cursor::new(bytes.clone());
+                let inner = if let Some(prefix) = prefix {
+                    bgzf::io::MultithreadedReader::with_deferred_start(workers, prefix, input)
+                } else {
+                    bgzf::io::MultithreadedReader::try_with_worker_count(workers, input)?
+                };
+                let mut reader = Reader::from(inner);
+                if prefix == Some(0) {
+                    // Materialize the deferred pool without consuming a byte.
+                    assert!(!reader.get_mut().fill_buf()?.is_empty());
+                }
+                let mut actual = Vec::new();
+                reader.fold_records_shared(
+                    workers,
+                    |part: &mut Vec<u8>, r| {
+                        part.push(r.mapping_quality().map_or(255, u8::from));
+                        Ok(())
+                    },
+                    |part| {
+                        actual.extend(part);
+                        Ok::<_, io::Error>(())
+                    },
+                )?;
+                assert_eq!(actual, expected);
+                assert_eq!(reader.get_mut().read(&mut [0; 1])?, 0);
+            }
+        }
+        let mut failed = Reader::from(bgzf::io::MultithreadedReader::new(Cursor::new(bytes)));
+        let e = failed
+            .fold_records_shared(
+                NonZeroUsize::new(2).unwrap(),
+                |_: &mut (), _| Ok(()),
+                |_| Err(io::Error::other("stop")),
+            )
+            .unwrap_err();
+        assert_eq!(e.to_string(), "stop");
+        Ok(())
     }
 }
