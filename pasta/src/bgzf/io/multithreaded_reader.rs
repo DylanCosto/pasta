@@ -26,6 +26,10 @@ type RecycleRx = Receiver<Buffer>;
 
 const NON_WORKER_COUNT: usize = 2;
 
+// Keep the first few data blocks on the caller. This covers a header
+// and early records without starting read-ahead for a short request.
+const INITIAL_BLOCKS: usize = 8;
+
 /// Blocks in flight per worker.
 const BLOCKS_PER_WORKER: usize = 4;
 
@@ -65,6 +69,10 @@ struct Buffer {
 ///
 /// This is a multithreaded BGZF reader that uses a thread pool to decompress block data. It places
 /// the inner reader on its own thread to read raw frames asynchronously.
+/// By default the worker pool is created immediately. The calling thread
+/// handles the first eight data blocks before starting asynchronous reads.
+/// Use [`Self::with_deferred_start`] to defer the pool as well or choose
+/// how many blocks to read on the calling thread.
 ///
 /// A panic of a decompression job or of the inner reader is re-raised on the calling thread when
 /// it reaches that block, or by [`Self::finish`].
@@ -258,7 +266,12 @@ where
         };
         let worker_count = NonZero::new(pool.current_num_threads()).unwrap_or(worker_count);
 
-        Ok(Self::paused(inner, worker_count, Some(pool), 0))
+        Ok(Self::paused(
+            inner,
+            worker_count,
+            Some(pool),
+            INITIAL_BLOCKS,
+        ))
     }
 
     /// Starts on the calling thread, then starts up to `worker_count` workers
@@ -924,8 +937,10 @@ mod tests {
     /// Returns BGZF data of many blocks, one of which holds the test panic marker.
     fn marked_data() -> io::Result<Vec<u8>> {
         let mut writer = crate::bgzf::io::Writer::new(Vec::new());
-        writer.write_all(&vec![b'x'; 1 << 17])?;
-        writer.flush()?;
+        for _ in 0..INITIAL_BLOCKS {
+            writer.write_all(b"prefix")?;
+            writer.flush()?;
+        }
         writer.write_all(PANIC_MARKER)?;
         writer.flush()?;
         writer.write_all(&vec![b'x'; 1 << 22])?;
@@ -1086,7 +1101,9 @@ mod tests {
                 rx,
                 chunk: Cursor::new(Vec::new()),
             };
-            let mut reader = MultithreadedReader::with_worker_count(NonZero::new(2).unwrap(), pipe);
+            // Exercise the asynchronous reader from the first frame.
+            let mut reader =
+                MultithreadedReader::with_deferred_start(NonZero::new(2).unwrap(), 0, pipe);
             reader.max_batch = 8;
             let mut buf = [0; 11];
             reader.read_exact(&mut buf)?;
@@ -1098,6 +1115,44 @@ mod tests {
             assert!(rest.is_empty());
             Ok(())
         })
+    }
+
+    #[test]
+    fn initial_blocks_keep_the_pool_but_do_not_read_ahead() -> io::Result<()> {
+        let mut writer = crate::bgzf::io::Writer::new(Vec::new());
+        let mut ends = Vec::new();
+        for i in 0..INITIAL_BLOCKS + 2 {
+            writer.write_all(&[i as u8])?;
+            writer.flush()?;
+            ends.push(writer.virtual_position());
+        }
+        let data = writer.finish()?;
+        let mut reader = MultithreadedReader::new(Cursor::new(data.clone()));
+        for (i, &end) in ends[..INITIAL_BLOCKS].iter().enumerate() {
+            assert_eq!(reader.fill_buf()?, &[i as u8]);
+            reader.consume(1);
+            assert!(matches!(reader.state, State::Paused((_, Some(_)))));
+            assert_eq!(reader.virtual_position(), end);
+            assert_eq!(reader.get_mut().position(), end.compressed());
+        }
+        assert_eq!(reader.fill_buf()?, &[INITIAL_BLOCKS as u8]);
+        assert!(matches!(reader.state, State::Running { .. }));
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest)?;
+        assert_eq!(rest, [INITIAL_BLOCKS as u8, INITIAL_BLOCKS as u8 + 1]);
+        assert_eq!(reader.finish()?.into_inner(), data);
+
+        // A consumer stopping before the transition gets the next frame
+        // back untouched, even on a non-seekable stream.
+        let mut reader = MultithreadedReader::new(std::io::BufReader::with_capacity(
+            1,
+            Cursor::new(data.clone()),
+        ));
+        assert_eq!(reader.fill_buf()?, &[0]);
+        let mut tail = Vec::new();
+        reader.finish()?.read_to_end(&mut tail)?;
+        assert_eq!(tail, &data[ends[0].compressed() as usize..]);
+        Ok(())
     }
 
     #[test]
@@ -1113,7 +1168,8 @@ mod tests {
             let mut reader =
                 MultithreadedReader::with_worker_count(workers, Cursor::new(compressed.clone()));
 
-            let mut buf = vec![0; 100_000];
+            // Read beyond the calling thread's initial blocks.
+            let mut buf = vec![0; INITIAL_BLOCKS * 65536 + 100_000];
             reader.read_exact(&mut buf)?;
 
             // As a caller that reports its progress does, between reads.
