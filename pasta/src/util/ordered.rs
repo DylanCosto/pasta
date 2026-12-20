@@ -16,6 +16,13 @@ pub(crate) const IN_FLIGHT_PER_WORKER: usize = 4;
 
 type Outcome<T> = thread::Result<io::Result<T>>;
 
+// Count the workers that actually started. A result waiting for an earlier
+// task holds the same permit as a task still running.
+fn window_size(workers: usize, read_ahead: Option<usize>) -> usize {
+    let limit = workers * IN_FLIGHT_PER_WORKER;
+    read_ahead.map_or(limit, |extra| limit.min(workers.saturating_add(extra)))
+}
+
 /// `send` must take a permit before each read and assign consecutive IDs
 /// starting at zero. A read error takes the next ID, so earlier tasks and
 /// errors are always merged first. Dropping the channels cancels the work.
@@ -23,6 +30,7 @@ type Outcome<T> = thread::Result<io::Result<T>>;
 /// before the worker starts processing tasks.
 pub(crate) fn run<State, Task, T, S, D, M, E>(
     workers: NonZeroUsize,
+    read_ahead: Option<usize>,
     send: S,
     decode: D,
     mut merge: M,
@@ -39,7 +47,7 @@ where
     thread::scope(|scope| {
         // The workers start first, fewer of them when the system cannot start them all.
         let idle = threads::start_idle_scoped(scope, workers)?;
-        let in_flight = idle.len() * IN_FLIGHT_PER_WORKER;
+        let in_flight = window_size(idle.len(), read_ahead);
         let (work_tx, work_rx) = crossbeam_channel::bounded::<(u64, Task)>(in_flight);
         let (done_tx, done_rx) = crossbeam_channel::bounded::<(u64, Outcome<T>)>(in_flight);
 
@@ -112,4 +120,21 @@ where
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_ahead_is_in_addition_to_workers_and_cannot_raise_the_limit() {
+        for n in [1, 2, 7, 16] {
+            let default = n * IN_FLIGHT_PER_WORKER;
+            assert_eq!(window_size(n, None), default);
+            assert_eq!(window_size(n, Some(0)), n);
+            assert_eq!(window_size(n, Some(2)), n + 2);
+            assert_eq!(window_size(n, Some(default)), default);
+            assert_eq!(window_size(n, Some(usize::MAX)), default);
+        }
+    }
 }

@@ -38,7 +38,7 @@ where
     /// accumulator, in query order, so folding and then merging gives what folding every record
     /// of every query in turn would. A record in more than one region is folded for each. At
     /// most a few slices per worker are read and not yet merged at any time, however slow one
-    /// slice is to decode.
+    /// slice is to decode. See [`Self::set_fold_read_ahead`] to tighten that limit.
     ///
     /// Records are decoded as the reader decodes them ([`Self::set_required_fields`],
     /// [`Self::set_required_tags`], [`Self::set_md_nm`]). To read them as BAM records, encode
@@ -107,6 +107,7 @@ where
 
         ordered::run(
             workers,
+            self.fold_read_ahead,
             |permits, tx| self.send_tasks(index, &queries, permits, tx),
             |_: &mut (), _, task: Task| {
                 let (id, interval) = queries[task.region];

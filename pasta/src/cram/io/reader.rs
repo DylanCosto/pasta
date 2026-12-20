@@ -61,6 +61,7 @@ pub struct Reader<R> {
     md_nm: MdNm,
     required_fields: Fields,
     required_tags: Tags,
+    fold_read_ahead: Option<usize>,
 }
 
 impl<R> Reader<R> {
@@ -225,6 +226,29 @@ where
     /// ```
     pub fn set_required_tags(&mut self, tags: Tags) {
         self.required_tags = tags;
+    }
+
+    /// Limits the number of tasks read ahead of the active workers in
+    /// [whole-file](Self::fold_records) and [indexed](Self::fold_queries) folds.
+    ///
+    /// A task is one container for a whole-file scan or one slice for a query.
+    /// The limit includes completed tasks waiting to merge in file order.
+    /// Pass `Some(0)` for at most one task per worker, or `Some(n)` to allow
+    /// `n` more tasks in total, up to the default of four tasks per worker.
+    /// `None` restores the default. A smaller window can save memory when
+    /// each accumulator holds a large output buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pasta::cram;
+    ///
+    /// let mut reader = cram::io::Reader::new(&[][..]);
+    /// // With four workers, keep at most six containers in flight.
+    /// reader.set_fold_read_ahead(Some(2));
+    /// ```
+    pub fn set_fold_read_ahead(&mut self, extra: Option<usize>) {
+        self.fold_read_ahead = extra;
     }
 
     /// Returns a CRAM header reader.

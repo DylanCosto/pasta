@@ -169,7 +169,8 @@ impl<R: Read + Send> Reader<R> {
     /// `fold` in record order for that container. Only the resulting `T` moves
     /// to the caller, which runs `merge`. Put ordered side effects in `merge`.
     /// A bounded number of containers can be in flight per worker, including
-    /// completed containers waiting for earlier ones.
+    /// completed containers waiting for earlier ones. To tighten the limit,
+    /// see [`Self::set_fold_read_ahead`].
     ///
     /// Respects [`Self::set_required_fields`], [`Self::set_required_tags`] and
     /// [`Self::set_md_nm`]. See [`Self::fold_queries`] for indexed regions.
@@ -223,6 +224,7 @@ impl<R: Read + Send> Reader<R> {
         let decoder = Decoder::new(self, header);
         ordered::run(
             workers,
+            self.fold_read_ahead,
             |permits, tx| {
                 for id in 0.. {
                     if permits.recv().is_err() {
@@ -323,46 +325,50 @@ mod tests {
 
         writer.try_finish(&header)?;
 
-        let mut reader = cram::io::Reader::new(Cursor::new(writer.into_inner()));
-        let header = reader.read_header()?;
+        let src = writer.into_inner();
         let workers = NonZeroUsize::new(2).expect("nonzero");
 
-        let mut names = Vec::new();
-        let mut merged = 0;
-        let mut most_retained = 0;
+        for extra in [None, Some(0), Some(2)] {
+            STARTED.store(0, Ordering::SeqCst);
+            let mut reader = cram::io::Reader::new(Cursor::new(&src));
+            let header = reader.read_header()?;
+            reader.set_fold_read_ahead(extra);
+            let mut names = Vec::new();
+            let mut merged = 0;
+            let mut most_retained = 0;
 
-        // The first container is slow, so the others finish first and wait for it.
-        reader.fold_records(
-            &header,
-            workers,
-            |acc: &mut Names, record| {
-                let name = record.name().map(|name| name.to_vec()).unwrap_or_default();
+            // The first container is slow, so the others finish first and wait for it.
+            reader.fold_records(
+                &header,
+                workers,
+                |acc: &mut Names, record| {
+                    let name = record.name().map(|name| name.to_vec()).unwrap_or_default();
 
-                if name == expected[0] {
-                    thread::sleep(Duration::from_millis(200));
-                }
+                    if name == expected[0] {
+                        thread::sleep(Duration::from_millis(200));
+                    }
 
-                acc.0.push(name);
-                Ok(())
-            },
-            |acc| {
-                // Containers started and not merged before this one, this one included.
-                most_retained = most_retained.max(STARTED.load(Ordering::SeqCst) - merged);
-                merged += 1;
-                names.extend(acc.0);
-                Ok::<_, io::Error>(())
-            },
-        )?;
+                    acc.0.push(name);
+                    Ok(())
+                },
+                |acc| {
+                    // Containers started and not merged before this one, this one included.
+                    most_retained = most_retained.max(STARTED.load(Ordering::SeqCst) - merged);
+                    merged += 1;
+                    names.extend(acc.0);
+                    Ok::<_, io::Error>(())
+                },
+            )?;
 
-        assert_eq!(names, expected);
-        assert_eq!(merged, 100);
+            assert_eq!(names, expected);
+            assert_eq!(merged, 100);
 
-        let bound = workers.get() * IN_FLIGHT_PER_WORKER;
-        assert!(
-            most_retained <= bound,
-            "{most_retained} containers retained, bound {bound}"
-        );
-
+            let bound = workers.get() + extra.unwrap_or(workers.get() * (IN_FLIGHT_PER_WORKER - 1));
+            assert!(
+                most_retained <= bound,
+                "{most_retained} containers retained, bound {bound}"
+            );
+        }
         Ok(())
     }
 }

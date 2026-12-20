@@ -69,6 +69,7 @@ where
 
     ordered::run(
         workers.min(count),
+        None,
         |permits, tx| {
             for i in 0..regions.len() {
                 if permits.recv().is_err() || tx.send((i as u64, i)).is_err() {

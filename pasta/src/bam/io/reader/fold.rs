@@ -64,6 +64,7 @@ impl<R: BufRead + Send> Reader<R> {
         let (recycle, free) = crossbeam_channel::unbounded::<Vec<u8>>();
         ordered::run(
             workers,
+            None,
             |permits, tx| {
                 for id in 0.. {
                     if permits.recv().is_err() {

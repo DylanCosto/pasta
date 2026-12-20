@@ -122,6 +122,7 @@ impl Builder {
             md_nm: self.md_nm,
             required_fields: self.required_fields,
             required_tags: self.required_tags,
+            fold_read_ahead: None,
         }
     }
 }
