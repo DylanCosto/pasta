@@ -90,7 +90,7 @@ where
     }
 
     fn query(&self, reference_sequence_id: usize, interval: Interval) -> io::Result<Vec<Chunk>> {
-        use super::optimize_chunks;
+        use super::collect_chunks;
 
         let reference_sequence = self
             .reference_sequences()
@@ -110,16 +110,12 @@ where
             .query(self.min_shift(), self.depth(), interval)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let chunks: Vec<_> = query_bins
-            .iter()
-            .flat_map(|bin| bin.chunks())
-            .copied()
-            .collect();
-
+        let chunks = query_bins
+            .into_iter()
+            .flat_map(|bin| bin.chunks().iter().copied());
         let min_offset = reference_sequence.min_offset(self.min_shift(), self.depth(), start);
-        let merged_chunks = optimize_chunks(&chunks, min_offset);
 
-        Ok(merged_chunks)
+        Ok(collect_chunks(chunks, min_offset))
     }
 
     fn last_first_record_start_position(&self) -> Option<bgzf::VirtualPosition> {
@@ -134,7 +130,7 @@ where
 /// htslib's `hts_itr_query` does: an end past the index's maximum position (or no end) is clamped
 /// to it, e.g. `chr1:1-999999999` for a whole chromosome, and an interval that starts past it
 /// holds nothing (`None`).
-fn resolve_interval<I>(
+pub(crate) fn resolve_interval<I>(
     min_shift: u8,
     depth: u8,
     interval: I,

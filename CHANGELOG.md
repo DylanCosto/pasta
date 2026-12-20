@@ -66,6 +66,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
+- Narrow BAI, CSI and tabix queries can look up just the overlapping bins.
+  The reader filters chunks before collecting them and merges them in place.
 - Whole-file conversions in `ntools view` can divide a worker budget
   between input, formatting and output. This includes BAM to SAM and
   eligible SAM or CRAM to BAM conversions. Parallel output uses bounded

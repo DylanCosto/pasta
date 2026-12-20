@@ -6,7 +6,7 @@ mod metadata;
 
 pub use self::{bin::Bin, index::Index, metadata::Metadata};
 
-use std::io;
+use std::{io, ops::RangeInclusive};
 
 use crate::bgzf;
 use crate::core::{Position, region::Interval};
@@ -98,6 +98,35 @@ where
         let bin_count = Bin::max_id(depth)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid depth"))?;
+
+        if self.bins.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // A small interval usually touches just one or two bins per
+        // level. Look up the candidates directly, keeping insertion order
+        // even when the file lists bins in an arbitrary order.
+        let width = usize::from(end).saturating_sub(usize::from(start)) >> min_shift;
+        if width.saturating_add(usize::from(depth) + 1) <= self.bins.len() / 8 {
+            let mut hits: Vec<_> = bin_ranges(start, end, min_shift, depth)
+                .flatten()
+                .filter_map(|id| self.bins.get_index_of(&id))
+                .collect();
+            hits.sort_unstable();
+            return Ok(hits.into_iter().map(|i| &self.bins[i]).collect());
+        }
+
+        // A deep CSI tree can have far more possible bins than entries.
+        // Keep scratch space bounded even on a whole-reference query.
+        if bin_count > 8 * 1024 * 1024 {
+            let ranges = bin_ranges(start, end, min_shift, depth);
+            return Ok(self
+                .bins
+                .iter()
+                .filter(|(id, _)| ranges.clone().any(|r| r.contains(id)))
+                .map(|(_, bin)| bin)
+                .collect());
+        }
 
         let mut region_bins = BitVec::from_elem(bin_count, false);
 
@@ -401,27 +430,26 @@ fn reg2bin(start: Position, end: Position, min_shift: u8, depth: u8) -> usize {
 
 // `CSIv1.pdf` (2020-07-21)
 #[allow(clippy::many_single_char_names)]
-fn reg2bins(start: Position, end: Position, min_shift: u8, depth: u8, bins: &mut BitVec) {
-    // [beg, end), 0-based
+// Both the maximum position and depth have already been checked.
+// Each level covers a contiguous interval of bin IDs.
+pub(crate) fn bin_ranges(
+    start: Position,
+    end: Position,
+    min_shift: u8,
+    depth: u8,
+) -> impl Iterator<Item = RangeInclusive<usize>> + Clone {
     let beg = usize::from(start) - 1;
-    let end = usize::from(end);
+    let last = usize::from(end) - 1;
+    (0..=depth).map(move |level| {
+        let offset = (1usize << (3 * level)) / 7;
+        let shift = min_shift + 3 * (depth - level);
+        offset + (beg >> shift)..=offset + (last >> shift)
+    })
+}
 
-    let end = end - 1;
-    let mut l = 0;
-    let mut t = 0;
-    let mut s = i32::from(min_shift) + i32::from(depth) * 3;
-
-    while l <= depth {
-        let b = t + (beg >> s);
-        let e = t + (end >> s);
-
-        for i in b..=e {
-            bins.set(i, true);
-        }
-
-        s -= 3;
-        t += 1 << (l * 3);
-        l += 1;
+fn reg2bins(start: Position, end: Position, min_shift: u8, depth: u8, bins: &mut BitVec) {
+    for i in bin_ranges(start, end, min_shift, depth).flatten() {
+        bins.set(i, true);
     }
 }
 
@@ -431,6 +459,43 @@ mod tests {
 
     const MIN_SHIFT: u8 = 14;
     const DEPTH: u8 = 5;
+
+    #[cfg(not(target_pointer_width = "16"))]
+    #[test]
+    fn narrow_queries_keep_bin_order() -> io::Result<()> {
+        let ids = (0..8192).rev().map(|id| {
+            let pos = bgzf::VirtualPosition::from(id as u64);
+            (id, Bin::new(vec![Chunk::new(pos, pos)]))
+        });
+        let r = ReferenceSequence::new(ids.collect(), Vec::new(), None);
+        for pos in [1, 16_384, 16_385, 100_000, 20_000_000] {
+            for len in [0, 1, 16_384, 131_072, 16_777_216] {
+                let start = Position::new(pos).unwrap();
+                let end = Position::new(pos + len).unwrap();
+                let mut bins = BitVec::from_elem(Bin::max_id(DEPTH).unwrap() + 1, false);
+                reg2bins(start, end, MIN_SHIFT, DEPTH, &mut bins);
+                let expected: Vec<_> = r
+                    .bins()
+                    .iter()
+                    .filter(|(id, _)| bins[**id])
+                    .map(|(_, bin)| bin)
+                    .collect();
+                assert_eq!(r.query(MIN_SHIFT, DEPTH, start..=end)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn deep_sparse_index_does_not_need_a_bitmap_for_every_possible_bin() -> io::Result<()> {
+        let far = Bin::max_id(15).unwrap();
+        let bins = [(far, Bin::new(Vec::new())), (0, Bin::new(Vec::new()))];
+        let r = ReferenceSequence::new(bins.into_iter().collect(), Vec::new(), None);
+        assert_eq!(r.query(14, 15, ..)?.len(), 2);
+        assert_eq!(r.query(14, 15, ..=Position::MIN)?.len(), 1);
+        Ok(())
+    }
 
     #[cfg(not(target_pointer_width = "16"))]
     #[test]
