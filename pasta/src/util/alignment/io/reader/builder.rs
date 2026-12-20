@@ -164,6 +164,9 @@ impl Builder {
 
     /// Builds a [`ParallelReader`] from a stream, including a pipe.
     ///
+    /// For a whole file on Linux, [`crate::util::io::open_sequential`]
+    /// can request extra read-ahead on the new handle.
+    ///
     /// The stream must be owned because BGZF decompression can read
     /// ahead on a background thread. A single worker uses serial BGZF
     /// with a separate worker for the fold. Auto-detected plain gzip is

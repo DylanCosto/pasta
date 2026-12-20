@@ -1,8 +1,50 @@
-//! Reading the start of a stream to detect its format, then reading the stream from its start.
+//! Sequential files and stream format detection.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+};
 
 use crate::bgzf::BGZF_HEADER_SIZE;
+
+/// Opens a file for a sequential scan, starting at byte zero.
+///
+/// On Linux this gives the kernel a best-effort `POSIX_FADV_SEQUENTIAL`
+/// hint for the new handle. Other targets use [`File::open`]. The file
+/// stays seekable and all reader checks still apply. This can help when
+/// reading a large file from storage. Measure on the target filesystem
+/// before adopting it. Use a separate handle for random access.
+///
+/// # Errors
+///
+/// Reports errors from [`File::open`]. A rejected hint is harmless.
+///
+/// # Examples
+///
+/// ```no_run
+/// # use std::{io, num::NonZeroUsize};
+/// use pasta::util::{alignment::io::reader::Builder, io::open_sequential};
+/// let file = open_sequential("reads.cram")?;
+/// let mut reader = Builder::default()
+///     .build_parallel_from_reader(file, NonZeroUsize::new(8).unwrap())?;
+/// let header = reader.read_header()?;
+/// # Ok::<_, io::Error>(())
+/// ```
+pub fn open_sequential<P: AsRef<Path>>(path: P) -> io::Result<File> {
+    let file = File::open(path)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: file owns this open descriptor for the duration of the
+        // call. Offset and length zero advise the entire file.
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+
+    Ok(file)
+}
 
 const GZIP_MAGIC_NUMBER: [u8; 2] = [0x1f, 0x8b];
 
@@ -134,6 +176,33 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn sequential_open_preserves_contents_and_offsets() -> io::Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let expected = std::fs::read(&path)?;
+        let mut file = open_sequential(&path)?;
+        assert_eq!(file.stream_position()?, 0);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, expected);
+        let mut second = open_sequential(&path)?;
+        second.seek(SeekFrom::Start(2))?;
+        let mut b = [0; 3];
+        second.read_exact(&mut b)?;
+        assert_eq!(&b, &expected[2..5]);
+        assert_eq!(file.stream_position()?, bytes.len() as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_open_reports_open_errors() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.missing");
+        assert_eq!(
+            open_sequential(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 
     /// A reader that returns at most `n` bytes per read, like a pipe.
     struct Trickle<'a>(&'a [u8], usize);

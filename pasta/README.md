@@ -74,6 +74,14 @@ fold into a fresh accumulator per batch. The merge callback runs on the caller
 in input order. Prefixes of failed batches can be lost, and read-ahead can
 advance the source beyond an error.
 
+For a whole file on Linux, try `util::io::open_sequential(path)?` with
+`build_parallel_from_reader`. The `alignments-seq` and `ml-sum-seq`
+example modes do this. Compare them with `alignments` and `ml-sum` on
+your own storage. The hint only requests sequential access on a new
+handle. It adds no threads and leaves checksum verification unchanged.
+Use the ordinary open for random indexed queries. On other platforms
+both modes use the ordinary open.
+
 On SAM, `fold_flags` normalizes the placement fields and skips copying the
 sequence, quality scores and tags. For BAM it skips the body after checking the fixed
 fields and frame length. On CRAM it reads FLAG and MAPQ and checks all block
