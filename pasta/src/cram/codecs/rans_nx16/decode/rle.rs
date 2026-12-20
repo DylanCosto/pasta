@@ -11,8 +11,7 @@ use crate::cram::{
 /// Expands the runs of `src`: a symbol of the run-length alphabet is followed, in the context,
 /// by how many more times it repeats. A run past the end of the output is cut short.
 ///
-/// A symbol without a run is written as a run of one, and a run length of one byte is taken
-/// or left without a branch, so that the loop branches on little that the data decides.
+/// A symbol outside the run-length alphabet is written once and consumes no length byte.
 pub fn decode(src: &[u8], ctx: &Context<'_>) -> io::Result<Vec<u8>> {
     let bytes = std::array::from_fn(|i| [i as u8]);
     expand::<1, 32>(src, ctx, &bytes)
@@ -35,6 +34,85 @@ pub(super) fn expand<const N: usize, const B: usize>(
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     let mut buf = vec![0; size];
     let (dst, _) = buf.as_chunks_mut::<N>();
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports AVX2. All accesses use checked slices.
+        unsafe {
+            expand_avx2::<N, B>(src, run_lens, &rle_alphabet, table, dst)?;
+        }
+        return Ok(buf);
+    }
+    expand_scalar::<N, B>(src, run_lens, &rle_alphabet, table, dst)?;
+    Ok(buf)
+}
+
+// Broadcast a symbol group across one or two vector stores. Without
+// AVX2 this costs more for packed runs, so keep the scalar loop below.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn expand_avx2<const N: usize, const B: usize>(
+    src: &[u8],
+    mut run_lens: &[u8],
+    rle_alphabet: &[bool; ALPHABET_SIZE],
+    table: &[[u8; N]; ALPHABET_SIZE],
+    dst: &mut [[u8; N]],
+) -> io::Result<()> {
+    const { assert!(B > 0 && B <= 128) };
+    let mut i = 0;
+    let mut symbols = src;
+    while !symbols.is_empty() && i < dst.len() {
+        // Each short run needs at most one length byte and B groups
+        // of output. Bound the whole inner loop once. A literal does
+        // not consume its speculative length.
+        let n = symbols.len().min(run_lens.len()).min((dst.len() - i) / B);
+        let mut used = 0;
+        for &sym in &symbols[..n] {
+            let code = usize::from(sym);
+            let take = usize::from(rle_alphabet[code]);
+            let repeat = usize::from(run_lens[0]) * take;
+            if repeat >= B {
+                break;
+            }
+
+            *dst[i..].first_chunk_mut::<B>().unwrap() = [table[code]; B];
+            run_lens = &run_lens[take..];
+            used += 1;
+            i += repeat + 1;
+        }
+        symbols = &symbols[used..];
+        if n > 0 && used == n {
+            continue;
+        }
+
+        // Long or multibyte run, or the end of either buffer.
+        // The run can extend beyond the requested output.
+        let code = usize::from(symbols[0]);
+        symbols = &symbols[1..];
+        let repeat = if rle_alphabet[code] {
+            read_uint7_as(&mut run_lens)?
+        } else {
+            0usize
+        };
+        let rest = &mut dst[i..];
+        let count = repeat.min(rest.len() - 1) + 1;
+        rest[..count].fill(table[code]);
+        i += count;
+    }
+
+    if i < dst.len() {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+
+    Ok(())
+}
+
+fn expand_scalar<const N: usize, const B: usize>(
+    src: &[u8],
+    mut run_lens: &[u8],
+    rle_alphabet: &[bool; ALPHABET_SIZE],
+    table: &[[u8; N]; ALPHABET_SIZE],
+    dst: &mut [[u8; N]],
+) -> io::Result<()> {
     let mut i = 0;
 
     for &sym in src {
@@ -72,7 +150,7 @@ pub(super) fn expand<const N: usize, const B: usize>(
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
     }
 
-    Ok(buf)
+    Ok(())
 }
 
 fn read_rle_alphabet(src: &mut &[u8]) -> io::Result<[bool; ALPHABET_SIZE]> {
@@ -153,5 +231,91 @@ mod tests {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof
             ));
         }
+    }
+
+    #[test]
+    fn test_mixed_run_windows() -> io::Result<()> {
+        fn check<const N: usize, const B: usize>() -> io::Result<()> {
+            let table = std::array::from_fn(|s| std::array::from_fn(|i| (s + i) as u8));
+            let mut symbols = Vec::new();
+            let mut lengths = vec![3, 1, 7, 255];
+            let mut expected = Vec::new();
+            let mut seed = 0x7452_dda1_u32;
+            for i in 0..2048 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let symbol = [0, 1, 7, 52, 255][(seed >> 8) as usize % 5];
+                symbols.push(symbol);
+                let mut repeat = 0;
+                if matches!(symbol, 1 | 7 | 255) {
+                    repeat = if i % 37 == 0 {
+                        [B - 1, B, B + 1, 127, 128, 300][i / 37 % 6]
+                    } else {
+                        (seed >> 28) as usize % 5
+                    };
+                    if repeat >= 128 {
+                        lengths.push(0x80 | (repeat >> 7) as u8);
+                    }
+                    lengths.push((repeat & 0x7f) as u8);
+                }
+                for _ in 0..=repeat {
+                    expected.extend_from_slice(&table[usize::from(symbol)]);
+                }
+            }
+
+            let size = expected.len() / N;
+            for len in [0, 1, B - 1, B, B + 1, 4 * B, size / 2, size - 1, size] {
+                let actual = expand::<N, B>(&symbols, &context(&lengths, len), &table)?;
+                assert_eq!(actual, expected[..len * N]);
+                let mut lens = &lengths[..];
+                let alphabet = read_rle_alphabet(&mut lens)?;
+                let mut scalar = vec![[0; N]; len];
+                expand_scalar::<N, B>(&symbols, lens, &alphabet, &table, &mut scalar)?;
+                assert_eq!(scalar.as_flattened(), actual);
+            }
+
+            // Every length is consumed. Force errors after many successful windows.
+            for (source, lens, len, kind) in [
+                (
+                    &symbols[..],
+                    &lengths[..],
+                    size + 1,
+                    io::ErrorKind::UnexpectedEof,
+                ),
+                (
+                    &symbols[..],
+                    &lengths[..lengths.len() - 1],
+                    size,
+                    io::ErrorKind::UnexpectedEof,
+                ),
+                (
+                    &symbols[..symbols.len() - 1],
+                    &lengths[..],
+                    size,
+                    io::ErrorKind::UnexpectedEof,
+                ),
+                (
+                    &[1][..],
+                    &[1, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 1][..],
+                    B * 16,
+                    io::ErrorKind::InvalidData,
+                ),
+            ] {
+                let err = expand::<N, B>(source, &context(lens, len), &table).unwrap_err();
+                assert_eq!(err.kind(), kind);
+                let mut bytes = lens;
+                let alphabet = read_rle_alphabet(&mut bytes)?;
+                let mut scalar = vec![[0; N]; len];
+                let err = expand_scalar::<N, B>(source, bytes, &alphabet, &table, &mut scalar)
+                    .unwrap_err();
+                assert_eq!(err.kind(), kind);
+            }
+
+            Ok(())
+        }
+
+        check::<1, 32>()?;
+        check::<2, 32>()?;
+        check::<4, 16>()?;
+        check::<8, 8>()
     }
 }
