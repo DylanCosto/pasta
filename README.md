@@ -86,6 +86,13 @@ Cargo workspace and compare both CLIs with matched outputs. The
 [scan example](pasta/README.md#choosing-a-scan) shows how to select fields and
 reuse buffers in a downstream application.
 
+For multithreaded long-read input, start with the source checkout's
+`util::alignment::io::ParallelReader`. `fold_flags` handles FLAG and
+MAPQ across SAM, BAM and CRAM. `fold_records` lends native records
+to workers and merges results in input order. The
+[long-read examples](pasta/README.md#choosing-a-scan) include indexed
+scans and direct access to byte arrays in BAM and CRAM.
+
 The largest speedups, as wall time on a 24-vCPU Intel Xeon VM: ntools and vtools against samtools
 and bcftools 1.24, with the same threads in both tools, and the pasta library against
 [noodles](https://github.com/zaeleus/noodles) 0.119.0, single-threaded. The ntools rows were

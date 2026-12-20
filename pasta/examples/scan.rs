@@ -19,7 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    const MODES: &str = "expected alignments, bam, bam-indexed, cram, cram-fold, cram-select, \
+    const MODES: &str = "expected alignments, ml-sum, bam, bam-indexed, cram, cram-fold, cram-select, \
         cram-indexed, sites, gt, ac or ac-fold";
     let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
@@ -34,6 +34,7 @@ fn main() -> Result<()> {
 
     let count = match mode.as_str() {
         "alignments" => mapped_alignments(&path, workers()?)?,
+        "ml-sum" => ml_sum(&path, workers()?)?,
         "bam" => {
             let src = BufReader::with_capacity(256 * 1024, File::open(&path)?);
             if count_arg.is_some() {
@@ -118,6 +119,59 @@ fn mapped_alignments(path: &str, workers: NonZeroUsize) -> io::Result<u64> {
         },
     )?;
     Ok(mapped)
+}
+
+// Sum every encoded ML byte as a consistency check. BAM and CRAM lend
+// contiguous byte slices. SAM stores decimal values, so use its typed iterator.
+fn ml_sum(path: &str, workers: NonZeroUsize) -> io::Result<u64> {
+    use pasta::{
+        cram::io::reader::Tags,
+        sam::alignment::record::data::field::{
+            Tag, Value,
+            value::{Array, array::Subtype},
+        },
+        util::alignment::{RecordRef, io::reader::Builder},
+    };
+
+    let mut reader = Builder::default().build_parallel_from_path(path, workers)?;
+    let header = reader.read_header()?;
+    let tag = Tag::BASE_MODIFICATION_PROBABILITIES;
+    reader.set_cram_projection(Fields::DATA, Tags::Only(vec![tag]));
+    let mut sum = 0;
+    let invalid_type = || io::Error::new(io::ErrorKind::InvalidData, "expected ML:B:C");
+    reader.fold_records(
+        &header,
+        |part: &mut u64, record| {
+            let array = match record {
+                RecordRef::Bam(r) => r.data().get_raw_array(&tag).transpose()?,
+                RecordRef::Cram(r) => r.get_raw_array(&tag).transpose()?,
+                RecordRef::Sam(r) => {
+                    match r.data().get(&tag).transpose()? {
+                        None => {}
+                        Some(Value::Array(Array::UInt8(values))) => {
+                            for v in values.iter() {
+                                *part += u64::from(v?);
+                            }
+                        }
+                        _ => return Err(invalid_type()),
+                    }
+                    return Ok(());
+                }
+            };
+            if let Some((subtype, bytes)) = array {
+                if subtype != Subtype::UInt8 {
+                    return Err(invalid_type());
+                }
+                *part += bytes.iter().map(|&v| u64::from(v)).sum::<u64>();
+            }
+            Ok(())
+        },
+        |part| {
+            sum += part;
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    Ok(sum)
 }
 
 enum CramScan {

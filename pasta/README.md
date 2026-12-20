@@ -29,6 +29,7 @@ The APIs below are in the source checkout, pending release. Run the
 
 ```sh
 cargo run --release -p pasta-hts --example scan -- alignments long-reads.bam 8
+cargo run --release -p pasta-hts --example scan -- ml-sum long-reads.cram 8
 cargo run --release -p pasta-hts --example scan -- bam sample.bam
 cargo run --release -p pasta-hts --example scan -- bam long-reads.bam 4
 cargo run --release -p pasta-hts --example scan -- bam-indexed long-reads.bam 16
@@ -82,6 +83,13 @@ to borrow an array, or use `decode_into(&header, &mut dst)` for a reusable
 owned copy. For reference-based CRAM configure the builder's reference
 repository before decoding sequence. `set_cram_projection` limits the fields
 and tags returned on CRAM. It has no effect on `fold_flags`.
+
+The `ml-sum` example sums the bytes of `ML:B:C` as a consistency check.
+It borrows contiguous arrays on BAM and CRAM, reads decimal values on
+SAM and skips records without the tag. The CRAM projection requests
+only that tag and its dependencies. Try it on the same alignments stored
+in several formats. A matching sum checks one column, so use a full
+record comparison to check a conversion.
 
 A VCF projection skips validation of the omitted columns. Use `Unpack::ALL`
 for a complete decode, particularly if overlap depends on INFO/END, SVLEN

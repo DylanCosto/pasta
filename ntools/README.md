@@ -96,6 +96,19 @@ blocks. Results and `--save-counts` totals are merged in input order.
 Region and BED queries, record edits and a separate rejected output keep
 their usual paths.
 
+For SAM input, `view -c` with only FLAG and MAPQ filters normalizes
+placement fields, then skips copying the sequence, scores and optional
+fields. A count can therefore succeed even if an omitted tag is invalid.
+Use a conversion when those fields also need to be parsed.
+
+On eligible whole-file SAM or CRAM to BAM conversions, `view` can divide
+the workers between record encoding and BGZF compression. With CRAM
+input, `-@ 4` or higher and compressed output, roughly one quarter of
+the workers decode containers. Level 1 gets at least two decoders.
+With SAM input, the split depends on the compression level and number
+of workers. A worker waiting for more records can also compress a block.
+The output remains in input order.
+
 A typical duplicate-marking pipeline is unchanged apart from the program name:
 
 ```sh

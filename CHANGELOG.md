@@ -7,6 +7,17 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Added
 
+- `util::alignment::io::ParallelReader` detects SAM, BAM and CRAM and
+  merges worker results in file order. Use `fold_flags` for FLAG and MAPQ
+  or `fold_records` for borrowed `util::alignment::RecordRef` values.
+  The latter can project CRAM fields and tags or decode complete records
+  into reusable buffers.
+- SAM readers have `read_normalized_record_prefix` for the fields through
+  TLEN, and `fold_normalized_records` for parallel processing of whole
+  records. `fold_normalized_records_shared` and the CRAM reader's
+  `fold_records_shared` allow idle workers to help a BGZF pool.
+- CRAM records have `append_bam_record` for writing directly into a batch
+  of length-prefixed BAM records.
 - The BAM, CRAM and variant readers have `for_each_record` and
   `for_each_record_while`. See the [scan example](pasta/examples/scan.rs).
   BAM borrows encoded records from the reader where possible. CRAM respects
@@ -55,6 +66,18 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
+- Whole-file conversions in `ntools view` can divide a worker budget
+  between input, formatting and output. This includes BAM to SAM and
+  eligible SAM or CRAM to BAM conversions. Parallel output uses bounded
+  queues of complete batches.
+- BGZF writers offer complete frames to the sink in a single write and
+  retry short writes. CRAM readers use the same CRC32 backend as BGZF.
+- Converting borrowed alignments to `RecordBuf` uses bulk sequence and
+  quality score operations. SAM and BAM writers use contiguous byte
+  arrays when available. BAM encoding packs bases with AVX2 on supported
+  x86-64 machines and keeps the scalar path on other targets.
+- `ntools view -c` skips copying SEQ, QUAL and tags for whole-file SAM
+  counts that only use FLAG and MAPQ. Placement normalization is unchanged.
 - `ntools view -c` uses the fixed-field scan for compatible sequential
   BAM counts. Reads crossing BGZF boundaries no longer need a full
   record buffer on this path.
@@ -119,6 +142,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- `bgzf::io::raw::deflate_frame` rejects uncompressed blocks larger than
+  64 KiB even when they would compress to a smaller frame.
 - CRAM array tags with missing or extra element bytes return an error
   during decoding. A truncated multibyte element could previously panic
   during iteration.
