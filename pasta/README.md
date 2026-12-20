@@ -82,8 +82,11 @@ For a whole file on Linux, try `util::io::open_sequential(path)?` with
 example modes do this. Compare them with `alignments` and `ml-sum` on
 your own storage. The hint only requests sequential access on a new
 handle. It adds no threads and leaves checksum verification unchanged.
-Use the ordinary open for random indexed queries. On other platforms
-both modes use the ordinary open.
+For large files, `util::io::PrefetchedFile::open(path)?` also requests
+data a few MiB ahead of each read. Try the `alignments-prefetch` and
+`ml-sum-prefetch` example modes. The extra hints may increase CPU time.
+Use an ordinary handle for random queries. Outside Linux all three modes
+use ordinary file I/O.
 
 On SAM, `fold_flags` normalizes the placement fields and skips copying the
 sequence, quality scores and tags. For BAM it skips the body after checking the fixed
@@ -142,7 +145,10 @@ Try `cram-select` for this path. `cram-indexed` also looks for a `.cram.crai`
 beside the input. Both modes skip checksums for the payloads they skip.
 `fold_indexed_selected_records` uses a complete matching CRAI and a fresh
 stream per worker. An 8 KiB `BufReader` limits unnecessary read-ahead. Gains
-depend on the file's block layout, caching and storage latency.
+depend on the file's block layout, caching and storage latency. To try
+smaller read-ahead on Linux, use `util::io::open_random_access` for each
+handle as in `cram-indexed-random`. This mode also skips checksums for
+unselected external blocks.
 
 If each CRAM fold result holds many MiB of output, use
 `reader.set_fold_read_ahead(Some(2))`. Four workers then allow at most

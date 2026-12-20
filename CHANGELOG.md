@@ -12,7 +12,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `bam::bai::fs::read_packed` returns a `PackedIndex` for queries and
   parallel scans, keeping chunk and interval arrays in their encoded form.
 - `util::io::open_sequential` opens a file with a best-effort Linux
-  read-ahead hint for whole-file scans.
+  read-ahead hint for whole-file scans. `util::io::PrefetchedFile::open`
+  also requests a bounded window ahead of the current file position.
+  `open_random_access` gives a sparse-access hint on a separate handle.
 - `util::alignment::io::ParallelReader` detects SAM, BAM and CRAM and
   merges worker results in file order. Use `fold_flags` for FLAG and MAPQ
   or `fold_records` for borrowed `util::alignment::RecordRef` values.

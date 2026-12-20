@@ -14,7 +14,7 @@ use pasta::{
     sam::alignment::Record as _,
     util::{
         alignment::io::{ParallelReader, reader::Builder},
-        io::open_sequential,
+        io::{PrefetchedFile, open_sequential},
     },
     variant::{self, GetError, Unpack},
 };
@@ -23,8 +23,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    const MODES: &str = "expected alignments, alignments-seq, ml-sum, ml-sum-seq, bam, bam-indexed, cram, cram-fold, cram-select, \
-        cram-indexed-checked, cram-indexed, sites, gt, ac or ac-fold";
+    const MODES: &str = "expected alignments, alignments-seq, alignments-prefetch, \
+        ml-sum, ml-sum-seq, ml-sum-prefetch, bam, bam-indexed, cram, cram-fold, \
+        cram-select, cram-indexed-checked, cram-indexed, cram-indexed-random, \
+        sites, gt, ac or ac-fold";
     let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
 
@@ -37,10 +39,17 @@ fn main() -> Result<()> {
     };
 
     let count = match mode.as_str() {
-        "alignments" | "alignments-seq" | "ml-sum" | "ml-sum-seq" => {
+        "alignments"
+        | "alignments-seq"
+        | "alignments-prefetch"
+        | "ml-sum"
+        | "ml-sum-seq"
+        | "ml-sum-prefetch" => {
             let workers = workers()?;
             let builder = Builder::default();
-            let reader = if mode.ends_with("-seq") {
+            let reader = if mode.ends_with("-prefetch") {
+                builder.build_parallel_from_reader(PrefetchedFile::open(&path)?, workers)?
+            } else if mode.ends_with("-seq") {
                 builder.build_parallel_from_reader(open_sequential(&path)?, workers)?
             } else {
                 builder.build_parallel_from_path(&path, workers)?
@@ -66,6 +75,7 @@ fn main() -> Result<()> {
         "cram-select" => mapped_cram(&path, CramScan::Selected(workers()?))?,
         "cram-indexed-checked" => mapped_cram(&path, CramScan::IndexedChecked(workers()?))?,
         "cram-indexed" => mapped_cram(&path, CramScan::Indexed(workers()?))?,
+        "cram-indexed-random" => mapped_cram(&path, CramScan::IndexedRandom(workers()?))?,
         "sites" => biallelic_sites(&path)?,
         "gt" => non_reference_alleles(&path)?,
         "ac" => count_alternates(&path, None)?,
@@ -194,10 +204,17 @@ enum CramScan {
     IndexedChecked(NonZeroUsize),
     Selected(NonZeroUsize),
     Indexed(NonZeroUsize),
+    IndexedRandom(NonZeroUsize),
 }
 
 fn mapped_cram(path: &str, scan: CramScan) -> io::Result<u64> {
-    let open = || File::open(path).map(BufReader::new);
+    let open = || {
+        if matches!(scan, CramScan::IndexedRandom(_)) {
+            pasta::util::io::open_random_access(path).map(BufReader::new)
+        } else {
+            File::open(path).map(BufReader::new)
+        }
+    };
     let mut reader = cram::io::Reader::new(open()?);
     let header = reader.read_header()?;
     reader.set_required_fields(Fields::FLAGS | Fields::MAPPING_QUALITY);
@@ -222,11 +239,11 @@ fn mapped_cram(path: &str, scan: CramScan) -> io::Result<u64> {
             let index = cram::fs::read_associated_index(path)?;
             reader.fold_indexed_records(&header, &index, n, open, count, merge)?;
         }
-        // These last two modes seek past unused external blocks and their
+        // These selective modes seek past unused external blocks and their
         // CRCs. Use a trusted, immutable file and a complete matching CRAI
         // for the indexed scan.
         CramScan::Selected(n) => reader.fold_selected_records(&header, n, count, merge)?,
-        CramScan::Indexed(n) => {
+        CramScan::Indexed(n) | CramScan::IndexedRandom(n) => {
             let index = cram::fs::read_associated_index(path)?;
             reader.fold_indexed_selected_records(&header, &index, n, open, count, merge)?;
         }

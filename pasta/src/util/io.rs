@@ -1,4 +1,8 @@
-//! Sequential files and stream format detection.
+//! File access hints and stream format detection.
+
+mod prefetched_file;
+
+pub use self::prefetched_file::PrefetchedFile;
 
 use std::{
     fs::File,
@@ -35,15 +39,37 @@ pub fn open_sequential<P: AsRef<Path>>(path: P) -> io::Result<File> {
     let file = File::open(path)?;
 
     #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-
-        // SAFETY: file owns this open descriptor for the duration of the
-        // call. Offset and length zero advise the entire file.
-        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
-    }
-
+    advise(&file, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
     Ok(file)
+}
+
+/// Opens a file for sparse reads, starting at byte zero.
+///
+/// On Linux this requests `POSIX_FADV_RANDOM` on the new handle. It can
+/// reduce unnecessary read-ahead when many small reads are separated by
+/// large seeks. For example, each worker in a selective CRAM scan can
+/// open a fresh file this way. This can cost throughput on a dense scan.
+/// Other targets use an ordinary [`File::open`].
+///
+/// # Errors
+///
+/// Reports errors from [`File::open`]. A rejected hint is harmless.
+pub fn open_random_access<P: AsRef<Path>>(path: P) -> io::Result<File> {
+    let file = File::open(path)?;
+    #[cfg(target_os = "linux")]
+    advise(&file, 0, 0, libc::POSIX_FADV_RANDOM);
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn advise(file: &File, start: u64, length: u64, hint: libc::c_int) -> bool {
+    use std::os::fd::AsRawFd;
+    let (Ok(start), Ok(length)) = (start.try_into(), length.try_into()) else {
+        return false;
+    };
+    // SAFETY: file owns this open descriptor for the duration of the
+    // call. Zero offset and length advise the entire file.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), start, length, hint) == 0 }
 }
 
 const GZIP_MAGIC_NUMBER: [u8; 2] = [0x1f, 0x8b];
@@ -186,7 +212,7 @@ mod tests {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         assert_eq!(bytes, expected);
-        let mut second = open_sequential(&path)?;
+        let mut second = open_random_access(&path)?;
         second.seek(SeekFrom::Start(2))?;
         let mut b = [0; 3];
         second.read_exact(&mut b)?;
