@@ -1,6 +1,7 @@
 use std::{
     fs::File,
     io::{self, BufReader, Read},
+    num::NonZeroUsize,
     path::Path,
 };
 
@@ -11,7 +12,7 @@ use crate::fasta;
 use crate::sam;
 
 use super::Reader;
-use crate::util::alignment::io::{CompressionMethod, Format};
+use crate::util::alignment::io::{CompressionMethod, Format, ParallelReader};
 
 /// An alignment reader builder.
 #[derive(Default)]
@@ -123,16 +124,7 @@ impl Builder {
         let mut reader = reader;
         let prefix = read_detection_prefix(&mut reader)?;
 
-        let compression_method = match self.compression_method {
-            Some(compression_method) => compression_method,
-            None => detect_compression_method(&prefix),
-        };
-
-        let format = match self.format {
-            Some(format) => format,
-            None => detect_format(&prefix, compression_method)?,
-        };
-
+        let (format, compression_method) = self.detect(&prefix)?;
         let reader = BufReader::new(Rewound::new(prefix, reader));
 
         let inner = match (format, compression_method) {
@@ -158,6 +150,58 @@ impl Builder {
         };
 
         Ok(Reader(inner))
+    }
+
+    /// Builds a whole-file reader for ordered parallel folds.
+    /// The format and compression are detected unless explicitly set.
+    pub fn build_parallel_from_path<P: AsRef<Path>>(
+        self,
+        path: P,
+        workers: NonZeroUsize,
+    ) -> io::Result<ParallelReader> {
+        self.build_parallel_from_reader(File::open(path)?, workers)
+    }
+
+    /// Builds a [`ParallelReader`] from a stream, including a pipe.
+    ///
+    /// The stream must be owned because BGZF decompression can read
+    /// ahead on a background thread. A single worker uses serial BGZF
+    /// with a separate worker for the fold. Auto-detected plain gzip is
+    /// decompressed sequentially before distributing record batches.
+    pub fn build_parallel_from_reader<R: Read + Send + 'static>(
+        self,
+        mut reader: R,
+        workers: NonZeroUsize,
+    ) -> io::Result<ParallelReader> {
+        use crate::util::io::{Rewound, bgzf_block_size, read_detection_prefix};
+
+        let prefix = read_detection_prefix(&mut reader)?;
+        let (format, compression) = self.detect(&prefix)?;
+        let gzip = self.compression_method.is_none()
+            && compression.is_some()
+            && bgzf_block_size(&prefix).is_none();
+        ParallelReader::from_prefix(
+            Rewound::new(prefix, reader),
+            format,
+            compression,
+            gzip,
+            self.reference_sequence_repository,
+            workers,
+        )
+    }
+
+    fn detect(&self, prefix: &[u8]) -> io::Result<(Format, Option<CompressionMethod>)> {
+        let compression_method = match self.compression_method {
+            Some(compression_method) => compression_method,
+            None => detect_compression_method(prefix),
+        };
+
+        let format = match self.format {
+            Some(format) => format,
+            None => detect_format(prefix, compression_method)?,
+        };
+
+        Ok((format, compression_method))
     }
 }
 

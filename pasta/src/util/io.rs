@@ -30,7 +30,7 @@ where
 }
 
 /// Returns the size of the BGZF block whose header starts `src`, if it is one.
-fn bgzf_block_size(src: &[u8]) -> Option<usize> {
+pub(crate) fn bgzf_block_size(src: &[u8]) -> Option<usize> {
     const BGZF_SUBFIELD: [u8; 4] = [b'B', b'C', 0x02, 0x00];
 
     let header = src.get(..BGZF_HEADER_SIZE)?;
