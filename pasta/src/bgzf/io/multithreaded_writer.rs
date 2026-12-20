@@ -411,10 +411,17 @@ mod tests {
     fn writer_reuses_slots_across_laps_and_flushes() {
         use std::io::Read;
 
-        for n in [1, 4] {
+        for (n, shared) in [(1, false), (4, false), (1, true), (2, true), (3, true)] {
             within_timeout(move || {
-                let mut writer =
-                    MultithreadedWriter::with_worker_count(NonZero::new(n).unwrap(), Vec::new());
+                let n = NonZero::new(n).unwrap();
+                let mut writer = if shared {
+                    let pool = crate::bgzf::io::WorkerPool::new(n).unwrap();
+                    Builder::default()
+                        .set_worker_pool(&pool)
+                        .build_from_writer(Vec::new())
+                } else {
+                    MultithreadedWriter::with_worker_count(n, Vec::new())
+                };
                 let mut expected = Vec::new();
                 let mut block = vec![0; MAX_BUF_SIZE];
                 for i in 0..64 {

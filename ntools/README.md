@@ -103,8 +103,8 @@ Use a conversion when those fields also need to be parsed.
 
 On eligible whole-file SAM or CRAM to BAM conversions, `view` can divide
 the workers between record encoding and BGZF compression. With CRAM
-input, `-@ 4` or higher and compressed output, roughly one quarter of
-the workers decode containers. Level 1 gets at least two decoders.
+input, `-@ 4` or higher and compressed output, a quarter of the workers
+decode containers, rounded up with a minimum of two.
 With SAM input, the split depends on the compression level and number
 of workers. A worker waiting for more records can also compress a block.
 The output remains in input order.

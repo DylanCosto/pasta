@@ -69,7 +69,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - Whole-file conversions in `ntools view` can divide a worker budget
   between input, formatting and output. This includes BAM to SAM and
   eligible SAM or CRAM to BAM conversions. Parallel output uses bounded
-  queues of complete batches.
+  queues of complete batches. For compressed BAM output at four or more
+  workers, eligible CRAM conversions decode at least two containers at once.
 - BGZF writers offer complete frames to the sink in a single write and
   retry short writes. CRAM readers use the same CRC32 backend as BGZF.
 - Converting borrowed alignments to `RecordBuf` uses bulk sequence and
@@ -84,7 +85,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - A multithreaded BGZF reader can decompress queued blocks while waiting
   for the next result, without spawning extra threads.
 - Multithreaded BGZF writers keep a bounded queue of blocks in flight
-  while earlier blocks finish compressing.
+  while earlier blocks finish compressing. With a shared pool of one to
+  three workers, the queue has room for up to eight extra blocks so idle
+  threads can help compress.
 - BAI, CSI and tabix readers reserve space for up to 4096 chunks per bin
   before loading the offsets. Larger lists grow as the reader fills them.
 - Indexed BAM scans plan splits one reference at a time to reduce peak memory

@@ -45,7 +45,10 @@ impl Builder {
 
     /// Uses an existing BGZF worker pool for compression.
     ///
-    /// A later call to [`Self::set_worker_count`] requests a new pool instead.
+    /// The writer reserves a larger queue for pools with fewer than four
+    /// workers so idle threads can help compress. It buffers up to eight
+    /// additional blocks. A later call to [`Self::set_worker_count`]
+    /// requests a new pool instead.
     pub fn set_worker_pool(mut self, pool: &super::super::WorkerPool) -> Self {
         self.pool = Some(pool.clone());
         self
@@ -103,6 +106,7 @@ impl Builder {
     {
         use super::{State, spawn_writer};
 
+        let shared = self.pool.is_some();
         let pool = if let Some(pool) = self.pool {
             pool.0
         } else {
@@ -116,7 +120,16 @@ impl Builder {
         // A slow block at the front of the queue must not drain all
         // compression work from the other workers. Limit queued buffers
         // even when the output is a slow pipe.
-        let capacity = 4 * worker_count + 1;
+        //
+        // On small shared pools, leave room for idle record workers
+        // to help. Size for up to four compressors, at most doubling
+        // the window so this writer alone fits in the pool's job queue.
+        let helpers = if shared {
+            4usize.saturating_sub(worker_count).min(worker_count)
+        } else {
+            0
+        };
+        let capacity = 4 * (worker_count + helpers) + 1;
         let (write_tx, write_rx) = crossbeam_channel::bounded(capacity);
         // The writer goes to its thread once it runs, so that it is returned when the thread
         // cannot be started.

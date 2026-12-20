@@ -563,10 +563,9 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         if level == 0 {
             write_options.threads = 0;
         } else {
-            // Fast compression needs enough decoders to keep up even
-            // with a small pool and modification-heavy records.
-            let min = if level == 1 { 2 } else { 1 };
-            workers.threads = n.div_ceil(4).max(min);
+            // Decode at least two containers concurrently. A single
+            // large container can otherwise starve all compressors.
+            workers.threads = n.div_ceil(4).max(2);
             write_options.threads = n - workers.threads;
             share_cram = true;
         }
