@@ -317,3 +317,63 @@ fn view_bam_to_sam_batches_keep_filtered_records_and_counts_in_order() -> std::i
     }
     Ok(())
 }
+
+#[test]
+fn view_parallel_sam_input_keeps_alternative_names_counts_and_order() -> std::io::Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let path = |name| dir.path().join(name).to_string_lossy().into_owned();
+    let src = path("reads.sam");
+    let dst = path("selected.bam");
+    let counts = path("counts.json");
+    let mut data = b"@SQ\tSN:ref\tLN:2000000\tAN:alt\n".to_vec();
+    let mut expected = Vec::new();
+    for i in 0..63 {
+        let size = if i == 32 { 402_015 } else { 16_001 };
+        let mapq = if i % 3 == 0 { 21 } else { 60 };
+        let line = format!(
+            "\t1\t{mapq}\t{size}M\t*\t0\t0\t{}\t{}\tHP:i:1\tML:B:C,0,255,99,100,9,10,11,1,2,3,4,5,6,7,8",
+            "G".repeat(size),
+            "I".repeat(size)
+        );
+        writeln!(data, "r{i}\t0\talt{line}")?;
+        if mapq == 60 {
+            writeln!(expected, "r{i}\t0\tref{line}")?;
+        }
+    }
+    fs::write(&src, data)?;
+    for (workers, level) in [
+        ("0", "level=1"),
+        ("4", "level=0"),
+        ("8", "level=1"),
+        ("12", "level=6"),
+    ] {
+        ntools(
+            &[
+                "view",
+                "--no-PG",
+                "-@",
+                workers,
+                "-q",
+                "30",
+                "-d",
+                "HP:1",
+                "--save-counts",
+                &counts,
+                "--output-fmt-option",
+                level,
+                "-o",
+                &dst,
+                &src,
+            ],
+            &[],
+        );
+        let out = ntools(&["view", "--no-PG", &dst], &[]);
+        assert!(out.stdout == expected, "{workers} workers, {level}");
+        assert_eq!(
+            fs::read_to_string(&counts)?,
+            "{\n    \"records_processed\" : 63,\n    \"records_filter_accepted\" : 42,\n    \"records_filter_rejected\" : 21\n}\n"
+        );
+    }
+    Ok(())
+}

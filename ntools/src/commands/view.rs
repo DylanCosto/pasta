@@ -547,6 +547,30 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
 
     let mut write_options = write_options(&args, format, reference)?;
 
+    // For SAM input the producer normalizes records, then workers can
+    // filter and encode them while the remaining workers compress BAM.
+    // Small pools need their whole budget for compressed output.
+    let sam_encoders = if matches!(&reader, AlignmentReader::Sam(..))
+        && matches!(&traversal, Traversal::All)
+        && format.at_path(args.output.as_deref()) == OutputFormat::Bam
+        && !args.header_only
+        && output_edits.is_none()
+        && edits.is_none()
+        && args.unselected_output.is_none()
+    {
+        let n = write_options.threads;
+        let encoders = match write_options.level.get() {
+            0 if n >= 4 => n - n.div_ceil(4),
+            1 if n >= 8 => n / 3,
+            2..=6 if n >= 12 => n / 4,
+            _ => 0,
+        };
+        write_options.threads -= encoders;
+        NonZeroUsize::new(encoders)
+    } else {
+        None
+    };
+
     let bam_formatters = match (&reader, &traversal) {
         (AlignmentReader::Bam(_), Traversal::All) if split_workers => {
             NonZeroUsize::new(read_options.threads - bam_threads)
@@ -588,6 +612,11 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         && let crate::bgzf_stream::BgzfReader::Multi(input) = bam.get_ref()
     {
         input.worker_pool()
+    } else if sam_encoders.is_some() {
+        let worker_count = NonZeroUsize::new(write_options.threads).unwrap();
+        let pool = pasta::bgzf::io::WorkerPool::new(worker_count)?;
+        write_options.threads = pool.worker_count().get();
+        Some(pool)
     } else {
         None
     };
@@ -632,7 +661,20 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     if !args.header_only {
         let parallel_kind = writer.preformatted_kind();
 
-        if let Some(workers) = bam_formatters
+        if let (Some(workers), Some(pool), AlignmentReader::Sam(input, name)) =
+            (sam_encoders, bgzf_pool.as_ref(), &mut reader)
+        {
+            counts = write_sam_as_bam_in_parallel(
+                input,
+                &input_header,
+                &header,
+                &filter,
+                pool,
+                workers,
+                &mut writer,
+            )
+            .with_context(|| name.clone())?;
+        } else if let Some(workers) = bam_formatters
             && let AlignmentReader::Bam(bam) = reader
         {
             let BgzfReader::Multi(input) = bam.into_inner() else {
@@ -748,6 +790,58 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Read and normalize SAM in file order, then apply filters and encode
+/// accepted records on workers. Only the caller writes to the BGZF stream.
+fn write_sam_as_bam_in_parallel<R: io::BufRead + Send>(
+    reader: &mut sam::io::Reader<R>,
+    input_header: &sam::Header,
+    output_header: &sam::Header,
+    filter: &Filter,
+    pool: &pasta::bgzf::io::WorkerPool,
+    workers: NonZeroUsize,
+    writer: &mut AlignmentWriter,
+) -> io::Result<Counts> {
+    use sam::alignment::io::Write as _;
+
+    #[derive(Default)]
+    struct Batch {
+        output: Option<bam::io::Writer<Vec<u8>>>,
+        counts: Counts,
+    }
+    let mut counts = Counts::default();
+    let (recycle, free) = crossbeam_channel::bounded(workers.get().min(32) + 2);
+    reader.fold_normalized_records_shared(
+        input_header,
+        workers,
+        pool,
+        |batch: &mut Batch, record| {
+            batch.counts.processed += 1;
+            if filter.matches(&Rec::Sam(record), input_header)? {
+                batch.counts.accepted += 1;
+                let out = batch.output.get_or_insert_with(|| {
+                    free.try_recv()
+                        .unwrap_or_else(|_| bam::io::Writer::from(Vec::new()))
+                });
+                out.write_alignment_record(output_header, record)?;
+            }
+            Ok(())
+        },
+        |batch| {
+            counts.processed += batch.counts.processed;
+            counts.accepted += batch.counts.accepted;
+            if let Some(mut out) = batch.output {
+                writer.write_bam_records(out.get_ref())?;
+                if out.get_ref().capacity() <= 1024 * 1024 {
+                    out.get_mut().clear();
+                    let _ = recycle.try_send(out);
+                }
+            }
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    Ok(counts)
 }
 
 /// Filter and format BAM batches on the same workers. Merge text and
