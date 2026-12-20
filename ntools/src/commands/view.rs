@@ -514,7 +514,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         (_, None) => None,
     };
 
-    let decoding = source.map_or(Decoding::Serial, |source| {
+    let mut decoding = source.map_or(Decoding::Serial, |source| {
         Decoding::Parallel(Workers {
             source,
             threads: args.threads,
@@ -546,6 +546,31 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     }
 
     let mut write_options = write_options(&args, format, reference)?;
+
+    // CRAM decoding and BGZF compression share the requested workers
+    // on a whole-file conversion. Most CPU time goes into deflate.
+    // For stored blocks the merger can write directly without a queue.
+    let mut share_cram = false;
+    if let Decoding::Parallel(workers) = &mut decoding
+        && matches!(workers.source, Source::All)
+        && matches!(&reader, AlignmentReader::Cram(..))
+        && format.at_path(args.output.as_deref()) == OutputFormat::Bam
+        && !args.header_only
+        && write_options.threads >= 4
+    {
+        let n = write_options.threads;
+        let level = write_options.level.get();
+        if level == 0 {
+            write_options.threads = 0;
+        } else {
+            // Fast compression needs enough decoders to keep up even
+            // with a small pool and modification-heavy records.
+            let min = if level == 1 { 2 } else { 1 };
+            workers.threads = n.div_ceil(4).max(min);
+            write_options.threads = n - workers.threads;
+            share_cram = true;
+        }
+    }
 
     // For SAM input the producer normalizes records, then workers can
     // filter and encode them while the remaining workers compress BAM.
@@ -606,13 +631,13 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         }
     }
 
-    // A BAM input and its BGZF outputs can use one worker budget.
+    // Reuse the input pool for BAM, or lend SAM and CRAM workers to the output pool.
     // Leave deferred readers alone for short indexed requests.
     let bgzf_pool = if let AlignmentReader::Bam(bam) = &reader
         && let crate::bgzf_stream::BgzfReader::Multi(input) = bam.get_ref()
     {
         input.worker_pool()
-    } else if sam_encoders.is_some() {
+    } else if sam_encoders.is_some() || share_cram {
         let worker_count = NonZeroUsize::new(write_options.threads).unwrap();
         let pool = pasta::bgzf::io::WorkerPool::new(worker_count)?;
         write_options.threads = pool.worker_count().get();
@@ -700,6 +725,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
                 &filter,
                 workers,
                 kind,
+                bgzf_pool.as_ref(),
                 &mut writer,
             )?;
         } else if let AlignmentReader::Bam(bam) = &mut reader
@@ -1914,22 +1940,11 @@ struct SamChunk {
 }
 
 impl SamChunk {
-    // Don't retain unusually large buffers for the rest of the file.
-    const MAX_SPARE_CAPACITY: usize = 16 << 20;
-
     fn start_line(&mut self, spares: &crossbeam_channel::Receiver<Vec<u8>>) {
         if self.text.capacity() == 0 {
             self.text = spares.try_recv().unwrap_or_default();
         }
     }
-}
-
-/// `block_size`-prefixed BAM records for one CRAM container that pass the filter, and a buffer
-/// for encoding records.
-#[derive(Default)]
-struct BamChunk {
-    records: Vec<u8>,
-    record: bam::Record,
 }
 
 /// Decodes CRAM records on worker threads, formatting them there as SAM or BAM.
@@ -1939,11 +1954,15 @@ fn write_cram_in_parallel<R>(
     filter: &Filter,
     workers: Workers<'_, '_>,
     kind: OutputFormat,
+    pool: Option<&pasta::bgzf::io::WorkerPool>,
     writer: &mut AlignmentWriter,
 ) -> anyhow::Result<()>
 where
     R: io::Read + io::Seek + Send,
 {
+    // Do not retain unusually large container buffers for the rest of the file.
+    const MAX_SPARE_CAPACITY: usize = 16 << 20;
+
     match kind {
         OutputFormat::Sam | OutputFormat::SamGz => {
             let unfiltered = filter.required_fields().0.is_empty();
@@ -1980,7 +1999,7 @@ where
                 |chunk| {
                     let mut text = chunk.text;
                     writer.write_sam_text(&mut text)?;
-                    if (1..=SamChunk::MAX_SPARE_CAPACITY).contains(&text.capacity()) {
+                    if (1..=MAX_SPARE_CAPACITY).contains(&text.capacity()) {
                         text.clear();
                         let _ = return_tx.try_send(text);
                     }
@@ -1988,26 +2007,43 @@ where
                 },
             )
         }
-        OutputFormat::Bam => parallel_cram::decode(
-            reader,
-            header,
-            workers.source,
-            workers.threads,
-            |chunk: &mut BamChunk, record| {
-                encode_cram_record(header, record, &mut chunk.record)?;
+        OutputFormat::Bam => {
+            // A single container can contain many MiB of BAM records.
+            reader.set_fold_read_ahead(Some(2));
+            let (return_tx, spare_rx) = crossbeam_channel::bounded(workers.threads.clamp(1, 16));
 
-                if filter.matches(&Rec::Bam(&chunk.record), header)? {
-                    let raw = chunk.record.as_ref();
-                    let block_size = u32::try_from(raw.len())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                    chunk.records.extend(block_size.to_le_bytes());
-                    chunk.records.extend_from_slice(raw);
+            let fold = |chunk: &mut Vec<u8>, record: &cram::Record<'_>| -> io::Result<()> {
+                if chunk.capacity() == 0 {
+                    *chunk = spare_rx.try_recv().unwrap_or_default();
                 }
 
+                let start = chunk.len();
+                record.append_bam_record(header, chunk)?;
+                // Filter the record directly in its final buffer, excluding block_size.
+                let view = bam::RecordRef::new(&chunk[start + 4..])
+                    .expect("a validated BAM record includes the fixed fields");
+                if !filter.matches(&Rec::BamRef(&view), header)? {
+                    chunk.truncate(start);
+                }
                 Ok(())
-            },
-            |chunk| Ok(writer.write_bam_records(&chunk.records)?),
-        ),
+            };
+
+            let merge = |mut chunk: Vec<u8>| -> anyhow::Result<()> {
+                writer.write_bam_records(&chunk)?;
+                if (1..=MAX_SPARE_CAPACITY).contains(&chunk.capacity()) {
+                    chunk.clear();
+                    let _ = return_tx.try_send(chunk);
+                }
+                Ok(())
+            };
+
+            if let (Source::All, Some(pool)) = (workers.source, pool) {
+                let n = NonZeroUsize::new(workers.threads).expect("a worker handles CRAM input");
+                reader.fold_records_shared(header, n, pool, fold, merge)
+            } else {
+                parallel_cram::decode(reader, header, workers.source, workers.threads, fold, merge)
+            }
+        }
         OutputFormat::Cram => bail!("CRAM-to-CRAM output is written serially"),
     }
 }

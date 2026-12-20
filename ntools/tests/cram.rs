@@ -432,3 +432,65 @@ fn filtered_cram_to_sam_keeps_tags_order_and_counts() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn filtered_cram_to_bam_matches_serial_records_and_tags() -> io::Result<()> {
+    use std::io::Read;
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let reference = write_reference(dir)?;
+    let input = sam(&reference, "")
+        .replace("r0_1\t0\t", "r0_1\t16\t")
+        .replace("r1_2\t0\tc1\t20\t60", "r1_2\t0\tc1\t20\t20")
+        .replace("NM:i:0\n", "NM:i:0\tML:B:C,0,2,240,255\n");
+    fs::write(dir.join("in.sam"), input)?;
+    ntools(
+        dir,
+        &["view", "-C", "-T", "ref.fa", "-o", "in.cram", "in.sam"],
+    )?;
+
+    let convert = |workers: &str, level: &str| -> io::Result<Vec<u8>> {
+        let output = run(
+            dir,
+            &[
+                "view",
+                "--no-PG",
+                "-b",
+                "-@",
+                workers,
+                "--output-fmt-option",
+                level,
+                "-F",
+                "16",
+                "-e",
+                "mapq >= 30",
+                "-d",
+                "ML",
+                "-T",
+                "ref.fa",
+                "in.cram",
+            ],
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut raw = Vec::new();
+        flate2::read::MultiGzDecoder::new(output.stdout.as_slice()).read_to_end(&mut raw)?;
+        Ok(raw)
+    };
+    let expected = convert("0", "level=1")?;
+    let mut reader = pasta::bam::io::Reader::from(expected.as_slice());
+    reader.read_header()?;
+    let records = reader.records().collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(records.len(), 7);
+    for record in records {
+        let (_, bytes) = record.data().get_raw_array(b"ML").unwrap()?;
+        assert_eq!(bytes, [0, 2, 240, 255]);
+    }
+    for (workers, level) in [("4", "level=0"), ("4", "level=1"), ("8", "level=6")] {
+        assert!(convert(workers, level)? == expected);
+    }
+    Ok(())
+}
