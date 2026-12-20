@@ -12,11 +12,7 @@ use crate::sam::{
     },
 };
 
-use super::{
-    Record,
-    cigar::iter::Iter as CigarOps,
-    data::field::{Value, value::Array},
-};
+use super::{Record, cigar::iter::Iter as CigarOps, data::field::Value};
 
 // § 4.2.1 "BIN field calculation" (2021-06-03): "unmapped reads with `POS` 0 (which becomes -1 in
 // BAM) therefore use `reg2bin(-1, 0)` which is computed as 4680."
@@ -437,7 +433,10 @@ fn write_bam_value(dst: &mut Vec<u8>, value: &Value<'_>) -> Option<()> {
             dst.extend_from_slice(s);
             dst.push(NUL);
         }
-        Value::Array(array) => write_array(dst, array)?,
+        Value::Array(array) => {
+            dst.push(b'B');
+            dst.extend_from_slice(array.as_bam_bytes());
+        }
     }
 
     Some(())
@@ -452,13 +451,6 @@ fn write_string(dst: &mut Vec<u8>, s: &[u8]) -> Option<()> {
     dst.extend_from_slice(s);
     dst.push(NUL);
 
-    Some(())
-}
-
-fn write_array(dst: &mut Vec<u8>, array: &Array<'_>) -> Option<()> {
-    let src = array.as_bam_bytes()?;
-    dst.push(b'B');
-    dst.extend_from_slice(src);
     Some(())
 }
 

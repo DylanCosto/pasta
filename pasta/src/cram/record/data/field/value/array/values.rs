@@ -10,19 +10,34 @@ pub struct Values<'c, N> {
 }
 
 impl<'c, N> Values<'c, N> {
-    pub(crate) fn new(src: Cow<'c, [u8]>, len: usize) -> Self {
-        Self {
+    pub(crate) fn try_new(src: Cow<'c, [u8]>, len: usize) -> io::Result<Self> {
+        // Check the count once, before a typed iterator can encounter a partial
+        // element and before a consumer can reserve space for the declared length.
+        let size = len
+            .checked_mul(size_of::<N>())
+            .and_then(|n| n.checked_add(OFFSET));
+        if size != Some(src.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid CRAM array length",
+            ));
+        }
+
+        Ok(Self {
             src,
             len,
             _marker: PhantomData,
-        }
+        })
     }
 
-    /// Returns the BAM encoding of the array (subtype, count, and values), if the values fill
-    /// the source exactly.
-    pub(crate) fn as_bam_bytes(&self) -> Option<&[u8]> {
-        let values_len = self.len.checked_mul(size_of::<N>())?;
-        (self.src.len() == OFFSET.checked_add(values_len)?).then_some(&self.src[..])
+    /// The complete BAM representation (subtype, count, and values).
+    pub(crate) fn as_bam_bytes(&self) -> &[u8] {
+        &self.src
+    }
+
+    /// The encoded elements, without the subtype and count.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.src[OFFSET..]
     }
 }
 

@@ -94,13 +94,13 @@ fn read_array(src: Cow<'_, [u8]>) -> io::Result<Array<'_>> {
     let len = usize::try_from(n).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     match subtype {
-        b'c' => Ok(Array::Int8(Values::new(src, len))),
-        b'C' => Ok(Array::UInt8(Values::new(src, len))),
-        b's' => Ok(Array::Int16(Values::new(src, len))),
-        b'S' => Ok(Array::UInt16(Values::new(src, len))),
-        b'i' => Ok(Array::Int32(Values::new(src, len))),
-        b'I' => Ok(Array::UInt32(Values::new(src, len))),
-        b'f' => Ok(Array::Float(Values::new(src, len))),
+        b'c' => Ok(Array::Int8(Values::try_new(src, len)?)),
+        b'C' => Ok(Array::UInt8(Values::try_new(src, len)?)),
+        b's' => Ok(Array::Int16(Values::try_new(src, len)?)),
+        b'S' => Ok(Array::UInt16(Values::try_new(src, len)?)),
+        b'i' => Ok(Array::Int32(Values::try_new(src, len)?)),
+        b'I' => Ok(Array::UInt32(Values::try_new(src, len)?)),
+        b'f' => Ok(Array::Float(Values::try_new(src, len)?)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid subtype",
@@ -111,6 +111,44 @@ fn read_array(src: Cow<'_, [u8]>) -> io::Result<Array<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrays_require_exactly_the_declared_elements() -> io::Result<()> {
+        use crate::sam::alignment::record::data::field::value::array::Subtype;
+
+        for (code, subtype, width) in [
+            (b'c', Subtype::Int8, 1),
+            (b'C', Subtype::UInt8, 1),
+            (b's', Subtype::Int16, 2),
+            (b'S', Subtype::UInt16, 2),
+            (b'i', Subtype::Int32, 4),
+            (b'I', Subtype::UInt32, 4),
+            (b'f', Subtype::Float, 4),
+        ] {
+            let mut src = vec![code, 2, 0, 0, 0];
+            src.resize(5 + 2 * width, 0x88);
+            let array = read_array(Cow::Borrowed(&src))?;
+            assert_eq!(array.raw_parts(), (subtype, &src[5..]));
+            assert_eq!(array.as_bam_bytes(), src);
+
+            let truncated = Cow::Borrowed(&src[..src.len() - 1]);
+            assert_eq!(
+                read_array(truncated).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            src.push(0);
+            assert_eq!(
+                read_array(Cow::Owned(src)).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let oversized = Cow::Owned(vec![code, 255, 255, 255, 255]);
+            assert_eq!(
+                read_array(oversized).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_read_value_with_a_double() -> io::Result<()> {

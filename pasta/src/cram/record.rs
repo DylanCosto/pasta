@@ -12,12 +12,19 @@ mod sam_record;
 mod sequence;
 mod sequence_record;
 
-use std::{borrow::Cow, io, iter, marker::PhantomData};
+use std::{
+    borrow::{Borrow, Cow},
+    io, iter,
+    marker::PhantomData,
+};
 
 use crate::core::Position;
 use crate::sam::{
     self as sam,
-    alignment::record::{MappingQuality, data::field::Tag},
+    alignment::record::{
+        MappingQuality,
+        data::field::{Tag, value::array::Subtype},
+    },
 };
 use bstr::{BStr, ByteSlice};
 
@@ -60,6 +67,50 @@ pub struct Record<'c> {
 }
 
 impl Record<'_> {
+    /// Borrows the subtype and element bytes of a decoded `B` array tag.
+    ///
+    /// Enable [`Fields::DATA`](crate::cram::io::reader::Fields::DATA) and include
+    /// the tag in the reader's tag selection. Missing and unselected tags return
+    /// `None`. The first occurrence wins. One-byte arrays like `ML:B:C` can be
+    /// read directly. Wider elements are little-endian and may be unaligned.
+    /// The bytes live as long as the borrowed record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the first matching tag is not an array.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use pasta::{cram, sam::alignment::record::data::field::value::array::Subtype};
+    ///
+    /// # fn example(record: &cram::Record<'_>) -> io::Result<()> {
+    /// if let Some((Subtype::UInt8, scores)) = record.get_raw_array(b"ML").transpose()? {
+    ///     let sum: u64 = scores.iter().map(|&x| u64::from(x)).sum();
+    ///     // Accumulate the sum in a worker-local result.
+    /// #   let _ = sum;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get_raw_array<K>(&self, tag: &K) -> Option<io::Result<(Subtype, &[u8])>>
+    where
+        K: Borrow<[u8; 2]>,
+    {
+        self.header?;
+        let tag = tag.borrow();
+        let wrong_type = || io::Error::new(io::ErrorKind::InvalidData, "expected a CRAM array");
+        if tag == Tag::READ_GROUP.as_ref() && self.read_group_id.is_some() {
+            return Some(Err(wrong_type()));
+        }
+        let (_, value) = self.data.iter().find(|(t, _)| t.as_ref() == tag)?;
+        Some(match value {
+            Value::Array(array) => Ok(array.raw_parts()),
+            _ => Err(wrong_type()),
+        })
+    }
+
     /// Reconstructs the sequence into `dst` and returns a view of this record that borrows it.
     ///
     /// Formatting or encoding the view copies the sequence once instead of rebuilding it base by
@@ -367,6 +418,48 @@ pub(crate) fn calculate_alignment_span(read_length: usize, features: &[Feature])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_arrays_borrow_the_first_selected_value() -> io::Result<()> {
+        use super::data::field::value::{Array, array::Values};
+
+        let header = sam::Header::default();
+        let src = [b'C', 3, 0, 0, 0, 10, 0, 255];
+        let scores = Tag::BASE_MODIFICATION_PROBABILITIES;
+        let record = Record {
+            header: Some(&header),
+            data: vec![
+                (Tag::EDIT_DISTANCE, Value::UInt8(0)),
+                (
+                    scores,
+                    Value::Array(Array::UInt8(Values::try_new(Cow::Borrowed(&src), 3)?)),
+                ),
+                (scores, Value::Int32(-1)),
+                (
+                    Tag::from(*b"AB"),
+                    Value::Array(Array::UInt32(Values::try_new(
+                        Cow::Owned(vec![b'I', 0, 0, 0, 0]),
+                        0,
+                    )?)),
+                ),
+            ],
+            ..Record::default()
+        };
+        let (ty, bytes) = record.get_raw_array(b"ML").unwrap()?;
+        assert_eq!(ty, Subtype::UInt8);
+        assert!(std::ptr::eq(bytes, &src[5..]));
+        assert_eq!(record.get_raw_array(&scores).unwrap()?.1, [10, 0, 255]);
+        assert_eq!(
+            record.get_raw_array(b"AB").unwrap()?,
+            (Subtype::UInt32, &[][..])
+        );
+        assert!(record.get_raw_array(b"XX").is_none());
+        assert_eq!(
+            record.get_raw_array(b"NM").unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_calculate_alignment_span() -> Result<(), crate::core::position::TryFromIntError> {
