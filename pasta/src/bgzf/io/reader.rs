@@ -2,6 +2,7 @@
 
 mod builder;
 pub(crate) mod frame;
+pub(crate) mod shared;
 
 pub use self::builder::Builder;
 

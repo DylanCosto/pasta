@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::Reader;
-use crate::{bam::Record, core::Region, csi::BinningIndex, sam, util::ordered};
+use crate::{bam::Record, bgzf, core::Region, csi::BinningIndex, sam, util::ordered};
 
 /// Folds indexed BAM queries in parallel, merging one result per region in input order.
 ///
@@ -17,7 +17,10 @@ use crate::{bam::Record, core::Region, csi::BinningIndex, sam, util::ordered};
 /// position of the input is unspecified.
 ///
 /// Each worker reuses a record and its own BGZF buffers. Only the seek and read of
-/// compressed bytes use the shared input lock. This works best for many small regions.
+/// compressed bytes use the shared input lock. For groups of small nearby
+/// regions, the workers also share up to 8 MiB of decoded BGZF data.
+/// As with the index, the input must be immutable throughout the call.
+/// This works best for many small regions.
 /// For one large query use [`Reader::query`] with a multithreaded BGZF reader.
 ///
 /// For region `i`, `fold` receives a fresh `T::default()` accumulator, `i` and each
@@ -51,7 +54,7 @@ pub fn fold_queries<R, I, T, F, M, E>(
     regions: &[Region],
     workers: NonZeroUsize,
     fold: F,
-    mut merge: M,
+    merge: M,
 ) -> Result<(), E>
 where
     R: Read + Seek + Send,
@@ -65,10 +68,91 @@ where
         return Ok(());
     };
 
-    let input = Mutex::new(input);
+    use bgzf::io::reader::shared::{Cache, Cached};
 
+    let input = Mutex::new(input);
+    let open = || {
+        BufReader::with_capacity(
+            1 << 16,
+            Cursor {
+                input: &input,
+                pos: 0,
+            },
+        )
+    };
+    let workers = workers.min(count);
+
+    if nearby(regions) {
+        let cache = Cache::new(128);
+        return fold_with(
+            || Reader::from(Cached::new(open(), &cache)),
+            header,
+            index,
+            regions,
+            workers,
+            fold,
+            merge,
+        );
+    }
+
+    fold_with(
+        || {
+            let mut reader = Reader::new(open());
+            reader.get_mut().set_seek_cache_capacity(8);
+            reader
+        },
+        header,
+        index,
+        regions,
+        workers,
+        fold,
+        merge,
+    )
+}
+
+// A BAI leaf spans 16,384 bases. Nearby short queries often traverse
+// the same long alignments. Keep a private window for scattered requests
+// and long ranges, where sharing would mostly cause evictions.
+fn nearby(regions: &[Region]) -> bool {
+    const SPAN: usize = 1 << 14;
+    fn start(region: &Region) -> Option<usize> {
+        let range = region.interval();
+        let start = usize::from(range.start()?);
+        let end = usize::from(range.end()?);
+        (end.abs_diff(start) < SPAN).then_some(start)
+    }
+    if regions.len() < 4 {
+        return false;
+    }
+    let pairs = regions.windows(2).filter(|pair| {
+        let (a, b) = (&pair[0], &pair[1]);
+        a.name() == b.name()
+            && start(a)
+                .zip(start(b))
+                .is_some_and(|(a, b)| a.abs_diff(b) < SPAN)
+    });
+    pairs.take(regions.len() / 2).count() == regions.len() / 2
+}
+
+fn fold_with<B, I, T, F, M, E>(
+    open: impl Fn() -> Reader<B> + Sync,
+    header: &sam::Header,
+    index: &I,
+    regions: &[Region],
+    workers: NonZeroUsize,
+    fold: F,
+    mut merge: M,
+) -> Result<(), E>
+where
+    B: bgzf::io::BufRead + bgzf::io::Seek + Send,
+    I: BinningIndex + Sync,
+    T: Default + Send,
+    F: Fn(&mut T, usize, &Record) -> io::Result<()> + Sync,
+    M: FnMut(usize, T) -> Result<(), E>,
+    E: From<io::Error>,
+{
     ordered::run(
-        workers.min(count),
+        workers,
         None,
         |permits, tx| {
             for i in 0..regions.len() {
@@ -79,16 +163,7 @@ where
             Ok(())
         },
         |state: &mut Option<_>, _, i| {
-            let (reader, record) = state.get_or_insert_with(|| {
-                let src = Cursor {
-                    input: &input,
-                    pos: 0,
-                };
-                let mut reader = Reader::new(BufReader::with_capacity(1 << 16, src));
-                // Nearby queries can straddle a handful of blocks.
-                reader.get_mut().set_seek_cache_capacity(8);
-                (reader, Record::default())
-            });
+            let (reader, record) = state.get_or_insert_with(|| (open(), Record::default()));
 
             let mut result = T::default();
             let mut query = reader.query(header, index, &regions[i])?;

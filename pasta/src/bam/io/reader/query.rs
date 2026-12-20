@@ -482,6 +482,80 @@ mod tests {
     }
 
     #[test]
+    fn nearby_parallel_queries_share_blocks_and_keep_separate_records()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::bam::io::fold_queries;
+        let (header, bytes, index) = mapped(6000)?;
+        let names = [
+            "sq0:6005-6005",
+            "sq0:2001-2010",
+            "sq0:2-2",
+            "sq0:100-202",
+            "sq0:2001-2010",
+        ];
+        let regions: Vec<crate::core::Region> = names
+            .into_iter()
+            .cycle()
+            .take(40)
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        let mut reference = crate::bam::io::Reader::new(Cursor::new(&bytes));
+        let expected: Vec<Vec<_>> = regions
+            .iter()
+            .map(|region| {
+                reference
+                    .query(&header, &index, region)?
+                    .records()
+                    .map(|record| record?.alignment_start().unwrap())
+                    .collect::<io::Result<Vec<_>>>()
+            })
+            .collect::<io::Result<_>>()?;
+        for n in [1, 4, 16] {
+            let mut merged = Vec::new();
+            fold_queries(
+                Cursor::new(&bytes),
+                &header,
+                &index,
+                &regions,
+                NonZero::new(n).unwrap(),
+                |hits: &mut Vec<_>, _, record| {
+                    hits.push(record.alignment_start().unwrap()?);
+                    Ok(())
+                },
+                |i, hits| {
+                    assert_eq!(i, merged.len());
+                    merged.push(hits);
+                    Ok::<_, io::Error>(())
+                },
+            )?;
+            assert_eq!(merged, expected);
+        }
+        let mut merged = Vec::new();
+        let e = fold_queries(
+            Cursor::new(&bytes),
+            &header,
+            &index,
+            &regions,
+            NonZero::new(4).unwrap(),
+            |_: &mut (), i, _| {
+                if i == 7 {
+                    Err(io::Error::other("callback failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |i, ()| {
+                merged.push(i);
+                Ok::<_, io::Error>(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "callback failed");
+        assert_eq!(merged, (0..7).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
     fn parallel_queries_merge_in_input_order() -> Result<(), Box<dyn std::error::Error>> {
         use crate::bam::io::fold_queries;
         // Multiple windows and BGZF blocks. The last query has no hits.
