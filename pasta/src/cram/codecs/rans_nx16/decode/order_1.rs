@@ -17,11 +17,10 @@ use crate::cram::{
 /// larger shift would only let a few bytes of malformed input allocate and fill tens of MiB.
 const MAX_BITS: u32 = 12;
 
-/// Decoding tables for every context, stored contiguously so that a symbol costs one context
-/// offset lookup rather than a pointer chase. Context `c` has the `1 << bits` entries starting at
-/// `offsets[c]`. Contexts absent from the alphabet, and contexts whose frequencies are all zero,
-/// share an empty table at offset 0, so `offsets[c] + (1 << bits) <= entries.len()` for every
-/// context.
+/// Each context has a row of `1 << bits` entries at `offsets[context]`.
+/// The compact layout shares one empty row at the beginning. In a
+/// direct table each context up to the last populated one has a row
+/// at `context << bits`. Later contexts share one empty row at the end.
 ///
 /// Each entry packs, for cumulative frequency slot `f`, the symbol whose range contains `f` (bits
 /// 0..8), its frequency minus 1 (bits 8..20), and `f` minus its cumulative frequency (bits
@@ -31,6 +30,8 @@ const MAX_BITS: u32 = 12;
 struct Tables {
     entries: Vec<u32>,
     offsets: [u32; ALPHABET_SIZE],
+    #[cfg(target_arch = "x86_64")]
+    direct: bool,
 }
 
 impl Tables {
@@ -99,7 +100,15 @@ fn apply_entry(state: u32, entry: u32, bits: u32) -> u32 {
 }
 
 pub fn decode(src: &mut &[u8], dst: &mut [u8], state_count: usize) -> io::Result<()> {
-    let (tables, bits) = read_frequencies(src)?;
+    // Only the 32-state AVX2 path can use direct indexing. Bound the
+    // cost of filling holes to half the output size and 256 KiB per
+    // worker. Small blocks with sparse alphabets keep the compact table.
+    #[cfg(target_arch = "x86_64")]
+    let extra = (state_count == 32 && std::arch::is_x86_feature_detected!("avx2"))
+        .then_some((dst.len() / 2).min(256 * 1024));
+    #[cfg(not(target_arch = "x86_64"))]
+    let extra = None;
+    let (tables, bits) = read_frequencies(src, extra)?;
 
     match state_count {
         4 => decode_with_states::<4, false>(src, dst, &tables, bits),
@@ -191,7 +200,13 @@ fn try_decode_simd<const N: usize>(
     }
 
     // SAFETY: AVX2 is available.
-    unsafe { avx2::decode(tables, bits, states, prev_syms, src, body, chunk_size)? };
+    unsafe {
+        if tables.direct {
+            avx2::decode::<true>(tables, bits, states, prev_syms, src, body, chunk_size)?;
+        } else {
+            avx2::decode::<false>(tables, bits, states, prev_syms, src, body, chunk_size)?;
+        }
+    }
 
     Ok(true)
 }
@@ -209,7 +224,7 @@ fn try_decode_simd<const N: usize>(
     Ok(false)
 }
 
-fn read_frequencies(src: &mut &[u8]) -> io::Result<(Tables, u32)> {
+fn read_frequencies(src: &mut &[u8], extra: Option<usize>) -> io::Result<(Tables, u32)> {
     const STATE_COUNT: usize = 4;
 
     let n = read_u8(src)?;
@@ -229,18 +244,18 @@ fn read_frequencies(src: &mut &[u8]) -> io::Result<(Tables, u32)> {
         let mut compressed_data = split_off(src, compressed_size)?;
         let mut dst = vec![0; uncompressed_size];
         order_0::decode(&mut compressed_data, &mut dst, STATE_COUNT)?;
-        read_frequencies_inner(&mut &dst[..], bits)?
+        read_frequencies_inner(&mut &dst[..], bits, extra)?
     } else {
-        read_frequencies_inner(src, bits)?
+        read_frequencies_inner(src, bits, extra)?
     };
 
     Ok((tables, bits))
 }
 
-fn read_frequencies_inner(src: &mut &[u8], bits: u32) -> io::Result<Tables> {
+fn read_frequencies_inner(src: &mut &[u8], bits: u32, extra: Option<usize>) -> io::Result<Tables> {
     let alphabet = read_alphabet(src)?;
 
-    // Every row is read before any table is allocated, so all-zero rows take no space.
+    // Read rows in context order, keeping only the nonempty ones.
     let mut rows = Vec::new();
 
     for (context, _) in alphabet.iter().enumerate().filter(|(_, a)| **a) {
@@ -262,26 +277,49 @@ fn read_frequencies_inner(src: &mut &[u8], bits: u32) -> io::Result<Tables> {
         }
     }
 
+    build_tables(&rows, bits, extra)
+}
+
+// `rows` contains at most 256 distinct contexts, in increasing order.
+// The decoder has already checked that `bits` is at most 12.
+fn build_tables(
+    rows: &[(usize, [u32; ALPHABET_SIZE])],
+    bits: u32,
+    extra: Option<usize>,
+) -> io::Result<Tables> {
     let size = 1 << bits;
+    let span = rows.last().map_or(0, |(context, _)| context + 1);
+    let holes = span - rows.len();
+    let direct = extra.is_some_and(|limit| holes * size * size_of::<u32>() <= limit);
+    let count = if direct { span } else { rows.len() };
+    let empty = if direct { span * size } else { 0 };
+    let mut entries = vec![0; (count + 1) * size];
+    let mut offsets = [empty as u32; ALPHABET_SIZE];
+    build_entries(&[0; ALPHABET_SIZE], bits, &mut entries[empty..empty + size])?;
 
-    let mut entries = vec![0; (rows.len() + 1) * size];
-    let mut offsets = [0; ALPHABET_SIZE];
-
-    let empty_row = [0; ALPHABET_SIZE];
-    let tables = [(None, &empty_row)]
-        .into_iter()
-        .chain(rows.iter().map(|(context, fs)| (Some(*context), fs)));
-
-    for (i, ((context, fs), dst)) in tables.zip(entries.chunks_exact_mut(size)).enumerate() {
-        build_entries(fs, bits, dst)?;
-
-        if let Some(context) = context {
-            // SAFETY: `i * size < (ALPHABET_SIZE + 1) << MAX_BITS`, which fits in a `u32`.
-            offsets[context] = (i * size) as u32;
-        }
+    let mut next = 0;
+    for (i, &(context, ref fs)) in rows.iter().enumerate() {
+        let offset = if direct {
+            // The vector loop can now select a row by symbol alone,
+            // including missing or all-zero contexts inside the span.
+            for gap in next..context {
+                entries.copy_within(empty.., gap * size);
+            }
+            next = context + 1;
+            context * size
+        } else {
+            (i + 1) * size
+        };
+        build_entries(fs, bits, &mut entries[offset..offset + size])?;
+        offsets[context] = offset as u32;
     }
 
-    Ok(Tables { entries, offsets })
+    Ok(Tables {
+        entries,
+        offsets,
+        #[cfg(target_arch = "x86_64")]
+        direct,
+    })
 }
 
 #[cfg(test)]
@@ -342,7 +380,7 @@ mod tests {
         let size: usize = read_uint7_as(&mut src)?;
         assert_eq!(size, len);
 
-        let (tables, bits) = read_frequencies(&mut src)?;
+        let (tables, bits) = read_frequencies(&mut src, None)?;
         let mut dst = vec![0; len];
         decode_with_states::<32, false>(&mut src, &mut dst, &tables, bits)?;
 
@@ -355,7 +393,7 @@ mod tests {
         // Shift 12, uncompressed; alphabet {A, C}; row A: A=1, C=1; row C: all zero (0, then a
         // run of 1 more zero).
         let mut src = [0xc0, b'A', b'C', 0x00, 1, 1, 0, 1];
-        let (tables, bits) = read_frequencies(&mut &src[..])?;
+        let (tables, bits) = read_frequencies(&mut &src[..], None)?;
 
         assert_eq!(bits, 12);
         assert_eq!(tables.entries.len(), 2 << 12);
@@ -363,9 +401,67 @@ mod tests {
         assert_eq!(tables.offsets[usize::from(b'C')], 0);
 
         src[0] = 0xd0; // shift 13
-        let result = read_frequencies(&mut &src[..]);
+        let result = read_frequencies(&mut &src[..], None);
         assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
 
+        Ok(())
+    }
+
+    #[test]
+    fn direct_tables_cover_holes_and_match_scalar_at_every_tail() -> io::Result<()> {
+        let mut seed = 0x2b81_9905u32;
+        let mut data = [0; 2048];
+        for b in &mut data {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = seed as u8;
+        }
+
+        for bits in [3, 10, 12] {
+            let size = 1 << bits;
+            let mut row = [0; ALPHABET_SIZE];
+            row[0] = size / 4;
+            row[1] = size / 8;
+            row[2] = size / 4;
+            row[4] = size / 4;
+            row[255] = size / 8;
+            let rows = [(0, row), (2, row), (4, row)];
+            let cost = 2 * (size as usize) * size_of::<u32>();
+            let compact = build_tables(&rows, bits, Some(cost - 1))?;
+            let direct = build_tables(&rows, bits, Some(cost))?;
+            assert_eq!(compact.entries.len(), 4 * size as usize);
+            assert_eq!(direct.entries.len(), 6 * size as usize);
+            let line = |i: usize| &direct.entries[i << bits..(i + 1) << bits];
+            assert_eq!(line(1), line(5));
+            assert_eq!(line(3), line(5));
+
+            for n in 1..=13 {
+                let len = 32 * n + (n * 7 % 32);
+                for bytes in [127, 128, 129, 136, 140, data.len()] {
+                    let mut a = &data[..bytes];
+                    let mut b = a;
+                    let mut c = a;
+                    let mut want = vec![0; len];
+                    let mut actual = vec![0; len];
+                    let mut sparse = vec![0; len];
+                    let scalar = decode_with_states::<32, false>(&mut a, &mut want, &compact, bits);
+                    let vector = decode_with_states::<32, true>(&mut b, &mut actual, &direct, bits);
+                    let original =
+                        decode_with_states::<32, true>(&mut c, &mut sparse, &compact, bits);
+                    let status = |result: io::Result<()>| result.map_err(|e| e.kind());
+                    let expected = status(scalar);
+                    assert_eq!(status(vector), expected);
+                    assert_eq!(status(original), expected);
+                    if expected.is_ok() {
+                        assert_eq!(a.len(), b.len());
+                        assert_eq!(a.len(), c.len());
+                        assert_eq!(actual, want);
+                        assert_eq!(sparse, want);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
