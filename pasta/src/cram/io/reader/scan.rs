@@ -222,6 +222,11 @@ impl<R: Read + Send> Reader<R> {
         E: From<io::Error>,
     {
         let decoder = Decoder::new(self, header);
+        // Keep up to two compressed buffers to reuse between containers.
+        // The result still holds its permit until it is merged in order.
+        // Never wait on the reader, which may have already stopped.
+        const MAX_SPARE: usize = 16 << 20;
+        let (recycle, spares) = crossbeam_channel::bounded::<Vec<u8>>(2);
         ordered::run(
             workers,
             self.fold_read_ahead,
@@ -230,7 +235,10 @@ impl<R: Read + Send> Reader<R> {
                     if permits.recv().is_err() {
                         break;
                     }
-                    let mut container = Container::default();
+                    let mut container = Container {
+                        src: spares.try_recv().unwrap_or_default(),
+                        ..Container::default()
+                    };
                     let n = self.read_container(&mut container).map_err(|e| {
                         (
                             id,
@@ -259,6 +267,9 @@ impl<R: Read + Send> Reader<R> {
                     .map_err(|e| {
                         io::Error::new(e.kind(), format!("decoding CRAM container {id}: {e}"))
                     })?;
+                if container.src.capacity() <= MAX_SPARE {
+                    let _ = recycle.try_send(container.src);
+                }
                 failure.map_or(Ok(acc), Err)
             },
             merge,
@@ -368,6 +379,69 @@ mod tests {
                 most_retained <= bound,
                 "{most_retained} containers retained, bound {bound}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fold_reuses_buffers_for_variable_lengths_and_detects_a_short_final_container()
+    -> io::Result<()> {
+        let header = sam::Header::default();
+        let mut options = Options::new(Version::new(3, 0), Profile::Fast);
+        options.records_per_slice = 1;
+        options.level = 0;
+        let mut writer = cram::io::writer::Builder::default()
+            .set_compression_options(options)
+            .build_from_writer(Vec::new());
+        writer.write_header(&header)?;
+        let lengths = [9001, 4, 8193, 1, 10000, 17];
+        for len in lengths {
+            let record = RecordBuf::builder()
+                .set_flags(Flags::UNMAPPED)
+                .set_sequence(vec![b'A'; len].into())
+                .set_quality_scores(QualityScores::from(vec![30; len]))
+                .build();
+            writer.write_alignment_record(&header, &record)?;
+        }
+        writer.try_finish(&header)?;
+        let src = writer.into_inner();
+
+        let mut reader = Reader::new(Cursor::new(&src));
+        reader.read_header()?;
+        let mut end = 0;
+        let mut count = 0;
+        let mut container = Container::default();
+        while reader.read_container(&mut container)? != 0 {
+            end = reader.position()? as usize;
+            count += 1;
+        }
+        assert_eq!(count, lengths.len());
+        for (input, short) in [(&src[..], false), (&src[..end - 1], true)] {
+            let mut reader = Reader::new(input);
+            let header = reader.read_header()?;
+            // With one worker and no read-ahead each container can reuse
+            // the preceding one's buffer, including at the truncated tail.
+            reader.set_fold_read_ahead(Some(0));
+            let mut sizes = Vec::new();
+            let result = reader.fold_records(
+                &header,
+                NonZeroUsize::MIN,
+                |n: &mut usize, r| {
+                    *n = r.sequence().len();
+                    Ok(())
+                },
+                |n| {
+                    sizes.push(n);
+                    Ok::<_, io::Error>(())
+                },
+            );
+            if short {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(sizes, &lengths[..lengths.len() - 1]);
+            } else {
+                result?;
+                assert_eq!(sizes, lengths);
+            }
         }
         Ok(())
     }
