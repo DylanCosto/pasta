@@ -7,6 +7,9 @@ use std::{
     num::NonZeroUsize,
 };
 
+#[cfg(feature = "scans")]
+use pasta::sam::alignment::record::data::field::value::array::Subtype;
+use pasta::sam::alignment::record::data::field::{Tag, Value, value::Array};
 use pasta::{bam, bgzf, cram, fasta, sam, variant};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const BUFFER: usize = 256 * 1024;
@@ -48,6 +51,35 @@ impl Check {
                 .wrapping_add((len as u64).wrapping_mul(Self::FACTOR))
                 .wrapping_add(sum + 1);
         }
+    }
+
+    #[cfg(feature = "scans")]
+    fn raw_array(&mut self, array: Option<(Subtype, &[u8])>) -> io::Result<()> {
+        let value = match array {
+            Some((Subtype::UInt8, bytes)) => {
+                Some((bytes.len(), bytes.iter().map(|&v| u64::from(v)).sum()))
+            }
+            None => None,
+            _ => return Err(invalid_array()),
+        };
+        self.byte_array(value);
+        Ok(())
+    }
+
+    fn iter_array(&mut self, field: Option<Value<'_>>) -> io::Result<()> {
+        let value = match field {
+            Some(Value::Array(Array::UInt8(values))) => {
+                let mut sum = 0u64;
+                for v in values.iter() {
+                    sum += u64::from(v?);
+                }
+                Some((values.len(), sum))
+            }
+            None => None,
+            _ => return Err(invalid_array()),
+        };
+        self.byte_array(value);
+        Ok(())
     }
 
     fn alignment(&mut self, flags: u16, mapq: u8) {
@@ -402,40 +434,13 @@ fn pasta_bam<R: BufRead>(src: R, mode: &str) -> Result<Check> {
         }
         #[cfg(feature = "scans")]
         "array" => {
-            use sam::alignment::record::data::field::value::array::Subtype;
-            reader.for_each_record(|r| {
-                let value = match r.data().get_raw_array(b"ML").transpose()? {
-                    Some((Subtype::UInt8, bytes)) => {
-                        Some((bytes.len(), bytes.iter().map(|&v| u64::from(v)).sum()))
-                    }
-                    None => None,
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "expected ML:B:C",
-                        ));
-                    }
-                };
-                check.byte_array(value);
-                Ok::<_, io::Error>(())
-            })?;
+            reader
+                .for_each_record(|r| check.raw_array(r.data().get_raw_array(b"ML").transpose()?))?;
         }
         "array-iter" => {
-            use sam::alignment::record::data::field::{Value, value::Array};
             let mut record = bam::Record::default();
             while reader.read_record(&mut record)? != 0 {
-                let value = match record.data().get(b"ML").transpose()? {
-                    Some(Value::Array(Array::UInt8(values))) => {
-                        let mut sum = 0u64;
-                        for v in values.iter() {
-                            sum += u64::from(v?);
-                        }
-                        Some((values.len(), sum))
-                    }
-                    None => None,
-                    _ => return Err("expected ML:B:C".into()),
-                };
-                check.byte_array(value);
+                check.iter_array(record.data().get(b"ML").transpose()?)?;
             }
         }
         "reuse" => {
@@ -452,21 +457,31 @@ fn pasta_bam<R: BufRead>(src: R, mode: &str) -> Result<Check> {
     Ok(check)
 }
 
+fn invalid_array() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "expected ML:B:C")
+}
+
 fn pasta_cram(
     path: &str,
     mode: &str,
     workers: Option<NonZeroUsize>,
     auxiliary: Option<&str>,
 ) -> Result<Check> {
-    use cram::io::reader::Fields;
+    use cram::io::reader::{Fields, Tags};
     #[cfg(feature = "scans")]
     use sam::alignment::Record as _;
-    let fields = if mode.ends_with("-full") {
+    let tag = Tag::BASE_MODIFICATION_PROBABILITIES;
+    let array = mode.starts_with("cram-array");
+    #[cfg(feature = "scans")]
+    let array_iter = mode == "cram-array-iter";
+    let fields = if array {
+        Fields::DATA
+    } else if mode.ends_with("-full") {
         Fields::all()
     } else {
         Fields::FLAGS | Fields::MAPPING_QUALITY
     };
-    let selective = matches!(mode, "cram-scan-select" | "cram-scan-index");
+    let selective = mode.ends_with("-select") || mode.ends_with("-index");
     if selective && workers.is_none() {
         return Err("selective scans require workers".into());
     }
@@ -485,10 +500,19 @@ fn pasta_cram(
         ));
     }
     reader.set_required_fields(fields);
+    if array {
+        reader.set_required_tags(Tags::Only(vec![tag]));
+    }
     let header = reader.read_header()?;
     #[cfg(feature = "scans")]
-    if mode.starts_with("cram-scan") {
+    if mode.starts_with("cram-scan") || (array && mode != "cram-array-owned") {
         let fold = |acc: &mut Check, rec: &cram::Record<'_>| {
+            if array_iter {
+                return acc.iter_array(rec.data().get(&tag).transpose()?);
+            }
+            if array {
+                return acc.raw_array(rec.get_raw_array(&tag).transpose()?);
+            }
             acc.alignment(
                 rec.flags()?.bits(),
                 rec.mapping_quality().transpose()?.map_or(255, u8::from),
@@ -498,8 +522,10 @@ fn pasta_cram(
         if let Some(n) = workers {
             let merge = |part| check.append(part);
             match mode {
-                "cram-scan-select" => reader.fold_selected_records(&header, n, fold, merge)?,
-                "cram-scan-index" => {
+                "cram-scan-select" | "cram-array-select" => {
+                    reader.fold_selected_records(&header, n, fold, merge)?
+                }
+                "cram-scan-index" | "cram-array-index" => {
                     let idx = cram::crai::fs::read(auxiliary.ok_or("provide a CRAI")?)?;
                     reader.fold_indexed_selected_records(
                         &header,
@@ -517,11 +543,23 @@ fn pasta_cram(
         }
         return Ok(check);
     }
-    if mode != "cram-full" && mode != "cram-owned" {
+    if !matches!(mode, "cram-full" | "cram-owned" | "cram-array-owned") {
         return Err("unknown CRAM operation or scans feature disabled".into());
     }
     let mut visit = |result: io::Result<sam::alignment::RecordBuf>| {
         let rec = result?;
+        if array {
+            use sam::alignment::record_buf::data::field::{Value, value::Array};
+            let value = match rec.data().get(&tag) {
+                Some(Value::Array(Array::UInt8(values))) => {
+                    Some((values.len(), values.iter().map(|&v| u64::from(v)).sum()))
+                }
+                None => None,
+                _ => return Err(invalid_array()),
+            };
+            check.byte_array(value);
+            return Ok(());
+        }
         check.alignment(
             rec.flags().bits(),
             rec.mapping_quality().map_or(255, u8::from),
@@ -716,7 +754,10 @@ fn main() -> Result<()> {
         "synced-sites" => synced_sites(&path, threads)?,
         "sites" | "sites-full" | "ac" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
         "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" | "cram-scan-select"
-        | "cram-scan-index" => pasta_cram(&path, &mode, workers, args.next().as_deref())?,
+        | "cram-scan-index" | "cram-array" | "cram-array-iter" | "cram-array-owned"
+        | "cram-array-select" | "cram-array-index" => {
+            pasta_cram(&path, &mode, workers, args.next().as_deref())?
+        }
         #[cfg(feature = "scans")]
         "regions-fold" => {
             let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;

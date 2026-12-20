@@ -140,7 +140,8 @@ static int sites(htsFile *fp, struct check *out) {
 int main(int argc, char **argv) {
     if (argc < 4) return 1;
     const char *op = argv[1];
-    const int array = !strcmp(op, "array");
+    const int cram_array = !strcmp(op, "cram-array");
+    const int array = !strcmp(op, "array") || cram_array;
     const int variants = !strcmp(op, "sites");
     const int first = !strcmp(op, "first") || !strcmp(op, "first-deferred");
     const int subset = !strcmp(op, "cram-scan");
@@ -160,6 +161,9 @@ int main(int argc, char **argv) {
     int ok = !n || hts_set_threads(fp, n) == 0;
     if (ok && subset)
         ok = hts_set_opt(fp, CRAM_OPT_REQUIRED_FIELDS, SAM_FLAG | SAM_MAPQ) == 0;
+    if (ok && cram_array)
+        ok = hts_set_opt(fp, CRAM_OPT_DECODE_MD, 0) == 0
+            && hts_set_opt(fp, CRAM_OPT_REQUIRED_FIELDS, SAM_AUX) == 0;
     if (ok && full) ok = hts_set_fai_filename(fp, argv[4]) == 0;
     if (ok && regions) ok = indexed(fp, argv[2], argv[4], argc - 5, argv + 5, &out);
     else if (ok) ok = variants ? sites(fp, &out) : alignments(fp, first, array, &out);

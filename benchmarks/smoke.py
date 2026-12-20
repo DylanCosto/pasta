@@ -51,10 +51,17 @@ def smoke(d, cli, bench, hts_read=None, hts_gt=None):
         records, accepted, _ = subprocess.check_output([probe, op, src], cwd=d).split()
         if (int(records), int(accepted)) != (2048, expected):
             raise RuntimeError(f"unexpected counts in {src}")
-    for op in ("array", "array-iter", "noodles-array"):
-        records, elements, _ = subprocess.check_output([probe, op, "t.bam", "2"], cwd=d).split()
-        if (int(records), int(elements)) != (2048, 3 * 2048):
-            raise RuntimeError(f"unexpected array counts in {op}")
+    arrays = set()
+    for op in ("array", "array-iter", "noodles-array", "cram-array", "cram-array-iter",
+               "cram-array-owned", "cram-array-select", "cram-array-index"):
+        path = "t.cram" if op.startswith("cram-") else "t.bam"
+        cmd = [probe, op, path, "2"]
+        if op == "cram-array-index":
+            cmd.append("t.cram.crai")
+        records, elements, digest = subprocess.check_output(cmd, cwd=d).split()
+        arrays.add(digest)
+        if (int(records), int(elements)) != (2048, 3 * 2048) or len(arrays) != 1:
+            raise RuntimeError(f"unexpected array counts or digest in {op}")
     # t:1-70 includes 18 records, t:60-100 includes 25. Count the first
     # region twice, preserving every overlap in request order.
     for op in ("regions", "regions-default", "regions-scan", "regions-fold", "noodles-regions"):

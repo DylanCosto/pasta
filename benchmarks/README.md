@@ -119,6 +119,8 @@ python3 benchmarks/smoke.py --hts-read benchmarks/target/hts_read --hts-gt bench
 | `bam-decode-selected` | Check FLAG and MAPQ on each borrowed BAM record, fully decode only mapped records with MAPQ at least 30, and compare against decoding all records. Use valid input because skipped variable fields are not decoded. |
 | `bam-decode-fold` | Fully decode records in ordered batches. Split the worker budget between BGZF (half, rounded down) and decoding. Compare with putting the whole budget on BGZF. Long reads can favor the latter. |
 | `bam-decode-shared` | Repeat the split with idle batch workers also decompressing BGZF. Compare both splits with a full allocation to BGZF. |
+| `cram-array` | Use `Fields::DATA` and `Tags::Only` for `ML:B:C`. Compare borrowed bytes, iterated elements and owned buffers. The optional HTSlib probe requests `SAM_AUX` and disables MD regeneration. |
+| `cram-array-select`, `cram-array-indexed` | With workers, repeat the same array reduction while seeking past unselected external blocks and their CRCs. Supply `--crai` for independent readers. |
 | `cram-select`, `cram-indexed` | With workers, compare FLAG and MAPQ on seekable CRAM with a full CRC scan. The selective paths skip unused external payloads and their CRCs. Add `--crai` for independent readers. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
 | `synced-sites` | Visit coordinate-sorted rows with a single-input `SyncedReader` and compare the ordered result with `sites`. |
