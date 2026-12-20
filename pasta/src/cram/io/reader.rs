@@ -419,14 +419,14 @@ where
         F: FnMut(&crate::cram::Record<'_>) -> Result<bool, E>,
         E: From<io::Error>,
     {
-        self.for_each_slice_while(header, |records| {
-            for record in records {
-                if !f(record)? {
-                    return Ok(false);
-                }
+        let decoder = scan::Decoder::new(self, header);
+        let mut container = Container::default();
+        while self.read_container(&mut container)? != 0 {
+            if !decoder.visit_records(&container, &mut f)? {
+                break;
             }
-            Ok(true)
-        })
+        }
+        Ok(())
     }
 
     /// Returns an iterator over records starting from the current stream position that decodes

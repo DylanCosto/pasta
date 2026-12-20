@@ -129,6 +129,68 @@ fn test_samtools_records_match_single_threaded() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn projected_visits_match_whole_slices_and_stop_at_a_container_boundary() -> io::Result<()> {
+    use cram::io::reader::{Container, Fields};
+    let src = fs::read(data_path("cram_multislice/multislice-3.0.cram"))?;
+    for fields in [
+        Fields::empty(),
+        Fields::FLAGS,
+        Fields::MAPPING_QUALITY,
+        Fields::FLAGS | Fields::MAPPING_QUALITY,
+        Fields::FLAGS | Fields::MAPPING_QUALITY | Fields::ALIGNMENT_START,
+    ] {
+        // The reference is deliberately unavailable. Include even unrequested
+        // fields in the comparison to check mate resolution and unset values.
+        let mut reader = cram::io::Reader::new(&src[..]);
+        reader.set_required_fields(fields);
+        let header = reader.read_header()?;
+        let start = *reader.get_ref();
+        let mut expected = Vec::new();
+        reader.for_each_slice(&header, |records| {
+            for r in records {
+                expected.push(RecordBuf::try_from_alignment_record(&header, r)?);
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        assert_eq!(expected.len(), 72);
+        *reader.get_mut() = start;
+        let mut seen = 0;
+        reader.for_each_record(&header, |r| {
+            assert_eq!(
+                RecordBuf::try_from_alignment_record(&header, r)?,
+                expected[seen]
+            );
+            seen += 1;
+            Ok::<_, io::Error>(())
+        })?;
+        assert_eq!(seen, expected.len());
+        for stop_with_error in [false, true] {
+            *reader.get_mut() = start;
+            let mut visits = 0;
+            let result = reader.for_each_record_while(&header, |_| {
+                visits += 1;
+                if visits < 9 {
+                    Ok(true)
+                } else if stop_with_error {
+                    Err(io::Error::other("stop"))
+                } else {
+                    Ok(false)
+                }
+            });
+            assert_eq!(
+                result.err().map(|e| e.to_string()),
+                stop_with_error.then(|| String::from("stop"))
+            );
+            assert_eq!(visits, 9);
+            let mut next = Container::default();
+            reader.read_container(&mut next)?;
+            assert_eq!(next.header().record_counter(), 28);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_truncated_input_ends_with_the_error_after_the_same_records() -> Result<(), Box<dyn Error>> {
     let reference = reference_sequence(SQ0_LEN);
     let header = header();

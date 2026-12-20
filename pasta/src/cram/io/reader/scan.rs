@@ -5,7 +5,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-use super::container::Slice;
+use super::container::{Slice, slice::records::Selection};
 use super::{Container, Fields, MdNm, Reader, Tags};
 use crate::util::ordered;
 use crate::{
@@ -33,27 +33,73 @@ impl<'h> Decoder<'h> {
         }
     }
 
+    pub(super) fn selection(&self, compression: &CompressionHeader) -> Selection {
+        Selection::new(compression, self.fields, &self.tags, self.md_nm)
+    }
+
     pub(super) fn with_records<T, E>(
         &self,
         compression: &CompressionHeader,
         slice: &Slice<'_>,
+        selection: &Selection,
         f: impl FnOnce(&[Record<'_>]) -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<io::Error>,
     {
-        let (core, external) = slice.decode_blocks_for(compression, self.fields, &self.tags)?;
-        let records = slice.records_with_fields(
+        let (core, external) = slice.blocks_for(selection)?;
+        let records = slice.records_for(
             self.repository.clone(),
             self.header,
             compression,
             &core,
             &external,
-            self.md_nm,
-            self.fields,
-            &self.tags,
+            selection,
         )?;
         f(&records)
+    }
+
+    pub(super) fn visit_records<F, E>(&self, container: &Container, mut f: F) -> Result<bool, E>
+    where
+        F: FnMut(&Record<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        let compression = container.compression_header()?;
+        let selection = self.selection(&compression);
+        let narrow = (Fields::FLAGS | Fields::MAPPING_QUALITY).contains(self.fields);
+        for slice in container.slices() {
+            let slice = slice?;
+            let (core, external) = slice.blocks_for(&selection)?;
+            if narrow
+                && let Some(more) = slice.visit_flags(
+                    self.header,
+                    &compression,
+                    &core,
+                    &external,
+                    &selection,
+                    &mut f,
+                )?
+            {
+                if !more {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let records = slice.records_for(
+                self.repository.clone(),
+                self.header,
+                &compression,
+                &core,
+                &external,
+                &selection,
+            )?;
+            for record in &records {
+                if !f(record)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn visit<F, E>(&self, container: &Container, mut f: F) -> Result<bool, E>
@@ -62,9 +108,10 @@ impl<'h> Decoder<'h> {
         E: From<io::Error>,
     {
         let compression = container.compression_header()?;
+        let selection = self.selection(&compression);
         for slice in container.slices() {
             let slice = slice?;
-            if !self.with_records(&compression, &slice, &mut f)? {
+            if !self.with_records(&compression, &slice, &selection, &mut f)? {
                 return Ok(false);
             }
         }
@@ -200,12 +247,10 @@ impl<R: Read + Send> Reader<R> {
                 // container context.
                 let mut failure = None;
                 decoder
-                    .visit(&container, |records| {
-                        for record in records {
-                            if let Err(e) = fold(&mut acc, record) {
-                                failure = Some(e);
-                                return Ok(false);
-                            }
+                    .visit_records(&container, |record| {
+                        if let Err(e) = fold(&mut acc, record) {
+                            failure = Some(e);
+                            return Ok(false);
                         }
                         Ok::<_, io::Error>(true)
                     })

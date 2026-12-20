@@ -217,12 +217,12 @@ impl Selection {
 
             for_each_encoding(compression_header, |item, encoding_uses| {
                 if is_selected(series, &decoded_tags, item) {
-                    uses.add(&encoding_uses);
+                    uses.add(encoding_uses);
                 }
             });
 
             for_each_encoding(compression_header, |item, encoding_uses| {
-                if !is_selected(series, &decoded_tags, item) && uses.overlaps(&encoding_uses) {
+                if !is_selected(series, &decoded_tags, item) && uses.overlaps(encoding_uses) {
                     match item {
                         Item::DataSeries(data_series) => {
                             series.insert(DataSeriesSet::of(&[data_series]));
@@ -246,6 +246,18 @@ impl Selection {
             reads_cram_flags,
             md_nm,
         }
+    }
+
+    pub(crate) fn only_flags_and_mapq(&self) -> bool {
+        use DataSeries::{BamFlags, CramFlags, MappingQualities, MateDistances, MateFlags};
+        const ALLOWED: DataSeriesSet = DataSeriesSet::of(&[
+            BamFlags,
+            CramFlags,
+            MappingQualities,
+            MateDistances,
+            MateFlags,
+        ]);
+        self.series.0 & !ALLOWED.0 == 0
     }
 
     pub(crate) fn data_series(&self) -> DataSeriesSet {
@@ -427,76 +439,76 @@ struct Uses {
 }
 
 impl Uses {
-    fn add(&mut self, other: &Self) {
-        self.core |= other.core;
-
-        for &id in &other.blocks {
-            if !self.blocks.contains(&id) {
-                self.blocks.push(id);
+    fn add(&mut self, sources: &[Source]) {
+        for &source in sources {
+            match source {
+                Source::Core => self.core = true,
+                Source::External(id) if !self.blocks.contains(&id) => self.blocks.push(id),
+                _ => {}
             }
         }
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
-        (self.core && other.core) || other.blocks.iter().any(|id| self.blocks.contains(id))
+    fn overlaps(&self, sources: &[Source]) -> bool {
+        sources.iter().any(|s| match s {
+            Source::Core => self.core,
+            Source::External(id) => self.blocks.contains(id),
+            Source::Constant => false,
+        })
     }
+}
 
+// Each scalar encoding uses at most one source. Inspecting a tag needs
+// at most two, so no temporary vector is needed for each encoding.
+#[derive(Clone, Copy)]
+enum Source {
+    Constant,
+    Core,
+    External(block::ContentId),
+}
+
+impl Source {
     fn of_integer(encoding: &Encoding<Integer>) -> Self {
         match encoding.get() {
-            Integer::External { block_content_id } => Self::external(*block_content_id),
+            Integer::External { block_content_id } => Self::External(*block_content_id),
             Integer::Huffman(decoder) => Self::huffman(decoder.alphabet()),
             Integer::Golomb { .. }
             | Integer::Beta { .. }
             | Integer::Subexp { .. }
             | Integer::GolombRice { .. }
-            | Integer::Gamma { .. } => Self::core(),
+            | Integer::Gamma { .. } => Self::Core,
         }
     }
 
     fn of_byte(encoding: &Encoding<Byte>) -> Self {
         match encoding.get() {
-            Byte::External { block_content_id } => Self::external(*block_content_id),
+            Byte::External { block_content_id } => Self::External(*block_content_id),
             Byte::Huffman(decoder) => Self::huffman(decoder.alphabet()),
-            Byte::Beta { .. } => Self::core(),
+            Byte::Beta { .. } => Self::Core,
         }
     }
 
-    fn of_byte_array(encoding: &Encoding<ByteArray>) -> Self {
+    fn of_byte_array(encoding: &Encoding<ByteArray>) -> [Self; 2] {
         match encoding.get() {
             ByteArray::ByteArrayLength {
                 len_encoding,
                 value_encoding,
-            } => {
-                let mut uses = Self::of_integer(len_encoding);
-                uses.add(&Self::of_byte(value_encoding));
-                uses
-            }
+            } => [
+                Self::of_integer(len_encoding),
+                Self::of_byte(value_encoding),
+            ],
             ByteArray::ByteArrayStop {
                 block_content_id, ..
-            } => Self::external(*block_content_id),
-        }
-    }
-
-    fn external(block_content_id: block::ContentId) -> Self {
-        Self {
-            core: false,
-            blocks: vec![block_content_id],
-        }
-    }
-
-    fn core() -> Self {
-        Self {
-            core: true,
-            blocks: Vec::new(),
+            } => [Self::External(*block_content_id), Self::Constant],
         }
     }
 
     /// A single-symbol Huffman code reads no bits.
     fn huffman(alphabet: &[i32]) -> Self {
         if alphabet.len() == 1 {
-            Self::default()
+            Self::Constant
         } else {
-            Self::core()
+            Self::Core
         }
     }
 }
@@ -504,7 +516,7 @@ impl Uses {
 /// Calls `f` with each data series and tag and the blocks its encoding reads.
 fn for_each_encoding<F>(compression_header: &CompressionHeader, mut f: F)
 where
-    F: FnMut(Item, Uses),
+    F: FnMut(Item, &[Source]),
 {
     use DataSeries as Ds;
 
@@ -540,7 +552,10 @@ where
 
     for (data_series, encoding) in integers {
         if let Some(encoding) = encoding {
-            f(Item::DataSeries(data_series), Uses::of_integer(encoding));
+            f(
+                Item::DataSeries(data_series),
+                &[Source::of_integer(encoding)],
+            );
         }
     }
 
@@ -556,7 +571,7 @@ where
 
     for (data_series, encoding) in bytes {
         if let Some(encoding) = encoding {
-            f(Item::DataSeries(data_series), Uses::of_byte(encoding));
+            f(Item::DataSeries(data_series), &[Source::of_byte(encoding)]);
         }
     }
 
@@ -573,12 +588,15 @@ where
 
     for (data_series, encoding) in byte_arrays {
         if let Some(encoding) = encoding {
-            f(Item::DataSeries(data_series), Uses::of_byte_array(encoding));
+            f(
+                Item::DataSeries(data_series),
+                &Source::of_byte_array(encoding),
+            );
         }
     }
 
     for (&id, encoding) in compression_header.tag_encodings() {
-        f(Item::Tag(id), Uses::of_byte_array(encoding));
+        f(Item::Tag(id), &Source::of_byte_array(encoding));
     }
 }
 

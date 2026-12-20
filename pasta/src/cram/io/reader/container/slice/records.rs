@@ -142,6 +142,25 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
         Ok(())
     }
 
+    /// Only for a selection restricted to BF, CF, MF, NF and MQ.
+    /// No variable-length fields can be present or shared with these series.
+    pub(super) fn read_flags_and_mapq(&mut self, record: &mut Record<'c>) -> io::Result<()> {
+        record.bam_flags = self.read_bam_flags()?;
+        record.cram_flags = self.read_cram_flags()?;
+        record.mate_flags = MateFlags::default();
+        record.mate_distance = None;
+        self.read_mate_link(record)?;
+        record.mapping_quality = if record.bam_flags.is_unmapped() {
+            sam::alignment::record::MappingQuality::new(0)
+        } else if self.reads(DataSeries::MappingQualities) {
+            self.read_mapping_quality()?
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    #[inline]
     fn read_bam_flags(&mut self) -> io::Result<sam::alignment::record::Flags> {
         self.compression_header
             .data_series_encodings()
@@ -154,6 +173,7 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             .map(sam::alignment::record::Flags::from)
     }
 
+    #[inline]
     fn read_cram_flags(&mut self) -> io::Result<Flags> {
         self.compression_header
             .data_series_encodings()
@@ -291,12 +311,14 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             })
     }
 
-    fn read_mate(&mut self, record: &mut Record<'c>) -> io::Result<()> {
+    // Detached mates store their flags. Attached mates refer to a later
+    // row in the slice, whose flags are resolved after decoding.
+    #[inline]
+    fn read_mate_link(&mut self, record: &mut Record<'_>) -> io::Result<()> {
         if record.cram_flags.is_detached() {
             if self.reads(DataSeries::MateFlags) {
                 record.mate_flags = self.read_mate_flags()?;
             }
-
             if record.mate_flags.is_on_negative_strand() {
                 record.bam_flags |= sam::alignment::record::Flags::MATE_REVERSE_COMPLEMENTED;
             }
@@ -304,7 +326,15 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             if record.mate_flags.is_unmapped() {
                 record.bam_flags |= sam::alignment::record::Flags::MATE_UNMAPPED;
             }
+        } else if record.cram_flags.mate_is_downstream() && self.reads(DataSeries::MateDistances) {
+            record.mate_distance = Some(self.read_mate_distance()?);
+        }
+        Ok(())
+    }
 
+    fn read_mate(&mut self, record: &mut Record<'c>) -> io::Result<()> {
+        self.read_mate_link(record)?;
+        if record.cram_flags.is_detached() {
             let preservation_map = self.compression_header.preservation_map();
 
             if !preservation_map.records_have_names() && self.reads(DataSeries::Names) {
@@ -322,13 +352,12 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             if self.reads(DataSeries::TemplateLengths) {
                 record.template_length = self.read_template_length()?;
             }
-        } else if record.cram_flags.mate_is_downstream() && self.reads(DataSeries::MateDistances) {
-            record.mate_distance = self.read_mate_distance().map(Some)?;
         }
 
         Ok(())
     }
 
+    #[inline]
     fn read_mate_flags(&mut self) -> io::Result<MateFlags> {
         self.compression_header
             .data_series_encodings()
@@ -379,6 +408,7 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             .decode(&mut self.core_data_reader, &mut self.external_data_readers)
     }
 
+    #[inline]
     fn read_mate_distance(&mut self) -> io::Result<usize> {
         self.compression_header
             .data_series_encodings()
@@ -704,6 +734,7 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             })
     }
 
+    #[inline]
     fn read_mapping_quality(
         &mut self,
     ) -> io::Result<Option<sam::alignment::record::MappingQuality>> {

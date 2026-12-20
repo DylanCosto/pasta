@@ -218,15 +218,20 @@ impl Decoder<'_> {
     {
         let compression_header = task.container.compression_header()?;
         let slice = task.container.slice_at_landmark(task.landmark)?;
-        self.with_records(&compression_header, &slice, |records| {
-            let mut acc = T::default();
-            for record in records {
-                if record_intersects(record, reference_sequence_id, interval) {
-                    fold(&mut acc, task.region, record)?;
+        self.with_records(
+            &compression_header,
+            &slice,
+            &self.selection(&compression_header),
+            |records| {
+                let mut acc = T::default();
+                for record in records {
+                    if record_intersects(record, reference_sequence_id, interval) {
+                        fold(&mut acc, task.region, record)?;
+                    }
                 }
-            }
-            Ok(acc)
-        })
+                Ok(acc)
+            },
+        )
     }
 }
 
