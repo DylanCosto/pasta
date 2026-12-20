@@ -66,6 +66,14 @@ impl OutputFormat {
         .find_map(|(name, format)| extension.eq_ignore_ascii_case(name).then_some(format))
     }
 
+    /// An explicit `-O sam` still respects a `.sam.gz` output extension.
+    pub fn at_path(self, dst: Option<&Path>) -> Self {
+        match self {
+            Self::Sam if dst.and_then(Self::from_path) == Some(Self::SamGz) => Self::SamGz,
+            format => format,
+        }
+    }
+
     /// Whether the output is SAM text, compressed or not.
     pub fn is_sam(self) -> bool {
         matches!(self, Self::Sam | Self::SamGz)
@@ -279,7 +287,7 @@ impl AlignmentWriter {
     }
 
     /// See [`FormatWriter::write_sam_text`].
-    pub fn write_sam_text(&mut self, text: Vec<u8>) -> io::Result<()> {
+    pub fn write_sam_text(&mut self, text: &mut Vec<u8>) -> io::Result<()> {
         self.writer.write_sam_text(text)?;
         self.keep();
         Ok(())
@@ -620,14 +628,7 @@ impl FormatWriter {
         options: &WriteOptions,
         header: &sam::Header,
     ) -> anyhow::Result<(Self, Option<Box<CreatedFile>>)> {
-        let format = match options.format {
-            OutputFormat::Sam
-                if dst.and_then(OutputFormat::from_path) == Some(OutputFormat::SamGz) =>
-            {
-                OutputFormat::SamGz
-            }
-            format => format,
-        };
+        let format = options.format.at_path(dst);
 
         let dst = dst.map(|path| split_index_path(path).0);
 
@@ -813,11 +814,12 @@ impl FormatWriter {
         }
     }
 
-    /// Writes SAM record lines formatted elsewhere. Only valid for SAM output.
-    fn write_sam_text(&mut self, text: Vec<u8>) -> io::Result<()> {
+    /// Writes SAM lines formatted elsewhere. Only valid for SAM output.
+    /// The caller can reuse the capacity unless the writer takes ownership.
+    fn write_sam_text(&mut self, text: &mut Vec<u8>) -> io::Result<()> {
         match self {
-            Self::Sam { writer, .. } => writer.get_mut().write_all(&text),
-            Self::ParallelSam { writer, .. } => writer.write_text(text),
+            Self::Sam { writer, .. } => writer.get_mut().write_all(text),
+            Self::ParallelSam { writer, .. } => writer.write_text(std::mem::take(text)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "SAM text written to non-SAM output",
@@ -901,6 +903,15 @@ mod tests {
             split_index_path(Path::new("out.bam")),
             (PathBuf::from("out.bam"), None)
         );
+    }
+
+    #[test]
+    fn sam_respects_a_compressed_extension() {
+        let dst = Some(Path::new("out.sam.gz##idx##out.csi"));
+        assert_eq!(OutputFormat::Sam.at_path(dst), OutputFormat::SamGz);
+        assert_eq!(OutputFormat::Sam.at_path(None), OutputFormat::Sam);
+        assert_eq!(OutputFormat::SamGz.at_path(None), OutputFormat::SamGz);
+        assert_eq!(OutputFormat::Bam.at_path(dst), OutputFormat::Bam);
     }
 
     #[test]

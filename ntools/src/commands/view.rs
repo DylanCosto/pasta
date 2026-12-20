@@ -527,7 +527,17 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         program::add(header.to_mut())?;
     }
 
-    let write_options = write_options(&args, format, reference)?;
+    let mut write_options = write_options(&args, format, reference)?;
+
+    // The CRAM workers already format SAM. Send their ordered results
+    // straight to the sink without a second queue of whole containers.
+    // For BGZF output the compression workers are still needed.
+    if matches!(&reader, AlignmentReader::Cram(..))
+        && matches!(decoding, Decoding::Parallel(..))
+        && format.at_path(args.output.as_deref()) == OutputFormat::Sam
+    {
+        write_options.threads = 0;
+    }
 
     // The `-U` output takes its own format and header policy, as samtools resolves them.
     let unselected = args
@@ -1683,6 +1693,17 @@ struct SamChunk {
     record: bam::Record,
 }
 
+impl SamChunk {
+    // Don't retain unusually large buffers for the rest of the file.
+    const MAX_SPARE_CAPACITY: usize = 16 << 20;
+
+    fn start_line(&mut self, spares: &crossbeam_channel::Receiver<Vec<u8>>) {
+        if self.text.capacity() == 0 {
+            self.text = spares.try_recv().unwrap_or_default();
+        }
+    }
+}
+
 /// `block_size`-prefixed BAM records for one CRAM container that pass the filter, and a buffer
 /// for encoding records.
 #[derive(Default)]
@@ -1707,6 +1728,10 @@ where
         OutputFormat::Sam | OutputFormat::SamGz => {
             let unfiltered = filter.required_fields().0.is_empty();
             let fixed = filter.fixed_fields_only();
+            // A single result can contain many MiB of text. Keep only two
+            // extra tasks in flight and recycle emptied buffers without waiting.
+            reader.set_fold_read_ahead(Some(2));
+            let (return_tx, spare_rx) = crossbeam_channel::bounded(workers.threads.clamp(1, 16));
 
             parallel_cram::decode(
                 reader,
@@ -1718,6 +1743,7 @@ where
                         if unfiltered
                             || passes_cram_fixed(filter, header, record, &mut chunk.record)?
                         {
+                            chunk.start_line(&spare_rx);
                             record.append_sam_record(header, &mut chunk.text)?;
                         }
                         return Ok(());
@@ -1725,12 +1751,21 @@ where
                     encode_cram_record(header, record, &mut chunk.record)?;
 
                     if filter.matches(&Rec::Bam(&chunk.record), header)? {
+                        chunk.start_line(&spare_rx);
                         chunk.record.append_sam_record(header, &mut chunk.text)?;
                     }
 
                     Ok(())
                 },
-                |chunk| Ok(writer.write_sam_text(chunk.text)?),
+                |chunk| {
+                    let mut text = chunk.text;
+                    writer.write_sam_text(&mut text)?;
+                    if (1..=SamChunk::MAX_SPARE_CAPACITY).contains(&text.capacity()) {
+                        text.clear();
+                        let _ = return_tx.try_send(text);
+                    }
+                    Ok(())
+                },
             )
         }
         OutputFormat::Bam => parallel_cram::decode(
