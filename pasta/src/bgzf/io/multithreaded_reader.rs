@@ -1259,6 +1259,27 @@ mod tests {
             let mut buf = vec![0; INITIAL_BLOCKS * 65536 + 100_000];
             reader.read_exact(&mut buf)?;
 
+            // The caller may beat the I/O thread to pause(). Wait until a
+            // complete frame is actually queued. Observe the queue without
+            // taking the reply that get_mut must preserve.
+            {
+                use std::time::{Duration, Instant};
+
+                let State::Running { read_rx, .. } = &reader.state else {
+                    panic!("read-ahead did not start");
+                };
+                let mut select = crossbeam_channel::Select::new();
+                select.recv(read_rx);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                // Readiness notifications can be spurious.
+                while read_rx.is_empty() {
+                    assert!(Instant::now() < deadline, "no frame queued before pause");
+                    select
+                        .ready_deadline(deadline)
+                        .expect("read-ahead timed out");
+                }
+            }
+
             // As a caller that reports its progress does, between reads.
             let inner_position = reader.get_mut().position();
             assert!(inner_position > reader.position());
