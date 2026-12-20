@@ -23,7 +23,7 @@ use pasta::sam::{
 use crate::{
     alignment::{
         AlignmentReader, CramQueries, Queries, RawEncoder, ReadOptions, Rec, encode_cram_record,
-        read_bam_index,
+        nearby_regions, read_bam_query_index,
     },
     bam_raw,
     bgzf_stream::BgzfReader,
@@ -1670,7 +1670,7 @@ fn count(
         && let AlignmentReader::Bam(bam) = &mut *reader
         && let BgzfReader::Single(bgzf) = bam.get_mut()
     {
-        let index = read_bam_index(path, args.index.as_deref())?;
+        let index = read_bam_query_index(path, args.index.as_deref())?;
         let regions = regions
             .iter()
             .map(|s| parse_query_region(header, s))
@@ -1754,12 +1754,24 @@ fn count(
             Ok::<_, io::Error>(())
         };
         if let Some((regions, path)) = indexed {
-            let index = read_bam_index(path, args.index.as_deref())?;
-            if regions.len() > 1 {
-                bam.get_mut().cache_nearby_blocks(true);
-            }
-            for text in regions {
-                let region = parse_query_region(header, text)?;
+            let index = read_bam_query_index(path, args.index.as_deref())?;
+            // A scattered query list gets no benefit from retaining up
+            // to 8 MiB of decoded data. Look ahead by one region, leaving
+            // its parse errors in the original order.
+            let mut pending = regions
+                .iter()
+                .map(|s| parse_query_region(header, s))
+                .peekable();
+            let mut caching = false;
+            while let Some(region) = pending.next() {
+                let region = region?;
+                if !caching
+                    && let Some(Ok(next)) = pending.peek()
+                    && nearby_regions(&region, next)
+                {
+                    bam.get_mut().cache_nearby_blocks(regions.len());
+                    caching = true;
+                }
                 bam.query(header, &index, &region)?
                     .for_each_record(|r| visit(r.core()))?;
             }

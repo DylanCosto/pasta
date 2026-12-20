@@ -508,7 +508,9 @@ impl AlignmentReader {
                 // Nearby queries can revisit several BGZF blocks. Keep their
                 // bytes while preserving the caller's region order and repeated hits.
                 let nearby = queries.windows(2).any(|w| w[0].near(&w[1]));
-                reader.get_mut().cache_nearby_blocks(nearby);
+                reader
+                    .get_mut()
+                    .cache_nearby_blocks(if nearby { queries.len() } else { 0 });
                 for query in queries {
                     match query {
                         Query::Unmapped => {
@@ -685,6 +687,13 @@ enum Query<'a> {
     },
 }
 
+pub(crate) fn nearby_regions(a: &Region, b: &Region) -> bool {
+    // Use the width of one BAI linear index interval (16,384 bases)
+    // as a hint that the two queries may revisit the same blocks.
+    let start = |r: &Region| usize::from(r.interval().start().unwrap_or(Position::MIN));
+    a.name() == b.name() && start(a).abs_diff(start(b)) < 1 << 14
+}
+
 impl Query<'_> {
     fn region(&self) -> Option<&Region> {
         match self {
@@ -697,10 +706,7 @@ impl Query<'_> {
         let (Some(a), Some(b)) = (self.region(), other.region()) else {
             return false;
         };
-        // Use the width of one BAI linear index interval (16,384 bases)
-        // as a hint that the two queries may revisit the same blocks.
-        let start = |r: &Region| usize::from(r.interval().start().unwrap_or(Position::MIN));
-        a.name() == b.name() && start(a).abs_diff(start(b)) < 1 << 14
+        nearby_regions(a, b)
     }
 
     /// Whether this query visits a record it reads. In a region set, a record is visited only
@@ -826,13 +832,47 @@ impl<'a> Queries<'a> {
     }
 }
 
-/// Reads an explicit BAI or CSI index (by extension), or the one associated with `path`.
-pub(crate) fn read_bam_index(path: &Path, index: Option<&Path>) -> anyhow::Result<bam::Index> {
-    match index {
-        Some(index) => {
-            read_bai_or_csi(index).with_context(|| format!("reading index for {}", path.display()))
+fn read_bam_index(path: &Path, index: Option<&Path>) -> anyhow::Result<bam::Index> {
+    load_bam_index(path, index, |path, bai| {
+        if bai {
+            bam::bai::fs::read(path).map(bam::Index::Bai)
+        } else {
+            pasta::csi::fs::read(path).map(bam::Index::Csi)
         }
-        None => read_associated_index(path, &["bai", "csi"], read_bai_or_csi),
+    })
+}
+
+type QueryIndex = Box<dyn pasta::csi::BinningIndex + Send + Sync>;
+
+/// For counts the index is only queried. Keep BAI chunk pairs encoded.
+pub(crate) fn read_bam_query_index(
+    path: &Path,
+    index: Option<&Path>,
+) -> anyhow::Result<QueryIndex> {
+    load_bam_index(path, index, |path, bai| -> io::Result<QueryIndex> {
+        if bai {
+            Ok(Box::new(bam::bai::fs::read_packed(path)?))
+        } else {
+            Ok(Box::new(pasta::csi::fs::read(path)?))
+        }
+    })
+}
+
+fn load_bam_index<T>(
+    path: &Path,
+    index: Option<&Path>,
+    parse: impl Fn(&Path, bool) -> io::Result<T>,
+) -> anyhow::Result<T> {
+    let read = |path: &Path| {
+        // An explicit index can have any extension. A BAI starts with
+        // its magic number and a CSI is BGZF-compressed.
+        let mut magic = [0; 4];
+        File::open(path)?.read_exact(&mut magic)?;
+        parse(path, &magic == b"BAI\x01")
+    };
+    match index {
+        Some(index) => read(index).with_context(|| format!("reading index for {}", path.display())),
+        None => read_associated_index(path, &["bai", "csi"], read),
     }
 }
 
@@ -881,21 +921,6 @@ fn read_associated_index<T>(
         "no index for {path} (looked for {looked_for}); run \"ntools index {path}\"",
         path = path.display()
     )
-}
-
-/// Reads a BAI or CSI index, told apart by content as HTSlib does: a BAI starts with its magic
-/// number, and a CSI is BGZF-compressed.
-fn read_bai_or_csi(path: &Path) -> io::Result<bam::Index> {
-    const BAI_MAGIC: &[u8; 4] = b"BAI\x01";
-
-    let mut magic = [0; 4];
-    File::open(path)?.read_exact(&mut magic)?;
-
-    if &magic == BAI_MAGIC {
-        bam::bai::fs::read(path).map(bam::Index::Bai)
-    } else {
-        pasta::csi::fs::read(path).map(bam::Index::Csi)
-    }
 }
 
 /// The local file an `@SQ` `UR` field names, as HTSlib's `cram_populate_ref` reads it: a `file:`

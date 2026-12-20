@@ -17,9 +17,15 @@ impl<R> BgzfReader<R>
 where
     R: Read + Send + 'static,
 {
-    /// Reuse up to eight decoded blocks for nearby queries.
-    pub fn cache_nearby_blocks(&mut self, enabled: bool) {
-        let blocks = if enabled { 8 } else { 0 };
+    /// Give a batch of queries the same 8 MiB ceiling as fold_queries.
+    /// Overlapping long reads can span dozens of BGZF blocks. The cache
+    /// fills on demand. Keep a smaller window for just a pair of queries.
+    pub fn cache_nearby_blocks(&mut self, queries: usize) {
+        let blocks = match queries {
+            0 | 1 => 0,
+            2 | 3 => 8,
+            _ => 128,
+        };
         match self {
             Self::Single(r) => r.set_seek_cache_capacity(blocks),
             Self::Multi(r) => r.set_seek_cache_capacity(blocks),

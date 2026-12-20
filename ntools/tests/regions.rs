@@ -187,3 +187,46 @@ fn parallel_bam_counts_preserve_repeated_hits_and_filter_totals() -> io::Result<
 
     Ok(())
 }
+
+#[test]
+fn count_uses_explicit_index_contents_and_reports_truncation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    write_inputs(dir)?;
+    let supplied = dir.join("regions.idx");
+    let count = |workers: &str| {
+        Command::new(NTOOLS)
+            .current_dir(dir)
+            .args([
+                "view",
+                "-c",
+                "-@",
+                workers,
+                "-X",
+                "in.bam",
+                "regions.idx",
+                "chr1:40-80",
+                "chr1:80-80",
+                "chr2:40-70",
+                "chr1:40-80",
+            ])
+            .output()
+    };
+    for index in ["in.bam.bai", "csi.bam.csi"] {
+        fs::copy(dir.join(index), &supplied)?;
+        for workers in ["0", "1", "4"] {
+            let output = count(workers)?;
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_eq!(output.stdout, b"6\n");
+        }
+    }
+    // The associated BAI is still valid. An invalid explicit BAI must
+    // fail without falling back to it or publishing a partial count.
+    fs::write(&supplied, b"BAI\x01\x01\x00\x00\x00")?;
+    for workers in ["0", "4"] {
+        let output = count(workers)?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    Ok(())
+}

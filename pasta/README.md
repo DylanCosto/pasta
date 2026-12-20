@@ -193,7 +193,9 @@ For nearby indexed BAM queries, keep one reader open. After a seek, both
 BGZF readers can reuse the current block. To keep more blocks, call
 `reader.get_mut().set_seek_cache_capacity(8)` on a `bam::io::Reader`
 created with `Reader::new(file)`. The argument counts extra decoded blocks
-(up to 64 KiB of data each). Set it to zero for widely spaced requests.
+(up to 64 KiB of data each). For overlapping long reads, try 128 blocks
+(up to 8 MiB) when 8 blocks do not cover the repeated range. The cache
+fills on demand. Set it to zero for widely spaced requests.
 Use a stable input file and avoid moving the inner cursor between queries.
 
 Use `query.for_each_record` to borrow hits from one indexed BAM query.

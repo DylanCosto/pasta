@@ -68,6 +68,10 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
+- `ntools view -c` uses a packed BAI for supported region counts. For
+  repeated queries the CLI can retain up to 128 decoded BGZF blocks
+  (8 MiB) to avoid inflating overlapping long reads again.
+- Eligible indexed `ntools view -c` commands use the packed BAI reader.
 - Narrow BAI, CSI and tabix queries can look up just the overlapping bins.
   The reader filters chunks before collecting them and merges them in place.
 - Whole-file conversions in `ntools view` can divide a worker budget
@@ -140,9 +144,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   BGZF workers avoid an extra scheduling queue.
 - BCF readers copy complete buffered rows in one pass and decode INFO
   and FORMAT directly from the record.
-- `ntools` caches up to eight additional BGZF blocks when querying nearby
-  BAM intervals. Indexed readers skip copying nonmatching records when
-  the whole record is buffered. Multithreaded readers start with less read-ahead
+- Indexed readers skip copying nonmatching records when the whole
+  record is buffered. Multithreaded readers start with less read-ahead
   after seeking and reuse the buffers on subsequent seeks.
 - `ntools` and `vtools` defer building unused subcommands. Indexed BAM
   counts can borrow matching records and skip starting workers for short queries.
