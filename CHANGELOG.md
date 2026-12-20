@@ -145,6 +145,10 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- CRAM readers consume and verify the complete EOF marker. A zero-length
+  data container cannot end a scan. Large buffers grow with the input.
+- CRAM slice readers reject a block count of zero and limit the initial
+  allocation for external blocks on truncated input.
 - `bgzf::io::raw::deflate_frame` rejects uncompressed blocks larger than
   64 KiB even when they would compress to a smaller frame.
 - CRAM array tags with missing or extra element bytes return an error

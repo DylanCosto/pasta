@@ -106,10 +106,14 @@ impl<'c> Slice<'c> {
         let block = read_block_as(&mut src, ContentType::CoreData)?;
         let core_data_src = block.decode()?;
 
-        let external_data_block_count = self.header.block_count() - 1;
-        let mut external_data_srcs = Vec::with_capacity(external_data_block_count);
+        let external_blocks = 1..self.header.block_count();
+        // Each external block needs at least five header bytes and a CRC.
+        // Bound the initial allocation even when a truncated input claims
+        // many blocks. Read in order so the first block error is preserved.
+        let capacity = external_blocks.len().min(src.len() / 9).min(1024);
+        let mut external_data_srcs = Vec::with_capacity(capacity);
 
-        for _ in 0..external_data_block_count {
+        for _ in external_blocks {
             let block = read_block_as(&mut src, ContentType::ExternalData)?;
 
             if is_selected(block.content_id) {
@@ -1154,6 +1158,42 @@ mod tests {
 
     use super::*;
     use crate::cram::record::Flags;
+
+    #[test]
+    fn slice_block_count_must_include_the_core() -> io::Result<()> {
+        fn slice(count: &[u8]) -> Vec<u8> {
+            let mut header = vec![0, 1, 1, 1, 0];
+            header.extend_from_slice(count);
+            header.extend([0, 0xff, 0xff, 0xff, 0xff, 0x0f]);
+            header.extend([0; 16]);
+            let size = header.len() as u8;
+            let mut data = vec![0, 2, 0, size, size];
+            data.extend(header);
+            data.extend(zflate::crc32(0, &data).to_le_bytes());
+            let core = [0, 5, 0, 0, 0];
+            data.extend(core);
+            data.extend(zflate::crc32(0, &core).to_le_bytes());
+            data
+        }
+
+        let err = read_slice(&mut &slice(&[0])[..])
+            .err()
+            .expect("missing core count");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let valid = slice(&[1]);
+        let (core, external) = read_slice(&mut &valid[..])?.decode_blocks()?;
+        assert!(core.is_empty() && external.is_empty());
+
+        // i32::MAX blocks declared, only the core is present.
+        let truncated = slice(&[0xf7, 0xff, 0xff, 0xff, 0x0f]);
+        let err = read_slice(&mut &truncated[..])?
+            .decode_blocks()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        Ok(())
+    }
 
     #[test]
     fn test_resolve_mates() -> io::Result<()> {

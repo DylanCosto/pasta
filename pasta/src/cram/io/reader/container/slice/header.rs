@@ -32,6 +32,10 @@ fn read_header_inner(src: &mut &[u8]) -> io::Result<Header> {
     let record_count = read_itf8_as(src)?;
     let record_counter = read_ltf8_as(src)?;
     let block_count = read_itf8_as(src)?;
+    // Even a slice with no external data has a core block.
+    if block_count == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
 
     let block_content_ids = read_block_content_ids(src)?;
     let embedded_reference_bases_block_content_id =

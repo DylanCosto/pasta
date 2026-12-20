@@ -83,9 +83,6 @@ impl Selected {
             )?;
             let mut h = read_slice(&mut &src[offset..])?.into_header();
             src.truncate(offset);
-            if h.block_count == 0 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
             let embedded = h
                 .embedded_reference_bases_block_content_id()
                 .filter(|_| selection.reads_reference_sequences());
