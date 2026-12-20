@@ -51,6 +51,7 @@ enum State<R> {
     Running {
         reader_handle: JoinHandle<(R, threads::Pool)>,
         read_rx: ReadRx,
+        ready: threads::ReadyJobs,
         recycle_tx: RecycleTx,
         /// The buffers the reader thread has not taken, drained on pausing so that it reads no
         /// further than it has.
@@ -71,6 +72,10 @@ struct Buffer {
 /// the inner reader on its own thread to read raw frames asynchronously.
 /// By default the worker pool is created immediately. The calling thread
 /// handles the first eight data blocks before starting asynchronous reads.
+/// The caller waiting for the next block and the reader thread waiting
+/// for a free buffer can each decompress a queued block. This uses the
+/// same threads, so the number of threads actively decompressing can
+/// exceed the worker count by up to two.
 /// Use [`Self::with_deferred_start`] to defer the pool as well or choose
 /// how many blocks to read on the calling thread.
 ///
@@ -177,6 +182,7 @@ impl<R> MultithreadedReader<R> {
                 read_rx,
                 recycle_tx,
                 recycle_rx,
+                ..
             } => {
                 drop(recycle_tx);
                 recycle_rx.try_iter().for_each(drop);
@@ -408,6 +414,7 @@ where
                     return Err(e);
                 }
             };
+        let ready = pool.ready_jobs();
         start_tx
             .send((inner, pool))
             .expect("the reader thread waits for its reader");
@@ -415,6 +422,7 @@ where
         self.state = State::Running {
             reader_handle,
             read_rx,
+            ready,
             recycle_tx,
             recycle_rx,
         };
@@ -434,6 +442,7 @@ where
             read_rx,
             recycle_tx,
             recycle_rx,
+            ..
         } = state
         else {
             panic!("invalid state");
@@ -506,11 +515,11 @@ where
                     return Ok(());
                 }
 
-                let State::Running { read_rx, .. } = &self.state else {
+                let State::Running { read_rx, ready, .. } = &self.state else {
                     panic!("invalid state");
                 };
 
-                recv_buffer(read_rx)?
+                recv_buffer(read_rx, ready)?
             };
 
             if let Some(mut buffer) = next {
@@ -723,10 +732,17 @@ where
 /// # Panics
 ///
 /// Re-raises the panic of the job that decompressed the block or of the reader thread.
-fn recv_buffer(read_rx: &ReadRx) -> io::Result<Option<Buffer>> {
+fn recv_buffer(read_rx: &ReadRx, ready: &threads::ReadyJobs) -> io::Result<Option<Buffer>> {
     let Ok(buffered_rx) = read_rx.recv() else {
         return Ok(None);
     };
+
+    // Each job already has a frame and a private one-slot result
+    // channel. It can finish without the reader consuming another
+    // result. Errors and panics still arrive in file order.
+    if buffered_rx.is_empty() {
+        ready.try_run();
+    }
 
     // Every job sends its result, a panic included.
     let buffered = buffered_rx.recv().map_err(|_| job_ended_error())?;
@@ -792,7 +808,16 @@ where
             .recv()
             .expect("the reader and the pool are sent once the thread runs");
         let (work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
-        while let Ok(mut buffer) = recycle_rx.recv() {
+        let ready = pool.ready_jobs();
+        loop {
+            // No free buffer. The consumer may be waiting for decompression,
+            // so run one queued job before blocking on a recycled buffer.
+            if recycle_rx.is_empty() {
+                ready.try_run();
+            }
+            let Ok(mut buffer) = recycle_rx.recv() else {
+                break;
+            };
             // A panic of the inner reader is sent like a read error, and ends reading.
             let error = match worker::catch(|| read_frame_into(&mut reader, &mut buffer.buf)) {
                 Ok(Ok(Some(()))) => None,

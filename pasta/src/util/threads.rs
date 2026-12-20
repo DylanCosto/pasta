@@ -324,10 +324,31 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 #[derive(Debug)]
 pub struct Pool {
     jobs: crossbeam_channel::Sender<Job>,
+    ready: ReadyJobs,
     thread_count: usize,
 }
 
+/// A receiver for jobs which have not yet started. Only lend it to a
+/// caller when all jobs can run there without waiting on that caller.
+#[derive(Clone, Debug)]
+pub(crate) struct ReadyJobs(crossbeam_channel::Receiver<Job>);
+
+impl ReadyJobs {
+    /// Run at most one job, without waiting for one to arrive.
+    pub(crate) fn try_run(&self) -> bool {
+        let Ok(job) = self.0.try_recv() else {
+            return false;
+        };
+        run_job(job);
+        true
+    }
+}
+
 impl Pool {
+    pub(crate) fn ready_jobs(&self) -> ReadyJobs {
+        self.ready.clone()
+    }
+
     /// The number of threads.
     pub fn current_num_threads(&self) -> usize {
         self.thread_count
@@ -345,9 +366,13 @@ impl Pool {
 /// Runs the jobs sent on `jobs` until the pool is dropped.
 fn run_jobs(jobs: crossbeam_channel::Receiver<Job>) {
     while let Ok(job) = jobs.recv() {
-        if panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
-            process::abort();
-        }
+        run_job(job);
+    }
+}
+
+fn run_job(job: Job) {
+    if panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
+        process::abort();
     }
 }
 
@@ -367,6 +392,7 @@ pub fn pool(n: NonZero<usize>) -> io::Result<Pool> {
         })?;
         Ok(Pool {
             jobs,
+            ready: ReadyJobs(rx),
             thread_count: handles.len(),
         })
     })
@@ -442,6 +468,28 @@ mod tests {
             assert_eq!(second.join().unwrap(), 5);
         });
         assert_eq!(data, [2, 2, 3]);
+    }
+
+    #[test]
+    fn caller_can_run_waiting_work_while_the_worker_is_busy() {
+        let pool = pool(NonZero::<usize>::MIN).unwrap();
+        let ready = pool.ready_jobs();
+        let (started, busy) = crossbeam_channel::bounded(0);
+        let (release, wait) = crossbeam_channel::bounded::<()>(0);
+        pool.spawn(move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        busy.recv().unwrap();
+        assert!(!ready.try_run());
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        pool.spawn(move || {
+            let _ = tx.send(thread::current().id());
+        });
+        assert!(ready.try_run());
+        assert_eq!(rx.try_recv().unwrap(), thread::current().id());
+        assert!(!ready.try_run());
+        drop(release);
     }
 
     #[test]
