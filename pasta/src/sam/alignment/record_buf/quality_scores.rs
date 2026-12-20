@@ -94,4 +94,9 @@ impl crate::sam::alignment::record::QualityScores for &QualityScores {
     fn iter(&self) -> Box<dyn Iterator<Item = io::Result<u8>> + '_> {
         Box::new(self.0.iter().copied().map(Ok))
     }
+
+    fn append_to(&self, dst: &mut Vec<u8>) -> io::Result<()> {
+        dst.extend_from_slice(&self.0);
+        Ok(())
+    }
 }

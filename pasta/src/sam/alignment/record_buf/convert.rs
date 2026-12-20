@@ -87,15 +87,12 @@ impl RecordBuf {
 
         let sequence = self.sequence_mut().as_mut();
         sequence.clear();
-        sequence.extend(record.sequence().iter());
+        record.sequence().append_to(sequence);
 
         let quality_scores = self.quality_scores_mut().as_mut();
         quality_scores.clear();
 
-        for result in record.quality_scores().iter() {
-            let score = result?;
-            quality_scores.push(score);
-        }
+        record.quality_scores().append_to(quality_scores)?;
 
         let data = self.data_mut();
         data.clear();

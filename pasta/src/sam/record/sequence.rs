@@ -45,6 +45,10 @@ impl crate::sam::alignment::record::Sequence for Sequence<'_> {
     fn iter(&self) -> Box<dyn Iterator<Item = u8> + '_> {
         Box::new(self.as_ref().iter().copied())
     }
+
+    fn append_to(&self, dst: &mut Vec<u8>) {
+        dst.extend_from_slice(self.as_ref());
+    }
 }
 
 impl<'a> From<Sequence<'a>> for crate::sam::alignment::record_buf::Sequence {
