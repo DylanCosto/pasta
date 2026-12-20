@@ -772,7 +772,11 @@ fn write_bam_as_sam_in_parallel<R: io::Read + Send + 'static>(
     let (recycle, free) = crossbeam_channel::bounded(workers.get() * 2 + 1);
     let mut counts = Counts::default();
     let fixed = filter.fixed_fields_only();
-    bam::io::Reader::from(input).fold_records_shared(
+    // A slow output or a particularly long read can leave several
+    // batches of text waiting to merge. Keep only a small reserve.
+    let mut reader = bam::io::Reader::from(input);
+    reader.set_fold_read_ahead(Some(workers.get().div_ceil(2).max(2)));
+    reader.fold_records_shared(
         workers,
         |batch: &mut Batch, record| {
             batch.counts.processed += 1;
