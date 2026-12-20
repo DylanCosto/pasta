@@ -31,22 +31,39 @@ where
 {
     let len = read_u32_le_as_nonzero_usize(reader)?.get();
 
+    if len <= MAX_RESERVED_NAME_LEN {
+        let mut buf = [0; MAX_RESERVED_NAME_LEN];
+        // A short name needs only the final allocation for its BString.
+        // Keep the exact number of bytes read for truncation diagnostics.
+        let mut n = 0;
+        while n < len {
+            match reader.read(&mut buf[n..len]) {
+                Ok(0) => return Err(truncated_name(len, n)),
+                Ok(size) => n += size,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        return bytes_with_nul_to_bstring(&buf[..len]);
+    }
+
     // `l_name` is untrusted: the name grows with the bytes read.
     let mut c_name = Vec::with_capacity(len.min(MAX_RESERVED_NAME_LEN));
     let limit = u64::try_from(len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     reader.take(limit).read_to_end(&mut c_name)?;
 
     if c_name.len() < len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!(
-                "truncated reference sequence name: expected {len} bytes, got {}",
-                c_name.len()
-            ),
-        ));
+        return Err(truncated_name(len, c_name.len()));
     }
 
     bytes_with_nul_to_bstring(&c_name)
+}
+
+fn truncated_name(len: usize, actual: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("truncated reference sequence name: expected {len} bytes, got {actual}"),
+    )
 }
 
 fn read_length<R>(reader: &mut R) -> io::Result<NonZero<usize>>
@@ -121,6 +138,60 @@ mod tests {
         ));
 
         Ok(())
+    }
+
+    #[test]
+    fn short_name_retries_an_interruption_but_propagates_the_source_error() {
+        struct ErrReader(bool);
+        impl Read for ErrReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "source failed",
+                    ))
+                }
+            }
+        }
+        let prefix = &[4, 0, 0, 0, b'a'][..];
+        let mut r = prefix.chain(ErrReader(false));
+        let e = read_name(&mut r).unwrap_err();
+        assert_eq!(e.to_string(), "source failed");
+    }
+
+    #[test]
+    fn read_short_and_long_names_preserves_the_limit_and_reports_truncation() {
+        let max = MAX_RESERVED_NAME_LEN;
+        for len in [1, 4, max - 1, max, max + 1, 1024] {
+            let mut bytes = (len as u32).to_le_bytes().to_vec();
+            bytes.resize(4 + len - 1, b'x');
+            let err = read_name(&mut &bytes[..]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "truncated reference sequence name: expected {len} bytes, got {}",
+                    len - 1
+                )
+            );
+
+            bytes.extend_from_slice(&[0, 42]);
+            let mut data = bytes.as_slice();
+            assert_eq!(
+                read_name(&mut data).unwrap().as_slice(),
+                &bytes[4..4 + len - 1]
+            );
+            assert_eq!(data, [42]);
+
+            bytes[4 + len - 1] = b'y';
+            assert_eq!(
+                read_name(&mut &bytes[..]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

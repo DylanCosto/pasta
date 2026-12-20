@@ -187,7 +187,7 @@ impl Builder {
     pub fn build(self) -> Header {
         Header {
             header: self.header,
-            reference_sequences: self.reference_sequences,
+            reference_sequences: self.reference_sequences.into(),
             read_groups: self.read_groups,
             programs: self.programs,
             comments: self.comments,

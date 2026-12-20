@@ -4,7 +4,9 @@ pub(crate) mod magic_number;
 mod reference_sequences;
 pub mod sam_header;
 
-use std::io::{self, BufRead, Read};
+use std::io::{self, Read};
+
+use bstr::ByteSlice;
 
 use crate::sam::{self as sam, header::ReferenceSequences};
 
@@ -134,43 +136,15 @@ where
     parser.set_binary_reference_sequences(reference_sequences);
     parser.allow_other_record_types();
 
-    let mut lines = &text[..];
-    let mut line = Vec::new();
-
-    while read_line(&mut lines, &mut line)? != 0 {
+    for line in text.lines() {
         parser
-            .parse_partial(&line)
+            .parse_partial(line)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     }
 
     parser.set_text(text.into());
 
     Ok(parser.finish())
-}
-
-fn read_line<R>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<usize>
-where
-    R: BufRead,
-{
-    const LINE_FEED: u8 = b'\n';
-    const CARRIAGE_RETURN: u8 = b'\r';
-
-    dst.clear();
-
-    match reader.read_until(LINE_FEED, dst)? {
-        0 => Ok(0),
-        n => {
-            if dst.ends_with(&[LINE_FEED]) {
-                dst.pop();
-
-                if dst.ends_with(&[CARRIAGE_RETURN]) {
-                    dst.pop();
-                }
-            }
-
-            Ok(n)
-        }
-    }
 }
 
 #[cfg(test)]

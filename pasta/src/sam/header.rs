@@ -118,7 +118,9 @@ pub type ReadGroups = IndexMap<BString, Map<ReadGroup>>;
 #[derive(Clone, Debug, Default)]
 pub struct Header {
     header: Option<Map<map::Header>>,
-    reference_sequences: ReferenceSequences,
+    // The input layout needs the original dictionary to tell which lines
+    // to rewrite. Read-only headers can keep one copy, even after cloning.
+    reference_sequences: Arc<ReferenceSequences>,
     read_groups: ReadGroups,
     programs: Programs,
     comments: Vec<BString>,
@@ -248,7 +250,7 @@ impl Header {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn reference_sequences_mut(&mut self) -> &mut ReferenceSequences {
-        &mut self.reference_sequences
+        Arc::make_mut(&mut self.reference_sequences)
     }
 
     /// Returns the SAM header read groups.
@@ -423,12 +425,16 @@ impl Header {
     /// assert!(header.is_empty());
     /// ```
     pub fn clear(&mut self) {
+        self.layout = None;
         self.header.take();
-        self.reference_sequences.clear();
+        if let Some(dict) = Arc::get_mut(&mut self.reference_sequences) {
+            dict.clear();
+        } else {
+            self.reference_sequences = Arc::default();
+        }
         self.read_groups.clear();
         self.programs.as_mut().clear();
         self.comments.clear();
-        self.layout = None;
     }
 
     /// Adds an `@PG` record for a program, as htslib's `sam_hdr_add_pg` does.

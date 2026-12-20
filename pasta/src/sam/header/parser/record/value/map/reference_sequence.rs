@@ -58,6 +58,47 @@ impl fmt::Display for ParseError {
     }
 }
 
+fn field_tag(src: &mut &[u8]) -> Result<Tag, ParseError> {
+    consume_delimiter(src).map_err(ParseError::InvalidField)?;
+    let tag = parse_tag(src).map_err(ParseError::InvalidTag)?;
+    consume_separator(src).map_err(ParseError::InvalidField)?;
+    Ok(tag)
+}
+
+/// Read the common BAM dictionary prefix once. Return `None` for other
+/// field orders, repeated SN/LN fields, or errors so the general parser
+/// can apply its length override and duplicate handling. Leave the entry
+/// unchanged in those cases.
+pub(in crate::sam::header::parser) fn parse_matching_reference(
+    src: &[u8],
+    ctx: &Context,
+    name: &[u8],
+    entry: &mut Map<ReferenceSequence>,
+) -> Option<()> {
+    let mut fields = src.strip_prefix(b"@SQ\tSN:")?;
+    if parse_name(&mut fields, ctx).ok()? != name {
+        return None;
+    }
+    fields = fields.strip_prefix(b"\tLN:")?;
+    let raw = parse_value(&mut fields, ctx).ok()?;
+    if lexical_core::parse::<usize>(raw).ok()? != entry.length().get() {
+        return None;
+    }
+    if fields.is_empty() && entry.other_fields.is_empty() {
+        return Some(());
+    }
+    let mut extra = OtherFields::new();
+    while !fields.is_empty() {
+        let Tag::Other(t) = field_tag(&mut fields).ok()? else {
+            return None;
+        };
+        let value = parse_other(&mut fields, ctx, t).ok()?;
+        try_insert(&mut extra, ctx, t, value).ok()?;
+    }
+    entry.other_fields = extra;
+    Some(())
+}
+
 pub(crate) fn parse_reference_sequence(
     src: &mut &[u8],
     ctx: &Context,
@@ -68,11 +109,7 @@ pub(crate) fn parse_reference_sequence(
     let mut other_fields = OtherFields::new();
 
     while !src.is_empty() {
-        consume_delimiter(src).map_err(ParseError::InvalidField)?;
-        let tag = parse_tag(src).map_err(ParseError::InvalidTag)?;
-        consume_separator(src).map_err(ParseError::InvalidField)?;
-
-        match tag {
+        match field_tag(src)? {
             // htslib uses the last `SN`.
             tag::NAME if ctx.is_lenient() => name = Some(parse_name(src, ctx)?),
             tag::LENGTH if ctx.is_lenient() => {
