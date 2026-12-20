@@ -46,6 +46,10 @@ impl WorkerPool {
         worker::pool(workers).map(Self)
     }
 
+    pub(crate) fn ready_jobs(&self) -> worker::ReadyJobs {
+        self.0.ready_jobs()
+    }
+
     /// Returns the number of workers that started.
     pub fn worker_count(&self) -> NonZeroUsize {
         NonZeroUsize::new(self.0.current_num_threads())

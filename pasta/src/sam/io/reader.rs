@@ -1,6 +1,7 @@
 //! SAM reader.
 
 mod builder;
+mod fold;
 pub mod header;
 mod normalize;
 pub(crate) mod query;
