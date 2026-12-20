@@ -325,6 +325,56 @@ where
 }
 
 impl<R: BufRead> Reader<R> {
+    /// Visits the fixed fields of each remaining record in file order.
+    ///
+    /// Start at a record boundary, for example after [`Self::read_header`].
+    /// Only 32 bytes are needed even for a long read spanning many BGZF blocks.
+    /// The reader consumes the entire record and checks its fixed fields before
+    /// calling `f`. It does not parse the read name, CIGAR, bases, scores or tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error. After a callback error,
+    /// reading can resume at the next record.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{fs::File, io};
+    /// use pasta::bam;
+    /// let mut reader = bam::io::Reader::new(File::open("reads.bam")?);
+    /// reader.read_header()?;
+    /// let mut bases = 0u64;
+    /// reader.for_each_core(|core| {
+    ///     if !core.flags().is_unmapped() {
+    ///         bases += core.sequence_len() as u64;
+    ///     }
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    pub fn for_each_core<F, E>(&mut self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(crate::bam::RecordCore<'_>) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.for_each_core_while(|c| f(c).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_core`], stopping after the first `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error. The next record remains
+    /// available after a callback error or an early stop.
+    pub fn for_each_core_while<F, E>(&mut self, f: F) -> Result<(), E>
+    where
+        F: FnMut(crate::bam::RecordCore<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        record::for_each_core_while(&mut self.inner, f)
+    }
+
     /// Visits the remaining BAM records in file order, borrowing from the input buffer.
     ///
     /// Start at a record boundary, e.g., after [`Self::read_header`]. Records that

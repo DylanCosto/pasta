@@ -25,6 +25,90 @@ const TEMPLATE_LENGTH_RANGE: Range<usize> = 28..32;
 
 const HEAD_SIZE: usize = TEMPLATE_LENGTH_RANGE.end;
 
+/// A borrowed view of the 32 fixed bytes at the start of a BAM record.
+///
+/// These fields are available before the read name, CIGAR, sequence, quality scores
+/// and auxiliary data. Use [`RecordRef::core`] on a complete record, or
+/// [`crate::bam::io::Reader::for_each_core`] to avoid assembling large records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordCore<'a> {
+    head: &'a [u8; HEAD_SIZE],
+}
+
+impl<'a> RecordCore<'a> {
+    pub(crate) fn from_checked(src: &'a [u8]) -> Self {
+        let head = src
+            .first_chunk()
+            .expect("a checked record contains the fixed fields");
+        Self { head }
+    }
+
+    /// Returns the reference sequence ID.
+    #[inline]
+    pub fn reference_sequence_id(&self) -> Option<io::Result<usize>> {
+        // SAFETY: `self.head.len() >= mem::size_of::<i32>()`.
+        let src = self.head.first_chunk().unwrap();
+        get_reference_sequence_id(*src).map(try_to_reference_sequence_id)
+    }
+
+    /// Returns the alignment start.
+    #[inline]
+    pub fn alignment_start(&self) -> Option<io::Result<Position>> {
+        let src = &self.head[ALIGNMENT_START_RANGE];
+        // SAFETY: `src.len() == mem::size_of::<i32>()`.
+        get_position(src.try_into().unwrap()).map(try_to_position)
+    }
+
+    /// Returns the mapping quality.
+    #[inline]
+    pub fn mapping_quality(&self) -> Option<MappingQuality> {
+        let n = self.head[MAPPING_QUALITY_INDEX];
+        MappingQuality::new(n)
+    }
+
+    /// Returns the flags.
+    #[inline]
+    pub fn flags(&self) -> Flags {
+        let src = &self.head[FLAGS_RANGE];
+        // SAFETY: `src.len() == mem::size_of::<u16>()`.
+        let n = u16::from_le_bytes(src.try_into().unwrap());
+        Flags::from(n)
+    }
+
+    /// Returns the number of stored bases (`l_seq`), or zero for an absent sequence.
+    #[inline]
+    pub fn sequence_len(&self) -> usize {
+        let src = &self.head[READ_LENGTH_RANGE];
+        // SAFETY: `src.len() == mem::size_of::<u32>()`.
+        let n = u32::from_le_bytes(src.try_into().unwrap());
+        usize::try_from(n).unwrap()
+    }
+
+    /// Returns the mate reference sequence ID.
+    #[inline]
+    pub fn mate_reference_sequence_id(&self) -> Option<io::Result<usize>> {
+        let src = &self.head[MATE_REFERENCE_SEQUENCE_ID_RANGE];
+        // SAFETY: `src.len() == mem::size_of::<i32>()`.
+        get_reference_sequence_id(src.try_into().unwrap()).map(try_to_reference_sequence_id)
+    }
+
+    /// Returns the mate alignment start.
+    #[inline]
+    pub fn mate_alignment_start(&self) -> Option<io::Result<Position>> {
+        let src = &self.head[MATE_ALIGNMENT_START_RANGE];
+        // SAFETY: `src.len() == mem::size_of::<i32>()`.
+        get_position(src.try_into().unwrap()).map(try_to_position)
+    }
+
+    /// Returns the template length.
+    #[inline]
+    pub fn template_length(&self) -> i32 {
+        let src = &self.head[TEMPLATE_LENGTH_RANGE];
+        // SAFETY: `src.len() == mem::size_of::<i32>()`.
+        i32::from_le_bytes(src.try_into().unwrap())
+    }
+}
+
 /// An immutable view over a BAM record.
 pub struct RecordRef<'a> {
     head: &'a [u8; HEAD_SIZE],
@@ -32,6 +116,12 @@ pub struct RecordRef<'a> {
 }
 
 impl<'a> RecordRef<'a> {
+    /// Returns the fixed fields at the start of this record.
+    #[inline]
+    pub fn core(&self) -> RecordCore<'a> {
+        RecordCore { head: self.head }
+    }
+
     /// Creates an immutable view over a BAM record.
     ///
     /// The input must be at minimum 32 bytes; otherwise, `None` is returned. It is the
@@ -85,17 +175,15 @@ impl<'a> RecordRef<'a> {
     }
 
     /// Returns the reference sequence ID.
+    #[inline]
     pub fn reference_sequence_id(&self) -> Option<io::Result<usize>> {
-        // SAFETY: `self.head.len() >= mem::size_of::<i32>()`.
-        let src = self.head.first_chunk().unwrap();
-        get_reference_sequence_id(*src).map(try_to_reference_sequence_id)
+        self.core().reference_sequence_id()
     }
 
     /// Returns the alignment start.
+    #[inline]
     pub fn alignment_start(&self) -> Option<io::Result<Position>> {
-        let src = &self.head[ALIGNMENT_START_RANGE];
-        // SAFETY: `src.len() == mem::size_of::<i32>()`.
-        get_position(src.try_into().unwrap()).map(try_to_position)
+        self.core().alignment_start()
     }
 
     fn name_length(&self) -> usize {
@@ -104,9 +192,9 @@ impl<'a> RecordRef<'a> {
     }
 
     /// Returns the mapping quality.
+    #[inline]
     pub fn mapping_quality(&self) -> Option<MappingQuality> {
-        let n = self.head[MAPPING_QUALITY_INDEX];
-        MappingQuality::new(n)
+        self.core().mapping_quality()
     }
 
     fn cigar_op_count(&self) -> usize {
@@ -116,39 +204,31 @@ impl<'a> RecordRef<'a> {
     }
 
     /// Returns the flags.
+    #[inline]
     pub fn flags(&self) -> Flags {
-        let src = &self.head[FLAGS_RANGE];
-        // SAFETY: `src.len() == mem::size_of::<u16>()`.
-        let n = u16::from_le_bytes(src.try_into().unwrap());
-        Flags::from(n)
+        self.core().flags()
     }
 
     pub(crate) fn base_count(&self) -> usize {
-        let src = &self.head[READ_LENGTH_RANGE];
-        // SAFETY: `src.len() == mem::size_of::<u32>()`.
-        let n = u32::from_le_bytes(src.try_into().unwrap());
-        usize::try_from(n).unwrap()
+        self.core().sequence_len()
     }
 
     /// Returns the mate reference sequence ID.
+    #[inline]
     pub fn mate_reference_sequence_id(&self) -> Option<io::Result<usize>> {
-        let src = &self.head[MATE_REFERENCE_SEQUENCE_ID_RANGE];
-        // SAFETY: `src.len() == mem::size_of::<i32>()`.
-        get_reference_sequence_id(src.try_into().unwrap()).map(try_to_reference_sequence_id)
+        self.core().mate_reference_sequence_id()
     }
 
     /// Returns the mate alignment start.
+    #[inline]
     pub fn mate_alignment_start(&self) -> Option<io::Result<Position>> {
-        let src = &self.head[MATE_ALIGNMENT_START_RANGE];
-        // SAFETY: `src.len() == mem::size_of::<i32>()`.
-        get_position(src.try_into().unwrap()).map(try_to_position)
+        self.core().mate_alignment_start()
     }
 
     /// Returns the template length.
+    #[inline]
     pub fn template_length(&self) -> i32 {
-        let src = &self.head[TEMPLATE_LENGTH_RANGE];
-        // SAFETY: `src.len() == mem::size_of::<i32>()`.
-        i32::from_le_bytes(src.try_into().unwrap())
+        self.core().template_length()
     }
 
     /// Returns the read name.

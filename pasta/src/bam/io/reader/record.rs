@@ -4,7 +4,7 @@ use std::{
     ops::Range,
 };
 
-use crate::bam::RecordRef;
+use crate::bam::{RecordCore, RecordRef};
 
 /// The length of the fixed-length fields that start every record, the smallest valid
 /// `block_size`.
@@ -35,9 +35,18 @@ pub(super) fn read_record_bytes<'a, R>(reader: &mut R, buf: &'a mut Vec<u8>) -> 
 where
     R: Read,
 {
+    let Some(block_size) = checked_size(reader)? else {
+        return Ok(&[]);
+    };
+    read_block(reader, buf, block_size).map_err(|e| body_error(e, block_size))?;
+    Ok(&buf[..block_size])
+}
+
+#[inline]
+fn checked_size(reader: &mut impl Read) -> io::Result<Option<usize>> {
     // Only a stream that ends at a record boundary is EOF. A `block_size` of 0 is not.
     let Some(block_size) = read_block_size(reader)? else {
-        return Ok(&[]);
+        return Ok(None);
     };
 
     if block_size < MIN_BLOCK_SIZE {
@@ -56,18 +65,18 @@ where
         ));
     }
 
-    read_block(reader, buf, block_size).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("truncated record: expected {block_size} bytes (block size)"),
-            )
-        } else {
-            e
-        }
-    })?;
+    Ok(Some(block_size))
+}
 
-    Ok(&buf[..block_size])
+fn body_error(e: io::Error, block_size: usize) -> io::Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("truncated record: expected {block_size} bytes (block size)"),
+        )
+    } else {
+        e
+    }
 }
 
 #[inline]
@@ -86,6 +95,27 @@ where
     F: FnMut(&RecordRef<'_>) -> Result<bool, E>,
     E: From<io::Error>,
 {
+    for_each_frame::<false, _, _, _>(reader, |bytes| f(&RecordRef::new_unchecked(bytes)))
+}
+
+pub(super) fn for_each_core_while<R, F, E>(reader: &mut R, mut f: F) -> Result<(), E>
+where
+    R: BufRead,
+    F: FnMut(RecordCore<'_>) -> Result<bool, E>,
+    E: From<io::Error>,
+{
+    for_each_frame::<true, _, _, _>(reader, |bytes| f(RecordCore::from_checked(bytes)))
+}
+
+// The fast path is the same for both projections. A record that crosses
+// buffers requires scratch space only when the callback needs its payload.
+fn for_each_frame<const CORE_ONLY: bool, R, F, E>(reader: &mut R, mut f: F) -> Result<(), E>
+where
+    R: BufRead,
+    F: FnMut(&[u8]) -> Result<bool, E>,
+    E: From<io::Error>,
+{
+    let mut head = [0; MIN_BLOCK_SIZE];
     let mut scratch = Vec::new();
 
     loop {
@@ -98,14 +128,14 @@ where
             return Ok(());
         }
 
-        // Consume once per buffer. Leave a split prefix, split body or invalid
-        // length for read_record, including its bounds on allocation and errors.
+        // Consume once per buffer. The fallback checks split prefixes, split
+        // records and invalid lengths.
         let mut rest = src;
         while let Some((bytes, next)) = split_record(rest) {
             rest = next;
             let result = check_fixed_fields(bytes, bytes.len())
                 .map_err(E::from)
-                .and_then(|()| f(&RecordRef::new_unchecked(bytes)));
+                .and_then(|()| f(bytes));
             if !matches!(result, Ok(true)) {
                 let used = src.len() - rest.len();
                 reader.consume(used);
@@ -117,12 +147,51 @@ where
         if used != 0 {
             reader.consume(used);
         } else {
-            let record = read_record_bytes(reader, &mut scratch)?;
-            if record.is_empty() || !f(&RecordRef::new_unchecked(record))? {
+            let record = if CORE_ONLY {
+                let Some(len) = checked_size(reader)? else {
+                    return Ok(());
+                };
+                read_core(reader, &mut head, len).map_err(|e| body_error(e, len))?;
+                &head[..]
+            } else {
+                read_record_bytes(reader, &mut scratch)?
+            };
+            if record.is_empty() || !f(record)? {
                 return Ok(());
             }
         }
     }
+}
+
+// Keep the same validation order as read_block, including for malformed
+// records larger than MAX_STEP. Always consume the whole body before the
+// callback so it cannot report a truncated record or leave a partial tail.
+fn read_core(
+    reader: &mut impl BufRead,
+    head: &mut [u8; MIN_BLOCK_SIZE],
+    len: usize,
+) -> io::Result<()> {
+    reader.read_exact(head)?;
+    if len > MAX_STEP {
+        check_fixed_fields(head, len)?;
+    }
+    let mut remaining = len - MIN_BLOCK_SIZE;
+    while remaining != 0 {
+        let bytes = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let n = remaining.min(bytes.len());
+        reader.consume(n);
+        remaining -= n;
+    }
+    if len <= MAX_STEP {
+        check_fixed_fields(head, len)?;
+    }
+    Ok(())
 }
 
 /// Reads a record of `len` bytes into `buf` and checks its fixed-length fields.
@@ -628,5 +697,142 @@ mod tests {
         let mut reader = &src[..];
         let mut buf = Vec::new();
         assert!(matches!(read_record(&mut reader, &mut buf), Ok(35)));
+    }
+
+    fn long_record(bases: usize) -> Vec<u8> {
+        let mut row = unmapped_record();
+        row[4..8].copy_from_slice(&3i32.to_le_bytes());
+        row[8..12].copy_from_slice(&82i32.to_le_bytes());
+        row[13] = 42;
+        row[18..20].copy_from_slice(&1u16.to_le_bytes());
+        row[20..24].copy_from_slice(&(bases as u32).to_le_bytes());
+        row[24..28].copy_from_slice(&2i32.to_le_bytes());
+        row[28..32].copy_from_slice(&1i32.to_le_bytes());
+        row[32..36].copy_from_slice(&(-75i32).to_le_bytes());
+        row.resize(row.len() + bases.div_ceil(2) + bases, 0);
+        let len = (row.len() - 4) as u32;
+        row[..4].copy_from_slice(&len.to_le_bytes());
+        row
+    }
+
+    #[test]
+    fn core_projection_survives_split_fields_and_stops_at_record_boundaries() -> io::Result<()> {
+        use crate::bam::io::Reader;
+
+        let record = long_record(300_001);
+        let bytes = [unmapped_record(), record, unmapped_record()].concat();
+        for cap in [1, 3, 4, 9, 15, 32, 33, 36, 39, 64, 65_536, bytes.len()] {
+            let mut r = Reader::from(io::BufReader::with_capacity(cap, &bytes[..]));
+            r.for_each_core_while(|core| {
+                assert!(core.flags().is_unmapped());
+                assert_eq!(core.mapping_quality(), None);
+                assert_eq!(core.sequence_len(), 0);
+                Ok::<_, io::Error>(false)
+            })?;
+            let e = r
+                .for_each_core(|core| {
+                    assert_eq!(core.reference_sequence_id().transpose()?, Some(3));
+                    assert_eq!(
+                        core.alignment_start().transpose()?.map(usize::from),
+                        Some(83)
+                    );
+                    assert_eq!(core.mate_reference_sequence_id().transpose()?, Some(2));
+                    assert_eq!(
+                        core.mate_alignment_start().transpose()?.map(usize::from),
+                        Some(2)
+                    );
+                    assert_eq!(core.template_length(), -75);
+                    assert_eq!(core.flags().bits(), 1);
+                    assert_eq!(core.mapping_quality().map(u8::from), Some(42));
+                    assert_eq!(core.sequence_len(), 300_001);
+                    Err(io::Error::other("stop"))
+                })
+                .unwrap_err();
+            assert_eq!(e.to_string(), "stop");
+            let mut last = crate::bam::Record::default();
+            assert_ne!(r.read_record(&mut last)?, 0);
+            assert!(last.as_record_ref().core().flags().is_unmapped());
+            assert_eq!(r.read_record(&mut last)?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn core_projection_checks_complete_frames_before_visiting() {
+        let data = long_record(90);
+        let mut cases: Vec<_> = (1..data.len()).map(|i| data[..i].to_vec()).collect();
+        for size in [0, 1, 31, 32, 39, u32::MAX, i32::MAX as u32] {
+            let mut bad = data.clone();
+            bad[..4].copy_from_slice(&size.to_le_bytes());
+            cases.push(bad);
+        }
+        for (i, value) in [(12, 0), (16, 255), (23, 255)] {
+            let mut bad = data.clone();
+            bad[i] = value;
+            cases.push(bad.clone());
+            bad.truncate(36);
+            cases.push(bad.clone());
+            bad[..4].copy_from_slice(&((MAX_STEP + 1) as u32).to_le_bytes());
+            if i != 16 {
+                cases.push(bad);
+            }
+        }
+        for bytes in cases {
+            for cap in [1, 7, 32, 36, 64, 256] {
+                let input = || io::BufReader::with_capacity(cap, &bytes[..]);
+                let mut full = input();
+                let mut core = input();
+                let expected = for_each_record_while(&mut full, |_| -> io::Result<bool> {
+                    panic!("expected a bad record")
+                })
+                .unwrap_err();
+                let actual = for_each_core_while(&mut core, |_| -> io::Result<bool> {
+                    panic!("visited a bad record")
+                })
+                .unwrap_err();
+                assert_eq!(actual.kind(), expected.kind());
+                assert_eq!(actual.to_string(), expected.to_string());
+                // A BufReader can bypass its own buffer on long read_exact calls.
+                let remaining = |r: &io::BufReader<&[u8]>| r.buffer().len() + r.get_ref().len();
+                assert_eq!(remaining(&full), remaining(&core));
+            }
+        }
+    }
+
+    #[test]
+    fn core_projection_streams_long_bodies_and_retries_interrupted_fills() -> io::Result<()> {
+        struct Fragmented<R>(R, bool);
+        impl<R: BufRead> Read for Fragmented<R> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                assert!(dst.len() <= MIN_BLOCK_SIZE);
+                self.0.read(dst)
+            }
+        }
+        impl<R: BufRead> BufRead for Fragmented<R> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.1 = !self.1;
+                if self.1 {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    self.0.fill_buf()
+                }
+            }
+            fn consume(&mut self, n: usize) {
+                self.0.consume(n);
+            }
+        }
+        let mut first = unmapped_record();
+        let extra = 8 * MAX_STEP;
+        first[..4].copy_from_slice(&((34 + extra) as u32).to_le_bytes());
+        let stream = (&first[..]).chain(io::repeat(0).take(extra as u64));
+        let mut input = Fragmented(io::BufReader::with_capacity(4096, stream), false);
+        let mut count = 0;
+        for_each_core_while(&mut input, |core| {
+            count += 1;
+            assert!(core.flags().is_unmapped());
+            Ok::<_, io::Error>(true)
+        })?;
+        assert_eq!(count, 1);
+        Ok(())
     }
 }

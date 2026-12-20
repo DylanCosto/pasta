@@ -1457,8 +1457,9 @@ fn count(
         return Ok(total);
     }
 
-    // No complete record has to be copied out of its BGZF block to
-    // check FLAG and MAPQ. Keep repeated hits for unmerged regions.
+    // A sequential count only needs the fixed fields, even for a record
+    // spanning many blocks. Indexed queries also need the CIGAR to check
+    // overlap. Keep repeated hits for unmerged regions.
     let indexed = match (traversal, path) {
         (Traversal::Regions(regions), Some(path))
             if !regions.iter().any(|r| r == UNMAPPED_REGION) =>
@@ -1473,7 +1474,7 @@ fn count(
         && (matches!(traversal, Traversal::All) || indexed.is_some())
     {
         let filter = selector.filter;
-        let mut visit = |record: &bam::RecordRef<'_>| {
+        let mut visit = |record: bam::RecordCore<'_>| {
             processed += 1;
             if filter.matches_flags(record.flags())
                 && filter.matches_mapq(record.mapping_quality().map(u8::from))
@@ -1490,10 +1491,10 @@ fn count(
             for text in regions {
                 let region = parse_query_region(header, text)?;
                 bam.query(header, &index, &region)?
-                    .for_each_record(&mut visit)?;
+                    .for_each_record(|r| visit(r.core()))?;
             }
         } else {
-            bam.for_each_record(visit)?;
+            bam.for_each_core(visit)?;
         }
         return Ok(Counts {
             processed,
