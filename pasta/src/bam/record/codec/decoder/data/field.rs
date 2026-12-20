@@ -2,7 +2,7 @@ mod tag;
 mod ty;
 mod value;
 
-use std::{error, fmt};
+use std::{error, fmt, ops::ControlFlow};
 
 use crate::sam::alignment::{record::data::field::Tag, record_buf::data::field::Value};
 
@@ -56,14 +56,15 @@ pub(super) fn update_matching(
     src: &mut &[u8],
     tag: Tag,
     dst: &mut Value,
-) -> Result<bool, DecodeError> {
+) -> Result<ControlFlow<Option<Tag>>, DecodeError> {
     let Some(rest) = src.strip_prefix(tag.as_ref()) else {
-        return Ok(false);
+        let next = src.first_chunk().map(|&[a, b]| Tag::new(a, b));
+        return Ok(ControlFlow::Break(next));
     };
     *src = rest;
     let ty = read_type(src).map_err(|e| DecodeError::InvalidType(tag, e))?;
     value::read_into(src, ty, dst).map_err(|e| DecodeError::InvalidValue(tag, e))?;
-    Ok(true)
+    Ok(ControlFlow::Continue(()))
 }
 
 #[inline]
