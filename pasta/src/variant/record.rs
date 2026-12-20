@@ -857,15 +857,13 @@ impl Record {
         }
         if which & Unpack::INFO.bits() != 0 && self.unpacked & Unpack::INFO.bits() == 0 {
             let mut p = self.unpack_size[0] + self.unpack_size[1] + self.unpack_size[2];
-            // Decoded in place, into fields built where they live (edited fields' buffers are
-            // kept for reuse first).
+            // Recover edited fields' buffers, then append each decoded field once.
             self.d.clear_info();
-            self.d
-                .info
-                .resize_with(self.n_info as usize, InfoField::default);
-            for field in &mut self.d.info {
-                p = unpack_info_core1(&self.shared, p, field);
-            }
+            self.d.info.extend((0..self.n_info).map(|_| {
+                let (field, next) = decode_info_field(&self.shared, p);
+                p = next;
+                field
+            }));
             self.unpacked |= Unpack::INFO.bits();
         }
         if which & Unpack::FMT.bits() != 0
@@ -874,12 +872,11 @@ impl Record {
         {
             let mut p = 0;
             self.d.clear_fmt();
-            self.d
-                .fmt
-                .resize_with(self.n_fmt as usize, FormatField::default);
-            for field in &mut self.d.fmt {
-                p = unpack_fmt_core1(&self.indiv, p, self.n_sample as usize, field);
-            }
+            self.d.fmt.extend((0..self.n_fmt).map(|_| {
+                let (field, next) = decode_format_field(&self.indiv, p, self.n_sample as usize);
+                p = next;
+                field
+            }));
             self.unpacked |= Unpack::FMT.bits();
         }
     }
@@ -1271,37 +1268,57 @@ fn skip_sized(data: &[u8], p: usize) -> usize {
     p + used + ((n.max(0) as usize) << type_shift(ty))
 }
 
+// INFO and FORMAT each begin with a typed key and a size descriptor.
+// Read the common short pair in one bounds check. Data here has already
+// passed the record checks or was encoded by the caller.
+#[inline]
+fn field_header(data: &[u8]) -> (i64, i64, u8, usize) {
+    if let Some(&[0x11, id, desc]) = data.first_chunk()
+        && desc < 0xf0
+    {
+        return (i64::from(id as i8), i64::from(desc >> 4), desc & 15, 3);
+    }
+
+    general_field_header(data)
+}
+
+fn general_field_header(data: &[u8]) -> (i64, i64, u8, usize) {
+    let (id, key_len) = encoding::dec_typed_int1(data);
+    let (n, ty, desc_len) = encoding::dec_size(&data[key_len..]);
+    (id, n, ty, key_len + desc_len)
+}
+
 /// Decodes one INFO field at `p` (HTSlib's `bcf_unpack_info_core1`).
 pub(crate) fn unpack_info_core1(data: &[u8], p: usize, info: &mut InfoField) -> usize {
+    let (field, end) = decode_info_field(data, p);
+    *info = field;
+    end
+}
+
+#[inline(always)]
+fn decode_info_field(data: &[u8], p: usize) -> (InfoField, usize) {
     let start = p;
-    let (key, used) = encoding::dec_typed_int1(&data[p..]);
-    let mut q = p + used;
-    let (len, ty, used) = encoding::dec_size(&data[q..]);
-    q += used;
-    info.key = key as i32;
-    info.len = len as i32;
-    info.ty = ty;
-    info.vptr_off = (q - start) as u32;
-    info.data = FieldData::InBlock(start);
-    info.v1 = 0;
+    let (key, len, ty, used) = field_header(&data[p..]);
+    let q = p + used;
+    let mut v1 = 0;
     let mut bytes = len.max(0) as usize;
     if len == 1 {
         match ty {
-            1 | 7 => info.v1 = i64::from(data[q] as i8),
+            1 | 7 => v1 = i64::from(data[q] as i8),
             2 => {
-                info.v1 = i64::from(encoding::le_i16(&data[q..]));
+                v1 = i64::from(encoding::le_i16(&data[q..]));
                 bytes <<= 1;
             }
             3 => {
-                info.v1 = i64::from(encoding::le_i32(&data[q..]));
+                v1 = i64::from(encoding::le_i32(&data[q..]));
                 bytes <<= 2;
             }
             5 => {
-                info.v1 = i64::from(encoding::le_u32(&data[q..]));
+                v1 = i64::from(encoding::le_u32(&data[q..]));
                 bytes <<= 2;
             }
             4 => {
-                info.v1 = encoding::le_i64(&data[q..]);
+                v1 = encoding::le_i64(&data[q..]);
                 bytes <<= 3;
             }
             _ => {}
@@ -1309,8 +1326,18 @@ pub(crate) fn unpack_info_core1(data: &[u8], p: usize, info: &mut InfoField) -> 
     } else {
         bytes <<= type_shift(ty);
     }
-    info.vptr_len = bytes as u32;
-    q + bytes
+    (
+        InfoField {
+            key: key as i32,
+            len: len as i32,
+            ty,
+            v1,
+            vptr_off: used as u32,
+            data: FieldData::InBlock(start),
+            vptr_len: bytes as u32,
+        },
+        q + bytes,
+    )
 }
 
 /// Decodes one FORMAT field at `p` (HTSlib's `bcf_unpack_fmt_core1`).
@@ -1320,25 +1347,47 @@ pub(crate) fn unpack_fmt_core1(
     n_sample: usize,
     fmt: &mut FormatField,
 ) -> usize {
+    let (field, end) = decode_format_field(data, p, n_sample);
+    *fmt = field;
+    end
+}
+
+#[inline(always)]
+fn decode_format_field(data: &[u8], p: usize, n_sample: usize) -> (FormatField, usize) {
     let start = p;
-    let (id, used) = encoding::dec_typed_int1(&data[p..]);
-    let mut q = p + used;
-    let (n, ty, used) = encoding::dec_size(&data[q..]);
-    q += used;
-    fmt.id = id as i32;
-    fmt.n = n as i32;
-    fmt.ty = ty;
-    fmt.size = (n << type_shift(ty)) as i32;
-    fmt.p_off = (q - start) as u32;
-    fmt.data = FieldData::InBlock(start);
-    let len = n_sample * fmt.size.max(0) as usize;
-    fmt.p_len = len as u32;
-    q + len
+    let (id, n, ty, used) = field_header(&data[p..]);
+    let q = p + used;
+    let size = (n << type_shift(ty)) as i32;
+    let len = n_sample * size.max(0) as usize;
+    (
+        FormatField {
+            id: id as i32,
+            n: n as i32,
+            ty,
+            size,
+            p_off: used as u32,
+            data: FieldData::InBlock(start),
+            p_len: len as u32,
+        },
+        q + len,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_field_header_matches_the_individual_decoders() {
+        for key in 0..=255 {
+            for desc in 0..=255 {
+                let data = [0x11, key, desc, 0x11, 32];
+                let (id, k) = encoding::dec_typed_int1(&data);
+                let (n, ty, d) = encoding::dec_size(&data[k..]);
+                assert_eq!(field_header(&data), (id, n, ty, k + d));
+            }
+        }
+    }
 
     #[test]
     fn peek_alleles_match_decoded_alleles() {

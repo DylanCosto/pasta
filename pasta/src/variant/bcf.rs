@@ -130,12 +130,12 @@ pub(super) fn append_bytes<R: BufRead>(
     Ok(true)
 }
 
-/// Reads the 32-byte fixed part of a record, returning how many bytes were read (fewer at
-/// the end of the input).
-#[inline]
-fn read_fixed<R: BufRead>(reader: &mut R, x: &mut [u8; 32]) -> io::Result<usize> {
-    // The common case: the whole fixed part is in the current block. A read error is the
-    // reader's to report now; trying again could report a different one.
+/// Reads one record's blocks (HTSlib's `bcf_read1_core`), without checking them.
+///
+/// # Errors
+///
+/// Returns an error for a truncated or malformed record.
+pub fn read_record_raw<R: BufRead>(reader: &mut R, v: &mut Record) -> io::Result<ReadOutcome> {
     let buf = loop {
         match reader.fill_buf() {
             Ok(buf) => break buf,
@@ -143,31 +143,52 @@ fn read_fixed<R: BufRead>(reader: &mut R, x: &mut [u8; 32]) -> io::Result<usize>
             Err(e) => return Err(e),
         }
     };
-    if let Some(head) = buf.first_chunk::<32>() {
-        *x = *head;
+
+    // Most small records are wholly inside the current block. Copy both
+    // variable parts from that same borrow and advance the reader once.
+    let (shared_len, indiv_len) = if let Some((head, rest)) = buf.split_first_chunk::<32>() {
+        let sizes = match decode_fixed(head, v) {
+            Ok(sizes) => sizes,
+            Err(e) => {
+                reader.consume(32);
+                return Err(e);
+            }
+        };
+        let (shared_len, indiv_len) = sizes;
+        if let Some((shared, tail)) = rest.split_at_checked(shared_len)
+            && let Some(indiv) = tail.get(..indiv_len)
+        {
+            v.shared.extend_from_slice(shared);
+            v.indiv.extend_from_slice(indiv);
+            reader.consume(32 + shared_len + indiv_len);
+            return Ok(ReadOutcome::Record);
+        }
         reader.consume(32);
-        return Ok(32);
+        sizes
+    } else {
+        let mut head = [0; 32];
+        match read_full(reader, &mut head)? {
+            0 => return Ok(ReadOutcome::Eof),
+            32 => decode_fixed(&head, v)?,
+            _ => return Err(truncated_record()),
+        }
+    };
+
+    // The record crosses a block. Grow only as data arrives.
+    if !append_bytes(reader, &mut v.shared, shared_len)?
+        || !append_bytes(reader, &mut v.indiv, indiv_len)?
+    {
+        return Err(truncated_record());
     }
-    read_full(reader, x)
+    Ok(ReadOutcome::Record)
 }
 
-/// Reads one record's blocks (HTSlib's `bcf_read1_core`), without checking them.
-///
-/// # Errors
-///
-/// Returns an error for a truncated or malformed record.
-pub fn read_record_raw<R: BufRead>(reader: &mut R, v: &mut Record) -> io::Result<ReadOutcome> {
-    let mut x = [0u8; 32];
-    let n = read_fixed(reader, &mut x)?;
-    if n == 0 {
-        return Ok(ReadOutcome::Eof);
-    }
-    if n != 32 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated BCF record",
-        ));
-    }
+fn truncated_record() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated BCF record")
+}
+
+#[inline]
+fn decode_fixed(x: &[u8; 32], v: &mut Record) -> io::Result<(usize, usize)> {
     v.clear();
     let shared_len = encoding::le_u32(&x[0..]);
     if shared_len < 24 {
@@ -191,15 +212,7 @@ pub fn read_record_raw<R: BufRead>(reader: &mut R, v: &mut Record) -> io::Result
     if (indiv_len == 0 || v.n_sample == 0) && v.n_fmt != 0 {
         v.n_fmt = 0;
     }
-    if !append_bytes(reader, &mut v.shared, shared_len)?
-        || !append_bytes(reader, &mut v.indiv, indiv_len)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated BCF record",
-        ));
-    }
-    Ok(ReadOutcome::Record)
+    Ok((shared_len, indiv_len))
 }
 
 /// The size of the length that starts a [`pack_record`] entry.
@@ -1011,6 +1024,42 @@ mod tests {
             .extend_from_slice(&[0x07, 0x17, b'A', 0x17, b'C', 0x11, 0]);
         rec.indiv.extend_from_slice(&[0x11, 2, 0x21, 2, 5, 4, 2]);
         rec
+    }
+
+    #[test]
+    fn raw_record_reads_cross_every_buffer_boundary() -> io::Result<()> {
+        let h = check_header(4, 2);
+        let mut r = short_record();
+        let mut data = Vec::new();
+        encode_record(&h, &mut r, &mut data).unwrap();
+        let len = data.len();
+        data.extend_from_within(..);
+        let mut decoded = Record::new();
+
+        for size in 1..=data.len() {
+            let mut src = io::BufReader::with_capacity(size, &data[..]);
+            for _ in 0..2 {
+                assert_eq!(
+                    read_record_raw(&mut src, &mut decoded)?,
+                    ReadOutcome::Record
+                );
+                assert_eq!(decoded.shared, r.shared);
+                assert_eq!(decoded.indiv, r.indiv);
+            }
+            assert_eq!(read_record_raw(&mut src, &mut decoded)?, ReadOutcome::Eof);
+        }
+
+        for n in 1..len {
+            let err = read_record_raw(&mut &data[..n], &mut decoded).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+
+        data[..4].copy_from_slice(&23u32.to_le_bytes());
+        let mut src = &data[..];
+        let err = read_record_raw(&mut src, &mut decoded).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(src, &data[32..]);
+        Ok(())
     }
 
     #[test]

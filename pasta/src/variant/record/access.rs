@@ -645,10 +645,8 @@ impl Record {
             // Read as `unpack_fmt_core1` decodes each field.
             let mut p = 0;
             for _ in 0..self.n_fmt {
-                let (fid, used) = encoding::dec_typed_int1(&self.indiv[p..]);
-                let mut q = p + used;
-                let (n, ty, used) = encoding::dec_size(&self.indiv[q..]);
-                q += used;
+                let (fid, n, ty, used) = super::field_header(&self.indiv[p..]);
+                let q = p + used;
                 let size = ((n << encoding::type_shift(ty)) as i32).max(0) as usize;
                 let len = self.n_sample as usize * size;
                 if fid as i32 == id as i32 {
