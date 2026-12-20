@@ -59,6 +59,7 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 | Genotypes or a single FORMAT field | `Unpack::empty()` with `get_genotypes` or `format_column` | Parses complete rows. Reuse a `Vec<i32>` for widened GT values or borrow the encoded column, including its per-sample padding. |
 | Counts for each allele | `variant::utils::calc_ac` with `AcSource::Genotypes` | Counts the packed GT values and validates allele indexes. Reuse the count vector between records. |
 | A summary per VCF or BCF batch | `variant::io::Reader::fold_records` | Decodes independent batches against a fixed header and merges in file order. Use `for_each_record` if undeclared VCF fields should extend the header. |
+| A SAM count that only needs fields through TLEN | `sam::io::Reader::read_normalized_record_prefix` | Consumes SEQ, QUAL and the optional fields without copying or validating them. They are missing from the returned record. |
 | SAM input with parallel processing | `sam::io::Reader::fold_normalized_records` | Normalizes reference names in input order and processes independent batches. Use `fold_normalized_records_shared` to let idle workers help with BGZF. |
 | BAM output from CRAM | `cram::Record::append_bam_record` | Appends the size and encoded body to a reusable buffer. Use `fold_records_shared` to help with BGZF output compression while waiting for CRAM input. |
 | SAM output from BAM or CRAM | `append_sam_record` on a complete record | Appends a newline-terminated record to a reusable byte buffer. Configure the CRAM reference repository when needed. |
@@ -72,7 +73,8 @@ fold into a fresh accumulator per batch. The merge callback runs on the caller
 in input order. Prefixes of failed batches can be lost, and read-ahead can
 advance the source beyond an error.
 
-`fold_flags` skips the variable-length BAM body after checking the fixed
+On SAM, `fold_flags` normalizes the placement fields and skips copying the
+sequence, quality scores and tags. For BAM it skips the body after checking the fixed
 fields and frame length. On CRAM it reads FLAG and MAPQ and checks all block
 CRCs without a reference. For other fields use `fold_records`. Inspect each
 `util::alignment::RecordRef` through `as_record()`, match its native variant

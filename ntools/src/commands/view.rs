@@ -1702,6 +1702,32 @@ fn count(
         return Ok(total);
     }
 
+    // Normalize placements as in a full SAM scan. The filter only inspects
+    // the prefix, and can reject a read before parsing its mapping quality.
+    if let AlignmentReader::Sam(input, name) = &mut *reader
+        && matches!(traversal, Traversal::All)
+        && selector.edits.is_none()
+        && selector.filter.fixed_fields_only()
+    {
+        let mut record = sam::Record::default();
+        for i in 1_u64.. {
+            let size = input
+                .read_normalized_record_prefix(header, &mut record)
+                .with_context(|| format!("{name}: reading SAM record {i}"))?;
+            if size == 0 {
+                break;
+            }
+            processed += 1;
+            if selector.filter.matches(&Rec::Sam(&record), header)? {
+                n += 1;
+            }
+        }
+        return Ok(Counts {
+            processed,
+            accepted: n,
+        });
+    }
+
     // A sequential count only needs the fixed fields, even for a record
     // spanning many blocks. Indexed queries also need the CIGAR to check
     // overlap. Keep repeated hits for unmerged regions.

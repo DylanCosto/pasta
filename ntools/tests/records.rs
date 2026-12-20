@@ -377,3 +377,29 @@ fn view_parallel_sam_input_keeps_alternative_names_counts_and_order() -> std::io
     }
     Ok(())
 }
+
+#[test]
+fn count_on_sam_prefix_preserves_placement_filters_and_lazy_mapq() {
+    let mut data = b"@SQ\tSN:c1\tLN:800000\tAN:alt\n".to_vec();
+    data.extend(b"f\t0\talt\t4\t35\t196613M\t*\t0\t0\t");
+    data.extend(std::iter::repeat_n(b'A', 196613));
+    data.push(b'\t');
+    data.extend(std::iter::repeat_n(b'!', 196613));
+    data.extend(b"\tML:B:C,0,127,255\r\n");
+    // A missing CIGAR and zero position both set UNMAPPED. The FLAG
+    // filter runs before MAPQ parsing, preserving short-circuit behavior.
+    data.extend(b"g\t0\tc1\t7\tbad\t*\t*\t0\t0\tA\tI\n");
+    data.extend(b"h\t0\tc1\t0\t60\t1M\t=\t10\t0\tA\tI\n");
+    data.extend(b"j\t0\tc1\t9\t12\t1M\t*\t0\t0\t*\t*");
+    for n in ["0", "4"] {
+        assert_eq!(ntools(&["view", "-@", n, "-c", "-"], &data).stdout, b"4\n");
+        assert_eq!(
+            ntools(&["view", "-@", n, "-c", "-F", "4", "-q", "30", "-"], &data).stdout,
+            b"1\n"
+        );
+        assert_eq!(
+            ntools(&["view", "-@", n, "-c", "-f", "4", "-"], &data).stdout,
+            b"2\n"
+        );
+    }
+}
