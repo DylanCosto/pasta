@@ -4,7 +4,9 @@ use crate::core::Position;
 
 use crate::cram::record::Feature;
 
-const MISSING: u8 = 0;
+// HTSlib and HTSJDK fill gaps in sparse quality scores with Phred 30.
+// With no score features at all, the caller supplies a length of zero.
+const DEFAULT_SCORE: u8 = 30;
 
 pub(super) struct Iter<'r, 'c: 'r> {
     features: slice::Iter<'r, Feature<'c>>,
@@ -34,7 +36,6 @@ enum State<'r, 'c: 'r> {
     Score(u8),
     Scores(slice::Iter<'c, u8>),
     Finish,
-    Done,
 }
 
 impl<'r: 'c, 'c: 'r> Iterator for Iter<'r, 'c> {
@@ -45,6 +46,10 @@ impl<'r: 'c, 'c: 'r> Iterator for Iter<'r, 'c> {
             position
                 .checked_add(1)
                 .expect("attempt to add with overflow")
+        }
+
+        if usize::from(self.read_position) > self.read_length {
+            return None;
         }
 
         loop {
@@ -61,16 +66,14 @@ impl<'r: 'c, 'c: 'r> Iterator for Iter<'r, 'c> {
                         } else {
                             State::Prepare(feature)
                         }
-                    } else if usize::from(self.read_position) < self.read_length {
-                        State::Finish
                     } else {
-                        State::Done
+                        State::Finish
                     };
                 }
                 State::Missing { end, next_feature } => {
                     if self.read_position < end {
                         self.read_position = succ(self.read_position);
-                        return Some(Ok(MISSING));
+                        return Some(Ok(DEFAULT_SCORE));
                     } else {
                         self.state = State::Prepare(next_feature);
                     }
@@ -100,14 +103,9 @@ impl<'r: 'c, 'c: 'r> Iterator for Iter<'r, 'c> {
                     None => self.state = State::Next,
                 },
                 State::Finish => {
-                    if usize::from(self.read_position) <= self.read_length {
-                        self.read_position = succ(self.read_position);
-                        return Some(Ok(MISSING));
-                    } else {
-                        self.state = State::Done;
-                    }
+                    self.read_position = succ(self.read_position);
+                    return Some(Ok(DEFAULT_SCORE));
                 }
-                State::Done => return None,
             }
         }
     }
@@ -147,8 +145,44 @@ mod tests {
         ];
 
         let actual: Vec<_> = Iter::new(&features, 8).collect::<io::Result<_>>()?;
-        assert_eq!(actual, [MISSING, 5, 8, MISSING, 13, 21, MISSING, MISSING]);
+        assert_eq!(
+            actual,
+            [
+                DEFAULT_SCORE,
+                5,
+                8,
+                DEFAULT_SCORE,
+                13,
+                21,
+                DEFAULT_SCORE,
+                DEFAULT_SCORE
+            ]
+        );
 
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_scores_include_the_last_gap_and_stop_at_the_read_length() -> io::Result<()> {
+        let features = [Feature::QualityScore {
+            position: Position::new(2).unwrap(),
+            quality_score: 42,
+        }];
+        for (len, expected) in [
+            (0, &[][..]),
+            (1, &[30][..]),
+            (2, &[30, 42][..]),
+            (3, &[30, 42, 30][..]),
+        ] {
+            let mut it = Iter::new(&features, len);
+            for (i, score) in expected.iter().enumerate() {
+                assert_eq!(it.len(), len - i);
+                assert_eq!(it.next().transpose()?, Some(*score));
+            }
+            assert_eq!(it.len(), 0);
+            assert!(it.next().is_none());
+            assert!(it.next().is_none());
+        }
         Ok(())
     }
 

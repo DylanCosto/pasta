@@ -344,6 +344,14 @@ impl<'c> sam::alignment::record::Data<'c> for EmptyData<'c> {
 }
 
 pub(crate) fn calculate_alignment_span(read_length: usize, features: &[Feature]) -> usize {
+    // Some CRAM writers set RL to zero for a missing sequence but keep
+    // clipping and insertions. The CIGAR still spans reference bases.
+    if read_length == 0 && !features.is_empty() {
+        return cigar::iter::Iter::new(features, 0)
+            .filter(|op| op.kind().consumes_reference())
+            .map(|op| op.len())
+            .sum();
+    }
     features
         .iter()
         .fold(read_length, |alignment_span, feature| match feature {

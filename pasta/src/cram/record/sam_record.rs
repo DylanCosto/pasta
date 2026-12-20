@@ -224,6 +224,77 @@ mod tests {
     }
 
     #[test]
+    fn features_without_sequence_or_scores_retain_the_cigar() -> io::Result<()> {
+        use sam::alignment::Record as _;
+        let h = "@SQ\tSN:a\tLN:1000\n".parse().unwrap();
+        let record = Record {
+            header: Some(&h),
+            reference_sequence_id: Some(0),
+            alignment_start: Position::new(10),
+            bam_flags: sam::alignment::record::Flags::SECONDARY,
+            cram_flags: Flags::SEQUENCE_IS_MISSING,
+            features: vec![
+                Feature::SoftClip {
+                    position: Position::MIN,
+                    bases: Cow::Borrowed(b"CC"),
+                },
+                Feature::Deletion {
+                    position: Position::new(5).unwrap(),
+                    len: 1,
+                },
+                Feature::Insertion {
+                    position: Position::new(7).unwrap(),
+                    bases: Cow::Borrowed(b"C"),
+                },
+                Feature::SoftClip {
+                    position: Position::new(10).unwrap(),
+                    bases: Cow::Borrowed(b"TT"),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(record.alignment_end(), Position::new(16));
+        assert!(record.quality_scores().is_empty());
+        assert!(record.quality_scores().iter().next().is_none());
+        let mut text = Vec::new();
+        record.append_sam_record(&h, &mut text)?;
+        assert_eq!(text, via_bam(&h, &record)?);
+        assert_eq!(text, b"*\t256\ta\t10\t255\t2S2M1D2M1I2M2S\t*\t0\t0\t*\t*\n");
+        let owned = record.try_into_record_buf()?;
+        assert!(owned.sequence().is_empty());
+        assert!(owned.quality_scores().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn absent_scores_and_sparse_scores_are_distinct() -> io::Result<()> {
+        use sam::alignment::Record as _;
+        let mut record = Record {
+            bam_flags: sam::alignment::record::Flags::empty(),
+            read_length: 3,
+            features: vec![Feature::Deletion {
+                position: Position::MIN,
+                len: 1,
+            }],
+            ..Default::default()
+        };
+        assert!(record.quality_scores().is_empty());
+        assert!(record.quality_scores().iter().next().is_none());
+        record.features.push(Feature::QualityScore {
+            position: Position::new(2).unwrap(),
+            quality_score: 7,
+        });
+        assert_eq!(
+            record
+                .quality_scores()
+                .iter()
+                .collect::<io::Result<Vec<_>>>()?,
+            [30, 7, 30]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_records_leave_the_destination_unchanged() {
         let h = sam::Header::default();
         let mut text = b"prefix\n".to_vec();

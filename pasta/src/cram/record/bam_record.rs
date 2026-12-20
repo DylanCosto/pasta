@@ -211,7 +211,10 @@ impl Record<'_> {
 
     pub(super) fn validated_scores(&self, base_count: usize) -> Option<&[u8]> {
         if !(self.bam_flags.is_unmapped() || self.cram_flags.quality_scores_are_stored_as_array()) {
-            return None;
+            // No array and no quality features means missing QUAL. Only
+            // sparse scores require the general feature iterator.
+            return (self.read_length == 0 || !super::quality_scores::has_scores(&self.features))
+                .then_some(&[]);
         }
 
         let scores = &self.quality_scores[..];
