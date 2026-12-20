@@ -92,6 +92,19 @@ python3 benchmarks/write.py sorted.bam --levels 5 6 7 --csv benchmarks/results/w
 python3 benchmarks/write.py long-reads.bam --workers 4 --levels 1 6 --csv benchmarks/results/write-4.csv
 ```
 
+To measure format detection and the common alignment API, run the probe
+directly with a positive worker count. `unified-flags` reads FLAG and MAPQ.
+`unified-decode` materializes each BAM record. `unified-records` visits each
+native record and requests all CRAM fields. Compare the reductions with
+`core`, `decode-shared` and `cram-scan-full` respectively.
+
+```sh
+probe=benchmarks/target/release/pasta-io-bench
+"$probe" unified-flags long-reads.bam 16
+"$probe" unified-decode long-reads.bam 16
+"$probe" unified-records long-reads.cram 16 reference.fa
+```
+
 Use unique CSV paths. Set `--rounds 0` for correctness only. Build the
 optional C probes against the desired HTSlib installation. Add
 `--hts-read /path/to/hts_read` for BGZF, alignments, indexed reads and

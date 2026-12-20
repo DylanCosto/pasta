@@ -28,6 +28,7 @@ The APIs below are in the source checkout, pending release. Run the
 [scan example](examples/scan.rs) from the workspace root.
 
 ```sh
+cargo run --release -p pasta-hts --example scan -- alignments long-reads.bam 8
 cargo run --release -p pasta-hts --example scan -- bam sample.bam
 cargo run --release -p pasta-hts --example scan -- bam long-reads.bam 4
 cargo run --release -p pasta-hts --example scan -- bam-indexed long-reads.bam 16
@@ -44,6 +45,7 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 
 | To compute | Use | What the reader does |
 |---|---|---|
+| A parallel scan over SAM, BAM or CRAM | `util::alignment::io::ParallelReader` | Detects the format. Use `fold_flags` for FLAG and MAPQ or `fold_records` for borrowed alignments. |
 | A FLAG or MAPQ count on BAM | `bam::io::Reader::for_each_core` | Reads 32 fixed bytes per record. A long record can span many BGZF blocks without requiring a buffer for its payload. |
 | A read name, CIGAR, sequence or tag from BAM | `bam::io::Reader::for_each_record` | Borrows a `RecordRef` from the current block and reuses scratch space when a record crosses a block boundary. |
 | A BAM or CRAM array such as `ML:B:C` | BAM `record.data().get_raw_array(b"ML")` or CRAM `record.get_raw_array(b"ML")` | Borrows the subtype and element bytes. Check the subtype before using the bytes. Wider elements are little-endian and may be unaligned. |
@@ -57,7 +59,27 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 | Genotypes or a single FORMAT field | `Unpack::empty()` with `get_genotypes` or `format_column` | Parses complete rows. Reuse a `Vec<i32>` for widened GT values or borrow the encoded column, including its per-sample padding. |
 | Counts for each allele | `variant::utils::calc_ac` with `AcSource::Genotypes` | Counts the packed GT values and validates allele indexes. Reuse the count vector between records. |
 | A summary per VCF or BCF batch | `variant::io::Reader::fold_records` | Decodes independent batches against a fixed header and merges in file order. Use `for_each_record` if undeclared VCF fields should extend the header. |
+| SAM input with parallel processing | `sam::io::Reader::fold_normalized_records` | Normalizes reference names in input order and processes independent batches. Use `fold_normalized_records_shared` to let idle workers help with BGZF. |
+| BAM output from CRAM | `cram::Record::append_bam_record` | Appends the size and encoded body to a reusable buffer. Use `fold_records_shared` to help with BGZF output compression while waiting for CRAM input. |
 | SAM output from BAM or CRAM | `append_sam_record` on a complete record | Appends a newline-terminated record to a reusable byte buffer. Configure the CRAM reference repository when needed. |
+
+For the `alignments` example, start with
+`util::alignment::io::reader::Builder::build_parallel_from_path`. Use
+`build_parallel_from_reader` for a pipe or another owned stream. The worker
+count covers record processing and parallel BGZF decompression. Reading,
+staging and merging can use additional threads. Call `read_header` once, then
+fold into a fresh accumulator per batch. The merge callback runs on the caller
+in input order. Prefixes of failed batches can be lost, and read-ahead can
+advance the source beyond an error.
+
+`fold_flags` skips the variable-length BAM body after checking the fixed
+fields and frame length. On CRAM it reads FLAG and MAPQ and checks all block
+CRCs without a reference. For other fields use `fold_records`. Inspect each
+`util::alignment::RecordRef` through `as_record()`, match its native variant
+to borrow an array, or use `decode_into(&header, &mut dst)` for a reusable
+owned copy. For reference-based CRAM configure the builder's reference
+repository before decoding sequence. `set_cram_projection` limits the fields
+and tags returned on CRAM. It has no effect on `fold_flags`.
 
 A VCF projection skips validation of the omitted columns. Use `Unpack::ALL`
 for a complete decode, particularly if overlap depends on INFO/END, SVLEN

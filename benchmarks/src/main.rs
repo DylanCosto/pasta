@@ -304,6 +304,64 @@ fn query_bam<R: bgzf::io::BufRead + bgzf::io::Seek>(
 }
 
 #[cfg(feature = "scans")]
+fn unified_scan(
+    path: &str,
+    mode: &str,
+    workers: NonZeroUsize,
+    reference: Option<&str>,
+) -> Result<Check> {
+    use pasta::util::alignment::io::reader::Builder;
+    let mut builder = Builder::default();
+    if let Some(path) = reference {
+        let fai = fasta::io::indexed_reader::Builder::default().build_from_path(path)?;
+        builder = builder.set_reference_sequence_repository(fasta::Repository::new(
+            fasta::repository::adapters::IndexedReader::new(fai),
+        ));
+    }
+    let mut reader = builder.build_parallel_from_path(path, workers)?;
+    let header = reader.read_header()?;
+    let mut total = Check::default();
+    if mode == "unified-flags" {
+        reader.fold_flags(
+            &header,
+            |check: &mut Check, flags, mapq| {
+                check.alignment(flags.bits(), mapq.map_or(255, u8::from));
+                Ok(())
+            },
+            |part| total.append(part),
+        )?;
+    } else if mode == "unified-decode" {
+        reader.fold_records(
+            &header,
+            |(check, dst): &mut (Check, sam::alignment::RecordBuf), record| {
+                record.decode_into(&header, dst)?;
+                let decoded = std::hint::black_box(&*dst);
+                check.alignment(
+                    decoded.flags().bits(),
+                    decoded.mapping_quality().map_or(255, u8::from),
+                );
+                Ok(())
+            },
+            |(part, _)| total.append(part),
+        )?;
+    } else {
+        reader.fold_records(
+            &header,
+            |check: &mut Check, record| {
+                let record = record.as_record();
+                check.alignment(
+                    record.flags()?.bits(),
+                    record.mapping_quality().transpose()?.map_or(255, u8::from),
+                );
+                Ok(())
+            },
+            |part| total.append(part),
+        )?;
+    }
+    Ok(total)
+}
+
+#[cfg(feature = "scans")]
 fn decode_fold(path: &str, threads: usize, shared: bool) -> Result<Check> {
     let io = NonZeroUsize::new(threads / 2).ok_or("decode-fold needs at least two workers")?;
     let workers = NonZeroUsize::new(threads - io.get()).unwrap();
@@ -740,6 +798,13 @@ fn main() -> Result<()> {
     let threads = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
     let workers = NonZeroUsize::new(threads);
     let check = match mode.as_str() {
+        #[cfg(feature = "scans")]
+        "unified-flags" | "unified-decode" | "unified-records" => unified_scan(
+            &path,
+            &mode,
+            workers.ok_or("parallel alignment scans require workers")?,
+            args.next().as_deref(),
+        )?,
         #[cfg(feature = "scans")]
         "index-core" | "index-decode" => indexed_bam(
             &path,

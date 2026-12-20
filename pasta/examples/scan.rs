@@ -19,7 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    const MODES: &str = "expected bam, bam-indexed, cram, cram-fold, cram-select, \
+    const MODES: &str = "expected alignments, bam, bam-indexed, cram, cram-fold, cram-select, \
         cram-indexed, sites, gt, ac or ac-fold";
     let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
@@ -33,6 +33,7 @@ fn main() -> Result<()> {
     };
 
     let count = match mode.as_str() {
+        "alignments" => mapped_alignments(&path, workers()?)?,
         "bam" => {
             let src = BufReader::with_capacity(256 * 1024, File::open(&path)?);
             if count_arg.is_some() {
@@ -96,6 +97,27 @@ fn count_bam(reader: &mut bam::io::Reader<impl io::BufRead>) -> io::Result<u64> 
         Ok::<_, io::Error>(())
     })?;
     Ok(n)
+}
+
+fn mapped_alignments(path: &str, workers: NonZeroUsize) -> io::Result<u64> {
+    use pasta::util::alignment::io::reader::Builder;
+    let mut reader = Builder::default().build_parallel_from_path(path, workers)?;
+    let header = reader.read_header()?;
+    let mut mapped = 0;
+    reader.fold_flags(
+        &header,
+        |part: &mut u64, flags, mapq| {
+            if !flags.is_unmapped() && mapq.map_or(255, u8::from) >= 30 {
+                *part += 1;
+            }
+            Ok(())
+        },
+        |part| {
+            mapped += part;
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    Ok(mapped)
 }
 
 enum CramScan {
