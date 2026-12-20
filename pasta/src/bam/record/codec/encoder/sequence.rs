@@ -3,6 +3,7 @@ use std::io;
 use crate::sam::alignment::record::{Sequence, SequenceRef};
 
 use super::num::{write_u8, write_u32_le};
+use crate::bam::record::codec::bases::{append_packed as write_raw_sequence, pack_bases};
 
 const EQ: u8 = b'=';
 
@@ -46,19 +47,6 @@ fn write_four_bit_packed_sequence(dst: &mut Vec<u8>, src: &[u8]) {
     dst.extend(src);
 }
 
-fn write_raw_sequence(dst: &mut Vec<u8>, src: &[u8]) {
-    let (chunks, remainder) = src.as_chunks::<2>();
-
-    dst.extend(chunks.iter().map(|&[l, r]| pack_bases(l, r)));
-
-    if let &[l] = remainder {
-        // § 4.2.3 "SEQ and QUAL encoding" (2021-06-03): "When `l_seq` is odd the bottom 4 bits of
-        // the last byte are undefined, but we recommend writing these as zero."
-        let b = pack_bases(l, EQ);
-        dst.push(b);
-    }
-}
-
 fn write_generic_sequence<S>(dst: &mut Vec<u8>, sequence: S) -> io::Result<()>
 where
     S: Sequence,
@@ -74,41 +62,6 @@ where
     }
 
     Ok(())
-}
-
-fn pack_bases(l: u8, r: u8) -> u8 {
-    (encode_base(l) << 4) | encode_base(r)
-}
-
-// § 4.2.3 "SEQ and QUAL encoding" (2023-11-16): "The case-insensitive base codes [...] are mapped
-// to [0, 15] respectively with all other characters mapping to 'N' (value 15)".
-fn encode_base(n: u8) -> u8 {
-    const CODES: [u8; 256] = build_codes();
-    CODES[usize::from(n)]
-}
-
-const fn build_codes() -> [u8; 256] {
-    // § 4.2.3 "SEQ and QUAL encoding" (2024-11-06)
-    const BASES: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
-    const N: u8 = 0x0f;
-
-    let mut i = 0;
-    let mut codes = [N; 256];
-
-    while i < BASES.len() {
-        let base = BASES[i];
-
-        // SAFETY: `i < BASES.len() <= u8::MAX`.
-        let code = i as u8;
-
-        // SAFETY: `base <= b'Y' < b'y' < codes.len() == 256`.
-        codes[base as usize] = code;
-        codes[base.to_ascii_lowercase() as usize] = code;
-
-        i += 1;
-    }
-
-    codes
 }
 
 #[cfg(test)]
@@ -199,6 +152,7 @@ mod tests {
 
     #[test]
     fn test_encode_base() {
+        use crate::bam::record::codec::bases::encode_base;
         const BASES: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
 
         for (i, b) in (0..).zip(BASES) {

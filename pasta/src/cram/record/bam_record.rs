@@ -2,7 +2,7 @@
 
 use std::{io, mem};
 
-use crate::bam;
+use crate::bam::{self, record::codec::bases::pack_bases_in_place};
 use crate::core::Position;
 use crate::sam::{
     self as sam,
@@ -345,47 +345,6 @@ fn encode_kind(kind: Kind) -> u32 {
         Kind::SequenceMatch => 7,
         Kind::SequenceMismatch => 8,
     }
-}
-
-/// Packs the bases in `buf` two per byte into its first half, in place.
-fn pack_bases_in_place(buf: &mut [u8]) {
-    // § 4.2.3 "SEQ and QUAL encoding" (2023-11-16): "The case-insensitive base codes [...] are
-    // mapped to [0, 15] respectively with all other characters mapping to 'N' (value 15)".
-    const CODES: [u8; 256] = build_codes();
-    // § 4.2.3 (2021-06-03): "When `l_seq` is odd the bottom 4 bits of the last byte are
-    // undefined, but we recommend writing these as zero."
-    const PAD: u8 = 0;
-
-    let len = buf.len();
-
-    // Byte i reads bases 2i and 2i + 1, which are at or after i, so it never reads a packed byte.
-    for i in 0..len / 2 {
-        let l = CODES[usize::from(buf[2 * i])];
-        let r = CODES[usize::from(buf[2 * i + 1])];
-        buf[i] = (l << 4) | r;
-    }
-
-    if len % 2 == 1 {
-        buf[len / 2] = (CODES[usize::from(buf[len - 1])] << 4) | PAD;
-    }
-}
-
-pub(super) const fn build_codes() -> [u8; 256] {
-    const BASES: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
-    const N: u8 = 0x0f;
-
-    let mut codes = [N; 256];
-    let mut i = 0;
-
-    while i < BASES.len() {
-        let base = BASES[i];
-        // SAFETY: `i < BASES.len() <= u8::MAX`.
-        codes[base as usize] = i as u8;
-        codes[base.to_ascii_lowercase() as usize] = i as u8;
-        i += 1;
-    }
-
-    codes
 }
 
 fn write_bam_value(dst: &mut Vec<u8>, value: &Value<'_>) -> Option<()> {

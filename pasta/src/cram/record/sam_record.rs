@@ -158,9 +158,9 @@ fn normalize_bases(bases: &mut [u8]) {
     if bases.iter().fold(false, |other, &b| {
         other | !matches!(b, b'A' | b'C' | b'G' | b'T' | b'N')
     }) {
-        const CODES: [u8; 256] = bam_record::build_codes();
+        use crate::bam::record::codec::bases::{BASES, CODES};
         for b in bases {
-            *b = b"=ACMGRSVTWYHKDBN"[usize::from(CODES[usize::from(*b)])];
+            *b = BASES[usize::from(CODES[usize::from(*b)])];
         }
     }
 }
