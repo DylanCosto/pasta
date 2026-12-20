@@ -2,9 +2,21 @@ use std::io::{self, Write};
 
 use lexical_core::FormattedSize;
 
+// An eight-byte stride keeps each comma, its digits and the width in
+// a single aligned word.
+#[derive(Clone, Copy)]
+#[repr(align(8))]
+struct ByteItem {
+    bytes: [u8; 4],
+    len: u8,
+}
+
 /// `,N` for every byte value, with its length, for formatting `B:C` arrays (e.g., `ML`).
-static U8_ITEMS: [([u8; 4], u8); 256] = {
-    let mut table = [([0; 4], 0); 256];
+static U8_ITEMS: [ByteItem; 256] = {
+    let mut table = [ByteItem {
+        bytes: [0; 4],
+        len: 0,
+    }; 256];
     let mut n = 0;
 
     while n < 256 {
@@ -23,7 +35,8 @@ static U8_ITEMS: [([u8; 4], u8); 256] = {
             2
         };
 
-        table[n] = (buf, len);
+        assert!(len as usize <= buf.len());
+        table[n] = ByteItem { bytes: buf, len };
         n += 1;
     }
 
@@ -32,24 +45,35 @@ static U8_ITEMS: [([u8; 4], u8); 256] = {
 
 #[inline]
 fn u8_item(n: u8) -> &'static [u8] {
-    let (buf, len) = &U8_ITEMS[usize::from(n)];
-    &buf[..usize::from(*len)]
+    let item = &U8_ITEMS[usize::from(n)];
+    &item.bytes[..usize::from(item.len)]
 }
 
 /// Write `,N` using overlapping four-byte stores. Starting each item
 /// at the end of the preceding digits overwrites any unused bytes.
 pub(crate) fn append_u8_array(dst: &mut Vec<u8>, values: &[u8]) -> Option<()> {
-    // The final store also needs all four bytes, even for a single digit.
-    let mut end = dst.len();
     let size = values.len().checked_mul(4)?;
     dst.try_reserve(size).ok()?;
-    dst.resize(end + size, 0);
+    let start = dst.len();
+    let spare = dst.spare_capacity_mut().as_mut_ptr();
+    let mut written = 0;
     for &n in values {
-        let (digits, len) = U8_ITEMS[usize::from(n)];
-        dst[end..end + 4].copy_from_slice(&digits);
-        end += usize::from(len);
+        let item = U8_ITEMS[usize::from(n)];
+        // SAFETY: Every width is checked at compile time. After i items,
+        // written <= 4 * i, so this four-byte store fits in the reserved
+        // space. [u8; 4] has byte alignment. No operation in this loop
+        // can reallocate the vector.
+        unsafe {
+            spare.add(written).cast::<[u8; 4]>().write(item.bytes);
+        }
+        written += usize::from(item.len);
     }
-    dst.truncate(end);
+    // SAFETY: Each store initialized at least as many bytes as we
+    // advanced. The new prefix is initialized with no gaps and fits
+    // in the reserved space.
+    unsafe {
+        dst.set_len(start + written);
+    }
     Some(())
 }
 
@@ -240,6 +264,22 @@ mod tests {
             assert_eq!(u8_item(n), format!(",{n}").as_bytes());
         }
         Ok(())
+    }
+
+    #[test]
+    fn byte_array_overlapping_stores_cover_every_pair() {
+        let mut out = Vec::with_capacity(9);
+        out.push(b'C');
+        for a in 0..=255 {
+            for b in 0..=255 {
+                out.truncate(1);
+                append_u8_array(&mut out, &[a, b]).unwrap();
+                let (left, right) = out[1..].split_at(u8_item(a).len());
+                assert_eq!(left, u8_item(a));
+                assert_eq!(right, u8_item(b));
+                assert_eq!(out[0], b'C');
+            }
+        }
     }
 
     #[test]
