@@ -214,7 +214,8 @@ impl ParallelReader {
     /// and decode as 0. Like [`Self::fold_records`], each batch starts
     /// with a new `T::default()` and the caller merges batches in order.
     ///
-    /// For BAM this skips the variable-length body after checking the
+    /// For SAM this normalizes placement fields and skips copying SEQ,
+    /// QUAL and the optional fields. For BAM it skips the body after checking the
     /// fixed fields and frame lengths. For CRAM this requests just the
     /// two fields and checks every block, independent of [`Self::set_cram_projection`].
     /// A reference is not needed. Errors stop merging and the reader can
@@ -259,14 +260,35 @@ impl ParallelReader {
                 fold_bam_flags(reader, workers, jobs.as_ref(), fold, merge)
             }
             Source::BamSerial(reader) => fold_bam_flags(reader, workers, None, fold, merge),
-            Source::Sam(..) => self.fold_records(
-                header,
-                |part, record| {
-                    let r = record.as_record();
-                    fold(part, r.flags()?, r.mapping_quality().transpose()?)
-                },
-                merge,
-            ),
+            Source::Sam(reader, pool) => {
+                let mut record = sam::Record::default();
+                let mut number = 1u64;
+                let jobs = pool.as_ref().map(|p| p.ready_jobs());
+                fold_flag_batches(
+                    |batch| {
+                        while batch.len() < FLAGS_PER_BATCH {
+                            let n = reader
+                                .read_normalized_record_prefix(header, &mut record)
+                                .map_err(|e| {
+                                    io::Error::new(
+                                        e.kind(),
+                                        format!("reading SAM record {number}: {e}"),
+                                    )
+                                })?;
+                            if n == 0 {
+                                break;
+                            }
+                            batch.push((record.flags()?, record.mapping_quality().transpose()?));
+                            number += 1;
+                        }
+                        Ok(())
+                    },
+                    workers,
+                    jobs.as_ref(),
+                    fold,
+                    merge,
+                )
+            }
             Source::Cram(reader) => {
                 use cram::io::reader::Fields;
                 use sam::alignment::Record as _;
@@ -286,8 +308,38 @@ impl ParallelReader {
     }
 }
 
+const FLAGS_PER_BATCH: usize = 2048;
+type FlagBatch = Vec<(Flags, Option<MappingQuality>)>;
+
 fn fold_bam_flags<T, F, M, E>(
     reader: &mut bam::io::Reader<impl BufRead + Send>,
+    workers: NonZeroUsize,
+    jobs: Option<&bgzf::io::worker::ReadyJobs>,
+    fold: F,
+    merge: M,
+) -> Result<(), E>
+where
+    T: Default + Send,
+    F: Fn(&mut T, Flags, Option<MappingQuality>) -> io::Result<()> + Sync,
+    M: FnMut(T) -> Result<(), E>,
+    E: From<io::Error>,
+{
+    fold_flag_batches(
+        |batch| {
+            reader.for_each_core_while(|record| {
+                batch.push((record.flags(), record.mapping_quality()));
+                Ok::<_, io::Error>(batch.len() < FLAGS_PER_BATCH)
+            })
+        },
+        workers,
+        jobs,
+        fold,
+        merge,
+    )
+}
+
+fn fold_flag_batches<T, F, M, E>(
+    mut fill: impl FnMut(&mut FlagBatch) -> io::Result<()> + Send,
     workers: NonZeroUsize,
     jobs: Option<&bgzf::io::worker::ReadyJobs>,
     fold: F,
@@ -299,10 +351,8 @@ where
     M: FnMut(T) -> Result<(), E>,
     E: From<io::Error>,
 {
-    const RECORDS: usize = 2048;
-
-    // Transfer only the two requested fields. The BGZF reader can reuse
-    // every block immediately, including blocks inside a single long record.
+    // Pass compact fields to workers so even a very long read can
+    // release its input buffers while the callback is still queued.
     let (free, spare) = crossbeam_channel::bounded(workers.get().min(32) + 2);
     crate::util::ordered::run_with_jobs(
         workers,
@@ -315,15 +365,12 @@ where
                 }
                 let mut batch = spare
                     .try_recv()
-                    .unwrap_or_else(|_| Vec::with_capacity(RECORDS));
-                let read = reader.for_each_core_while(|record| {
-                    batch.push((record.flags(), record.mapping_quality()));
-                    Ok::<_, io::Error>(batch.len() < RECORDS)
-                });
+                    .unwrap_or_else(|_| Vec::with_capacity(FLAGS_PER_BATCH));
+                let read = fill(&mut batch);
                 if batch.is_empty() {
                     return read.map_err(|e| (i, e));
                 }
-                let done = read.is_err() || batch.len() < RECORDS;
+                let done = read.is_err() || batch.len() < FLAGS_PER_BATCH;
                 if tx.send((i, (batch, read))).is_err() || done {
                     break;
                 }

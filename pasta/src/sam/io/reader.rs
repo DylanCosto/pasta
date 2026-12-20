@@ -322,7 +322,51 @@ where
         header: &Header,
         record: &mut Record,
     ) -> io::Result<usize> {
-        match read_record(&mut self.inner, record)? {
+        self.read_normalized::<false>(header, record)
+    }
+
+    /// Reads and normalizes the first nine SAM fields, through TLEN.
+    ///
+    /// The sequence, quality scores and optional fields are consumed but
+    /// not copied or validated. The returned record has missing sequence,
+    /// missing quality scores and no data fields. Use this for a projection
+    /// such as a FLAG and MAPQ count. Use [`Self::read_normalized_record`]
+    /// if the record is needed for output.
+    ///
+    /// Returns the number of bytes consumed, including omitted fields,
+    /// or 0 at EOF.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pasta::sam;
+    ///
+    /// let src = b"r0\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\tNM:i:1\n";
+    /// let mut reader = sam::io::Reader::new(&src[..]);
+    /// let header = reader.read_header()?;
+    /// let mut record = sam::Record::default();
+    /// let n = reader.read_normalized_record_prefix(&header, &mut record)?;
+    /// assert_eq!(n, src.len());
+    /// assert!(record.flags()?.is_unmapped());
+    /// assert!(record.sequence().is_empty());
+    /// assert!(record.quality_scores().is_empty());
+    /// assert!(record.data().is_empty());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    pub fn read_normalized_record_prefix(
+        &mut self,
+        header: &Header,
+        record: &mut Record,
+    ) -> io::Result<usize> {
+        self.read_normalized::<true>(header, record)
+    }
+
+    fn read_normalized<const PREFIX: bool>(
+        &mut self,
+        header: &Header,
+        record: &mut Record,
+    ) -> io::Result<usize> {
+        match record::read_fields::<_, PREFIX>(&mut self.inner, record)? {
             0 => Ok(0),
             n => {
                 self.normalizer
@@ -538,22 +582,37 @@ fn read_line<R>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<usize>
 where
     R: BufRead,
 {
-    const LINE_FEED: u8 = b'\n';
-    const CARRIAGE_RETURN: u8 = b'\r';
+    let (n, terminated) = read_to_lf(reader, |bytes| buf.extend_from_slice(bytes))?;
+    if terminated && buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    Ok(n)
+}
 
-    match reader.read_until(LINE_FEED, buf)? {
-        0 => Ok(0),
-        n => {
-            if buf.ends_with(&[LINE_FEED]) {
-                buf.pop();
-
-                if buf.ends_with(&[CARRIAGE_RETURN]) {
-                    buf.pop();
-                }
-            }
-
-            Ok(n)
+// Like BufRead::read_until, but search long lines with memchr and let
+// a projection consume chunks without copying them. Retry interrupted reads.
+fn read_to_lf<R: BufRead>(
+    reader: &mut R,
+    mut take: impl FnMut(&[u8]),
+) -> io::Result<(usize, bool)> {
+    let mut len = 0;
+    loop {
+        let src = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if src.is_empty() {
+            return Ok((len, false));
         }
+        if let Some(i) = memchr::memchr(b'\n', src) {
+            take(&src[..i]);
+            reader.consume(i + 1);
+            return Ok((len + i + 1, true));
+        }
+        let n = src.len();
+        take(src);
+        reader.consume(n);
+        len += n;
     }
 }
 
@@ -592,6 +651,77 @@ mod tests {
         t(&mut buf, b"noodles\r\n", b"noodles")?;
         t(&mut buf, b"noodles", b"noodles")?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn sam_prefix_omits_long_fields_and_normalizes_like_full_records() -> io::Result<()> {
+        use std::io::BufReader;
+
+        let mut data = b"@SQ\tSN:sq0\tLN:900000\tAN:alpha\n".to_vec();
+        data.extend(b"a\t0\talpha\t1\t60\t196613M\t=\t4\t0\t");
+        data.extend(std::iter::repeat_n(b'C', 196613));
+        data.push(b'\t');
+        data.extend(std::iter::repeat_n(b'!', 196613));
+        data.extend(b"\tML:B:C,255,7,36\tZZ:Z:first\r\n");
+        data.extend(b"b\t0\tsq0\t0\t12\t1M\t=\t2\t0\tG\tI\n");
+        data.extend(b"c\t1\tsq0\t7\t0\t*\talpha\t20\t1\t*\t*\r\n");
+        data.extend(b"d\t4\t*\t0\t255\t*\t*\t0\t0\tA\tI\tZZ:Z:no LF");
+
+        let mut full = Reader::new(&data[..]);
+        let header = full.read_header()?;
+        let mut original = Record::default();
+        let mut expected = Vec::new();
+        loop {
+            let n = full.read_normalized_record(&header, &mut original)?;
+            if n == 0 {
+                break;
+            }
+            let fields = original.fields();
+            let prefix = fields.buf[..fields.bounds.template_length_end].to_vec();
+            expected.push((n, prefix));
+        }
+        assert_eq!(expected.len(), 4);
+
+        for capacity in [7, 8192, 1 << 20] {
+            let mut reader = Reader::new(BufReader::with_capacity(capacity, &data[..]));
+            reader.read_header()?;
+            let mut record = Record::default();
+            for (len, prefix) in &expected {
+                let n = reader.read_normalized_record_prefix(&header, &mut record)?;
+                assert_eq!(n, *len);
+                let fields = record.fields();
+                assert_eq!(&fields.buf[..fields.bounds.template_length_end], prefix);
+                assert!(fields.buf.capacity() < 1024);
+                assert!(record.sequence().is_empty());
+                assert!(record.quality_scores().is_empty());
+                assert!(record.data().is_empty());
+            }
+            assert_eq!(
+                reader.read_normalized_record_prefix(&header, &mut record)?,
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_sam_prefix_reports_the_same_error_and_consumes_the_line() -> io::Result<()> {
+        let data = b"x\t4\t*\t0\t0\t*\t*\t0\t0\tA\r\ny\t4\t*\t0\t0\t*\t*\t0\t0\tA\tI\n";
+        let mut record = Record::default();
+        let mut reader = Reader::new(&data[..]);
+        let header = reader.read_header()?;
+        let e = reader
+            .read_normalized_record_prefix(&header, &mut record)
+            .unwrap_err();
+        let mut full = Reader::new(&data[..]);
+        let old = full
+            .read_normalized_record(&header, &mut record)
+            .unwrap_err();
+        assert_eq!(e.kind(), old.kind());
+        assert_eq!(e.to_string(), old.to_string());
+        assert!(reader.read_normalized_record_prefix(&header, &mut record)? > 0);
+        assert_eq!(record.name().unwrap(), "y");
         Ok(())
     }
 }

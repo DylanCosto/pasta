@@ -9,6 +9,13 @@ pub(crate) fn read_record<R>(reader: &mut R, record: &mut Record) -> io::Result<
 where
     R: BufRead,
 {
+    read_fields::<_, false>(reader, record)
+}
+
+pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
+    reader: &mut R,
+    record: &mut Record,
+) -> io::Result<usize> {
     let fields = record.fields_mut();
 
     let buf = &mut fields.buf;
@@ -26,17 +33,31 @@ where
         &mut bounds.mate_reference_sequence_name_end,
         &mut bounds.mate_alignment_start_end,
         &mut bounds.template_length_end,
-        &mut bounds.sequence_end,
     ];
 
     let mut len = 0;
 
     for end in ends {
-        len += read_required_field(reader, buf)?;
+        len += read_required_field::<_, true>(reader, buf)?;
         *end = buf.len();
     }
 
-    let (n, is_eol) = read_last_required_field(reader, buf)?;
+    if PREFIX {
+        // Look for the SEQ delimiter to detect short records. Everything
+        // after it is a final QUAL field and optional data up to the LF.
+        len += read_required_field::<_, false>(reader, buf)?;
+        len += super::read_to_lf(reader, |_| {})?.0;
+        buf.push(b'*');
+        bounds.sequence_end = buf.len();
+        buf.push(b'*');
+        bounds.quality_scores_end = buf.len();
+        return Ok(len);
+    }
+
+    len += read_required_field::<_, true>(reader, buf)?;
+    bounds.sequence_end = buf.len();
+
+    let (n, is_eol) = read_field::<_, true>(reader, buf)?;
     len += n;
     bounds.quality_scores_end = buf.len();
 
@@ -47,11 +68,11 @@ where
     Ok(len)
 }
 
-fn read_required_field<R>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<usize>
+fn read_required_field<R, const STORE: bool>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<usize>
 where
     R: BufRead,
 {
-    let (len, is_eol) = read_field(reader, dst)?;
+    let (len, is_eol) = read_field::<_, STORE>(reader, dst)?;
 
     if is_eol {
         Err(io::Error::new(
@@ -63,14 +84,7 @@ where
     }
 }
 
-fn read_last_required_field<R>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<(usize, bool)>
-where
-    R: BufRead,
-{
-    read_field(reader, dst)
-}
-
-fn read_field<R>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<(usize, bool)>
+fn read_field<R, const STORE: bool>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<(usize, bool)>
 where
     R: BufRead,
 {
@@ -96,14 +110,16 @@ where
             None => (src, src.len()),
         };
 
-        dst.extend(buf);
+        if STORE {
+            dst.extend_from_slice(buf);
+        }
         len += n;
         reader.consume(n);
     }
 
     let is_eol = matches!(r#match, Some(LINE_FEED));
 
-    if is_eol && dst.ends_with(&[CARRIAGE_RETURN]) {
+    if STORE && is_eol && dst.ends_with(&[CARRIAGE_RETURN]) {
         dst.pop();
     }
 

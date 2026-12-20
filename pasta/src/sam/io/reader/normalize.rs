@@ -207,13 +207,15 @@ impl Normalizer {
         // alternative name's) if the RNAME is in the header.
         let resolved = self.resolve_field(header, src, false)?;
 
+        // Borrow ordinary RNAMEs. A copy is only necessary if RNEXT is `=`
+        // and we must preserve the name across a rewrite of RNAME to `*`.
         let (name, mut reference_sequence_name, is_unknown) = match resolved {
             Resolved::Missing => (None, None, false),
-            Resolved::Found(_, None) => (Some(src.to_vec()), None, false),
+            Resolved::Found(_, None) => (Some(src), None, false),
             Resolved::Found(_, Some(canonical)) => {
-                (Some(canonical.to_vec()), Some(canonical.to_vec()), false)
+                (Some(canonical.as_ref()), Some(canonical.as_ref()), false)
             }
-            Resolved::Unknown => (None, Some(MISSING.to_vec()), true),
+            Resolved::Unknown => (None, Some(MISSING), true),
         };
 
         let mut is_placed = name.is_some();
@@ -221,7 +223,7 @@ impl Normalizer {
         if is_placed && is_zero(&fields.buf[bounds.alignment_start_range()]) {
             self.warn_position();
             is_placed = false;
-            reference_sequence_name = Some(MISSING.to_vec());
+            reference_sequence_name = Some(MISSING);
         }
 
         let mut new_flags = flags;
@@ -246,7 +248,7 @@ impl Normalizer {
             match name {
                 // `=` stays `=` while RNAME stays as written.
                 Some(_) if is_placed => (true, None, false),
-                Some(name) => (true, Some(name), false),
+                Some(name) => (true, Some(name.to_vec()), false),
                 None if is_unknown => (false, Some(MISSING.to_vec()), true),
                 None => (false, Some(MISSING.to_vec()), false),
             }
@@ -277,7 +279,7 @@ impl Normalizer {
         }
 
         if let Some(name) = reference_sequence_name {
-            fields.replace(RNAME, &name);
+            fields.replace(RNAME, name);
         }
 
         if new_flags != flags {
