@@ -32,6 +32,7 @@ pub enum ByteArray {
 impl<'de> Decode<'de> for ByteArray {
     type Value = Cow<'de, [u8]>;
 
+    #[inline]
     fn decode(
         &self,
         core_data_reader: &mut BitReader<'de>,
@@ -66,7 +67,7 @@ impl<'de> Decode<'de> for ByteArray {
                         )
                     })?;
 
-                let Some(i) = src.iter().position(|&b| b == *stop_byte) else {
+                let Some(i) = memchr::memchr(*stop_byte, src) else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "missing byte array stop byte",

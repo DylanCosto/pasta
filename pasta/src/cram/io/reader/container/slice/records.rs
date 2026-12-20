@@ -297,6 +297,7 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
         Ok(())
     }
 
+    #[inline]
     fn read_name(&mut self) -> io::Result<Option<Cow<'c, [u8]>>> {
         const MISSING: &[u8] = b"*";
 
@@ -455,6 +456,7 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
         Ok(())
     }
 
+    #[inline]
     fn read_tag_set_id(&mut self) -> io::Result<usize> {
         self.compression_header
             .data_series_encodings()
@@ -909,7 +911,7 @@ impl<'ch> TagDecoder<'ch> {
             Self::Stop { stop_byte, reader } => {
                 let src = external_data_readers.get_mut_by_index(reader);
 
-                let Some(i) = src.iter().position(|&b| b == stop_byte) else {
+                let Some(i) = memchr::memchr(stop_byte, src) else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "missing byte array stop byte",

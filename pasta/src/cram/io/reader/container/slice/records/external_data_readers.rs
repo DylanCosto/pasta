@@ -65,6 +65,7 @@ impl<'c> ExternalDataReaders<'c> {
     /// # Panics
     ///
     /// Panics if the index is not one `index_of` returned for these readers.
+    #[inline]
     pub(crate) fn get_mut_by_index(&mut self, i: usize) -> &mut &'c [u8] {
         match i.checked_sub(LOW_READER_COUNT) {
             None => self.low_readers[i]

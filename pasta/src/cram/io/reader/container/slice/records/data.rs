@@ -8,6 +8,7 @@ use crate::cram::record::data::field::{
     value::{Array, array::Values},
 };
 
+#[inline]
 pub(super) fn read_value(src: Cow<'_, [u8]>, ty: Type) -> io::Result<Value<'_>> {
     match ty {
         Type::Character => read_u8(&src).map(Value::Character),
