@@ -30,8 +30,12 @@ The APIs below are in the source checkout, pending release. Run the
 ```sh
 cargo run --release -p pasta-hts --example scan -- bam sample.bam
 cargo run --release -p pasta-hts --example scan -- bam long-reads.bam 4
+cargo run --release -p pasta-hts --example scan -- bam-indexed long-reads.bam 16
 cargo run --release -p pasta-hts --example scan -- cram sample.cram
 cargo run --release -p pasta-hts --example scan -- cram-fold sample.cram 4
+# Both commands below skip the CRCs of unused external blocks.
+cargo run --release -p pasta-hts --example scan -- cram-select long-reads.cram 4
+cargo run --release -p pasta-hts --example scan -- cram-indexed long-reads.cram 16
 cargo run --release -p pasta-hts --example scan -- sites cohort.vcf.gz
 cargo run --release -p pasta-hts --example scan -- gt cohort.bcf
 cargo run --release -p pasta-hts --example scan -- ac cohort.bcf
@@ -42,7 +46,7 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 |---|---|---|
 | A FLAG or MAPQ count on BAM | `bam::io::Reader::for_each_core` | Reads 32 fixed bytes per record. A long record can span many BGZF blocks without requiring a buffer for its payload. |
 | A read name, CIGAR, sequence or tag from BAM | `bam::io::Reader::for_each_record` | Borrows a `RecordRef` from the current block and reuses scratch space when a record crosses a block boundary. |
-| A BAM array such as `ML:B:C` | `record.data().get_raw_array(b"ML")` | Borrows the subtype and element bytes. Check the subtype before using the bytes. Wider elements are little-endian and may be unaligned. |
+| A BAM or CRAM array such as `ML:B:C` | BAM `record.data().get_raw_array(b"ML")` or CRAM `record.get_raw_array(b"ML")` | Borrows the subtype and element bytes. Check the subtype before using the bytes. Wider elements are little-endian and may be unaligned. |
 | A BAM filter that needs owned records for hits | Inspect `RecordRef` first, then call `decode_into(&mut dst)` on hits | Reuses a `sam::alignment::RecordBuf`. Variable fields on skipped rows are not fully decoded or validated. |
 | A whole indexed BAM on fast storage | `bam::io::fold_indexed_chunks` | Each worker reads independent record ranges. Uses BAI or CSI split points and includes unplaced records. |
 | Expensive per-record work on BAM | `bam::io::Reader::fold_records` | Copies batches of checked encoded records to workers, then merges results in order. |
@@ -83,6 +87,8 @@ For scans that only need a few CRAM fields, choose `set_required_fields`
 and `set_required_tags` before scanning. Use `fold_records` to verify every
 block's CRC. On immutable, seekable input, `fold_selected_records` can seek
 past unused external blocks. It still checks headers and the blocks it reads.
+Try `cram-select` for this path. `cram-indexed` also looks for a `.cram.crai`
+beside the input. Both modes skip checksums for the payloads they skip.
 `fold_indexed_selected_records` uses a complete matching CRAI and a fresh
 stream per worker. An 8 KiB `BufReader` limits unnecessary read-ahead. Gains
 depend on the file's block layout, caching and storage latency.
@@ -113,7 +119,8 @@ idle batch workers decompress queued blocks. For a four-worker budget,
 two workers in the reader plus two in the fold can process batches and
 help with decompression. The fold still copies records into batches.
 
-When you have a BAI or CSI for a large BAM, `bam::io::fold_indexed_chunks`
+The `bam-indexed` example looks for `.bam.bai` and then `.bam.csi`.
+With either index, `bam::io::fold_indexed_chunks`
 can split the file on record boundaries and give each worker its own BGZF
 reader. The callback receives a BAM reader already at a record boundary.
 Scan to EOF inside each callback. It sees one chunk, and the caller merges

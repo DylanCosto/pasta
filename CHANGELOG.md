@@ -14,13 +14,15 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - BAM readers offer `for_each_core` and `for_each_core_while` for scans
   that only need the 32 fixed bytes. `RecordRef::core` gives the same
   view on a complete record. `Data::get_raw_array` borrows encoded BAM
-  array elements without allocating a boxed iterator.
+  array elements without allocating a boxed iterator. Decoded CRAM
+  records provide the same view through `Record::get_raw_array`.
 - BAM readers support ordered `fold_records` over borrowed batches. Owned
   and borrowed BAM records have `decode_into` to decode selected hits
   into a reusable `sam::alignment::RecordBuf`. With a multithreaded BGZF
   source, `fold_records_shared` lets idle batch workers decompress blocks.
 - `bam::io::fold_indexed_chunks` uses BAI or CSI record boundaries for
   parallel whole-file scans with independent readers and ordered merging.
+  It accepts the result of `bam::fs::read_associated_index` directly.
 - Seekable CRAM readers support `fold_selected_records` and, with a
   matching CRAI, `fold_indexed_selected_records`. Both skip unused
   external payloads and their CRCs. `fold_records` still checks every block.
@@ -60,14 +62,19 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   for the next result, without spawning extra threads.
 - Multithreaded BGZF writers keep a bounded queue of blocks in flight
   while earlier blocks finish compressing.
-- BAI and CSI readers load chunk offsets in batches. BAI readers also
-  read the linear index in batches.
+- BAI, CSI and tabix readers reserve space for up to 4096 chunks per bin
+  before loading the offsets. Larger lists grow as the reader fills them.
+- Indexed BAM scans plan splits one reference at a time to reduce peak memory
+  on coordinate-sorted files. Out-of-order references use a global sort.
 - BAM folds copy split records straight into batches. Nearby BAM queries
   can share a bounded window of decoded BGZF blocks.
 - BGZF readers reuse result channels, and writers recycle output buffers.
 - CRAM rANS Nx16 decodes short runs in batches on AVX2-capable x86-64
   processors, with the scalar decoder retained for other CPUs.
 - Parallel CRAM folds recycle compressed input buffers across containers.
+- The SAM formatter uses the same byte-array loop for BAM and CRAM
+  records, including long ML tags. SAM and VCF share a fixed-point
+  formatter for common single-precision values.
 - Synchronized variant readers drain long groups of records at a single
   position in linear time. The serial fallback in `vtools` reuses records
   when an undeclared field requires a header update.
@@ -112,6 +119,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- CRAM array tags with missing or extra element bytes return an error
+  during decoding. A truncated multibyte element could previously panic
+  during iteration.
 - The synchronized VCF reader reapplies `set_max_unpack` on refill even
   if the caller swaps a fresh record into the buffer. The change leaves
   records already read into the buffer alone.

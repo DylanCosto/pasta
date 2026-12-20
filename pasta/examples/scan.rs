@@ -19,7 +19,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    const MODES: &str = "expected bam, cram, cram-fold, sites, gt, ac or ac-fold";
+    const MODES: &str = "expected bam, bam-indexed, cram, cram-fold, cram-select, \
+        cram-indexed, sites, gt, ac or ac-fold";
     let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
 
@@ -41,8 +42,11 @@ fn main() -> Result<()> {
                 mapped_bam(bam::io::Reader::new(src))?
             }
         }
-        "cram" => mapped_cram(&path, None)?,
-        "cram-fold" => mapped_cram(&path, Some(workers()?))?,
+        "bam-indexed" => mapped_indexed_bam(&path, workers()?)?,
+        "cram" => mapped_cram(&path, CramScan::Serial)?,
+        "cram-fold" => mapped_cram(&path, CramScan::Checked(workers()?))?,
+        "cram-select" => mapped_cram(&path, CramScan::Selected(workers()?))?,
+        "cram-indexed" => mapped_cram(&path, CramScan::Indexed(workers()?))?,
         "sites" => biallelic_sites(&path)?,
         "gt" => non_reference_alleles(&path)?,
         "ac" => count_alternates(&path, None)?,
@@ -58,6 +62,30 @@ fn main() -> Result<()> {
 // view -F 4 -q 30, they treat missing MAPQ as its encoded value (255).
 fn mapped_bam(mut reader: bam::io::Reader<impl io::BufRead>) -> io::Result<u64> {
     reader.read_header()?;
+    count_bam(&mut reader)
+}
+
+fn mapped_indexed_bam(path: &str, workers: NonZeroUsize) -> io::Result<u64> {
+    // The index provides boundaries. Each worker opens a separate file
+    // handle and sees one range at a time, already past the BAM header.
+    let index = bam::fs::read_associated_index(path)?;
+    let mut total = 0;
+    // The closure binds each chunk lifetime independently.
+    #[allow(clippy::redundant_closure)]
+    bam::io::fold_indexed_chunks(
+        || File::open(path).map(|f| BufReader::with_capacity(64 * 1024, f)),
+        &index,
+        workers,
+        |chunk| count_bam(chunk),
+        |n| {
+            total += n;
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    Ok(total)
+}
+
+fn count_bam(reader: &mut bam::io::Reader<impl io::BufRead>) -> io::Result<u64> {
     let mut n = 0;
     // Long reads often span several BGZF blocks. A core scan reads the
     // 32 fixed bytes and consumes the rest without assembling the record.
@@ -70,8 +98,16 @@ fn mapped_bam(mut reader: bam::io::Reader<impl io::BufRead>) -> io::Result<u64> 
     Ok(n)
 }
 
-fn mapped_cram(path: &str, workers: Option<NonZeroUsize>) -> io::Result<u64> {
-    let mut reader = cram::io::Reader::new(BufReader::new(File::open(path)?));
+enum CramScan {
+    Serial,
+    Checked(NonZeroUsize),
+    Selected(NonZeroUsize),
+    Indexed(NonZeroUsize),
+}
+
+fn mapped_cram(path: &str, scan: CramScan) -> io::Result<u64> {
+    let open = || File::open(path).map(BufReader::new);
+    let mut reader = cram::io::Reader::new(open()?);
     let header = reader.read_header()?;
     reader.set_required_fields(Fields::FLAGS | Fields::MAPPING_QUALITY);
     let count = |n: &mut u64, r: &cram::Record<'_>| {
@@ -81,16 +117,24 @@ fn mapped_cram(path: &str, workers: Option<NonZeroUsize>) -> io::Result<u64> {
         }
         Ok::<_, io::Error>(())
     };
+    // Only worker-local totals return to the caller. None of these
+    // projections need a reference sequence.
     let mut total = 0;
-    if let Some(workers) = workers {
-        // Each worker counts one container at a time. Only the totals move
-        // to this thread. Neither scan needs the reference or an index.
-        reader.fold_records(&header, workers, count, |n| {
-            total += n;
-            Ok::<_, io::Error>(())
-        })?;
-    } else {
-        reader.for_each_record(&header, |r| count(&mut total, r))?;
+    let merge = |n| {
+        total += n;
+        Ok::<_, io::Error>(())
+    };
+    match scan {
+        CramScan::Serial => reader.for_each_record(&header, |r| count(&mut total, r))?,
+        CramScan::Checked(n) => reader.fold_records(&header, n, count, merge)?,
+        // These last two modes seek past unused external blocks and their
+        // CRCs. Use a trusted, immutable file and a complete matching CRAI
+        // for the indexed scan.
+        CramScan::Selected(n) => reader.fold_selected_records(&header, n, count, merge)?,
+        CramScan::Indexed(n) => {
+            let index = cram::fs::read_associated_index(path)?;
+            reader.fold_indexed_selected_records(&header, &index, n, open, count, merge)?;
+        }
     }
     Ok(total)
 }
