@@ -7,6 +7,7 @@ use super::{
 use crate::{
     bam::{self, record::codec::decoder::decode_bases},
     sam::{self, io::writer::num},
+    util::decimal::push_int,
 };
 use std::io;
 
@@ -90,7 +91,7 @@ impl RecordRef<'_> {
         dst.extend_from_slice(name);
 
         dst.push(b'\t');
-        write_i64(dst, i64::from(flags));
+        push_int(dst, i64::from(flags));
 
         let name = reference_name(id)?;
         dst.push(b'\t');
@@ -100,7 +101,7 @@ impl RecordRef<'_> {
         write_position(dst, position)?;
 
         dst.push(b'\t');
-        write_i64(dst, i64::from(mapping_quality));
+        push_int(dst, i64::from(mapping_quality));
 
         // CIGAR. A two-op placeholder may stand for a long CIGAR in a `CG` tag; use the generic writer for those.
         dst.push(b'\t');
@@ -124,7 +125,7 @@ impl RecordRef<'_> {
             for op in ops {
                 let n = u32::from_le_bytes(*op);
                 let kind = *CIGAR_OPS.get(usize::try_from(n & 0x0f).ok()?)?;
-                write_i64(dst, i64::from(n >> 4));
+                push_int(dst, i64::from(n >> 4));
                 dst.push(kind);
             }
         }
@@ -141,7 +142,7 @@ impl RecordRef<'_> {
         write_position(dst, mate_position)?;
 
         dst.push(b'\t');
-        write_i64(dst, i64::from(template_length));
+        push_int(dst, i64::from(template_length));
 
         // SEQ
         dst.push(b'\t');
@@ -196,18 +197,8 @@ fn write_position(dst: &mut Vec<u8>, position: i32) -> Option<()> {
         return None;
     }
 
-    write_i64(dst, n);
+    push_int(dst, n);
     Some(())
-}
-
-#[inline]
-fn write_i64(dst: &mut Vec<u8>, n: i64) {
-    if let Ok(n) = u8::try_from(n) {
-        dst.extend_from_slice(num::u8_digits(n));
-        return;
-    }
-    let mut buf = [0; 20];
-    dst.extend_from_slice(lexical_core::write(n, &mut buf));
 }
 
 fn write_f32(dst: &mut Vec<u8>, n: f32) -> Option<()> {
@@ -231,10 +222,24 @@ fn write_data(dst: &mut Vec<u8>, mut src: &[u8]) -> Option<()> {
                 dst.extend_from_slice(&[b'\t', t0, t1, b':', ty, b':', c]);
                 1
             }
-            b'c' | b'C' | b's' | b'S' | b'i' | b'I' => {
+            b'C' => {
+                // A byte-valued integer plus its tag fits in 7 to 9 bytes.
+                // Copy the whole field with one capacity check.
+                let digits = num::u8_digits(*rest.first()?);
+                match digits {
+                    [a] => dst.extend_from_slice(&[b'\t', t0, t1, b':', b'i', b':', *a]),
+                    [a, b] => dst.extend_from_slice(&[b'\t', t0, t1, b':', b'i', b':', *a, *b]),
+                    [a, b, c] => {
+                        dst.extend_from_slice(&[b'\t', t0, t1, b':', b'i', b':', *a, *b, *c])
+                    }
+                    _ => unreachable!("a byte has one to three digits"),
+                }
+                1
+            }
+            b'c' | b's' | b'S' | b'i' | b'I' => {
                 let (n, len) = read_integer(ty, rest)?;
                 dst.extend_from_slice(&prefix(b'i'));
-                write_i64(dst, n);
+                push_int(dst, n);
                 len
             }
             b'f' => {
@@ -340,7 +345,7 @@ fn write_array(dst: &mut Vec<u8>, src: &[u8]) -> Option<usize> {
         if subtype == b'f' {
             write_f32(dst, f32::from_le_bytes(value.try_into().ok()?))?;
         } else {
-            write_i64(dst, read_integer(subtype, value)?.0);
+            push_int(dst, read_integer(subtype, value)?.0);
         }
     }
 
@@ -385,6 +390,28 @@ mod tests {
             .write_alignment_record(header, record)
             .expect("encodes");
         writer.get_ref()[4..].to_vec()
+    }
+
+    #[test]
+    fn integer_tags_cover_every_byte_and_the_widest_values() {
+        for value in 0..=u8::MAX {
+            let mut text = b"prefix".to_vec();
+            let data = [b'A', b'S', b'C', value, b'X', b'Z', b'c', value];
+            write_data(&mut text, &data).expect("valid tags");
+            assert_eq!(
+                text,
+                format!("prefix\tAS:i:{value}\tXZ:i:{}", value.cast_signed()).as_bytes()
+            );
+        }
+
+        let mut data = b"X1i".to_vec();
+        data.extend_from_slice(&i32::MIN.to_le_bytes());
+        data.extend_from_slice(b"X2I");
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut text = Vec::new();
+        write_data(&mut text, &data).expect("valid tags");
+        assert_eq!(text, b"\tX1:i:-2147483648\tX2:i:4294967295");
+        assert!(write_data(&mut text, b"NMC").is_none());
     }
 
     #[test]

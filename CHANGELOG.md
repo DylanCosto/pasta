@@ -48,7 +48,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   records. The biallelic byte path uses AVX2 where available.
 - Faster numeric FORMAT extraction, diploid GT input and output,
   single-sample integer FORMAT parsing and formatting, and bounded VCF
-  field searches. SAM byte-array tags use fixed-width copies.
+  field searches. BAM-to-SAM output shares integer formatting with VCF
+  and copies byte-valued tags and byte arrays with fixed-width writes.
 - `vtools query --threads` decodes and prints fixed site columns in
   parallel on eligible inputs. VCF projections through QUAL skip copying
   long sample columns. BCF batches copy runs of complete records together.
