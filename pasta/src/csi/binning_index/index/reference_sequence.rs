@@ -360,6 +360,12 @@ where
     fn metadata(&self) -> Option<&Metadata> {
         self.metadata.as_ref()
     }
+
+    fn append_chunk_starts(&self, dst: &mut Vec<bgzf::VirtualPosition>) {
+        for bin in self.bins.values() {
+            dst.extend(bin.chunks().iter().map(Chunk::start));
+        }
+    }
 }
 
 const M: usize = 8;

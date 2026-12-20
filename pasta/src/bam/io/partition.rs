@@ -7,7 +7,7 @@ use std::{
 use super::Reader;
 use crate::{
     bgzf::{self, VirtualPosition},
-    csi::binning_index::{Index, index::reference_sequence},
+    csi::BinningIndex,
     util::ordered,
 };
 
@@ -24,7 +24,8 @@ const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 ///
 /// Chunk starts in the index provide split points. Every byte after the header
 /// belongs to one chunk, including data between indexed regions and after the
-/// final region. With few usable split points, parallelism is limited. This
+/// final region. A custom index without chunk starts gives one sequential
+/// chunk. With few usable split points, parallelism is limited. This
 /// targets large files on fast random-access storage. It can read and inflate
 /// a boundary block twice. Use [`Reader::fold_records`] for a single stream.
 ///
@@ -47,7 +48,7 @@ const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// use std::{fs::File, io::{self, BufReader}, num::NonZeroUsize};
 /// use pasta::bam;
 ///
-/// let index = bam::bai::fs::read("sample.bam.bai")?;
+/// let index = bam::fs::read_associated_index("sample.bam")?;
 /// let mut total = 0u64;
 /// bam::io::fold_indexed_chunks(
 ///     || File::open("sample.bam").map(|f| BufReader::with_capacity(65536, f)),
@@ -70,14 +71,14 @@ const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// ```
 pub fn fold_indexed_chunks<R, I, T, M, E>(
     open: impl Fn() -> io::Result<R> + Sync,
-    index: &Index<I>,
+    index: &I,
     workers: NonZeroUsize,
     process: impl Fn(&mut Reader<IndexedChunk<'_, R>>) -> io::Result<T> + Sync,
     merge: M,
 ) -> Result<(), E>
 where
     R: Read + Seek + Send,
-    I: reference_sequence::Index,
+    I: BinningIndex + ?Sized,
     T: Send,
     M: FnMut(T) -> Result<(), E>,
     E: From<io::Error>,
@@ -86,23 +87,44 @@ where
     run(open, positions, workers, process, merge)
 }
 
-fn starts<I: reference_sequence::Index>(index: &Index<I>, bytes: u64) -> Vec<VirtualPosition> {
+fn starts<I: BinningIndex + ?Sized>(index: &I, bytes: u64) -> Vec<VirtualPosition> {
+    // In coordinate order only the bins within a reference need sorting.
+    // Keep scratch space for the largest reference, then carry just the
+    // selected split points into the parallel scan.
+    let mut candidates = Vec::new();
     let mut starts = Vec::new();
     for reference in index.reference_sequences() {
-        for bin in reference.bins().values() {
-            starts.extend(bin.chunks().iter().map(|chunk| chunk.start()));
+        candidates.clear();
+        reference.append_chunk_starts(&mut candidates);
+        candidates.sort_unstable();
+        if let (Some(first), Some(last)) = (candidates.first(), starts.last())
+            && first < last
+        {
+            // Region extracts can store whole references out of header
+            // order. A split near EOF would mask earlier hints. Replan in
+            // file order, including interleaved or repeated hints.
+            candidates.clear();
+            for reference in index.reference_sequences() {
+                reference.append_chunk_starts(&mut candidates);
+            }
+            candidates.sort_unstable();
+            starts.clear();
+            append_spaced(&mut starts, &candidates, bytes);
+            break;
+        }
+        append_spaced(&mut starts, &candidates, bytes);
+    }
+    starts
+}
+
+fn append_spaced(starts: &mut Vec<VirtualPosition>, candidates: &[VirtualPosition], bytes: u64) {
+    let mut prev = starts.last().map_or(0, |p| p.compressed());
+    for &pos in candidates {
+        if pos.compressed() - prev >= bytes {
+            prev = pos.compressed();
+            starts.push(pos);
         }
     }
-    starts.sort_unstable();
-    let mut prev = 0;
-    starts.retain(|pos| {
-        if pos.compressed() - prev < bytes {
-            return false;
-        }
-        prev = pos.compressed();
-        true
-    });
-    starts
 }
 
 fn run<R, T, M, E>(

@@ -6,9 +6,10 @@ use std::{
 use super::*;
 use crate::{
     bam, csi,
+    csi::binning_index::Index,
     csi::binning_index::index::{
         ReferenceSequence,
-        reference_sequence::{Bin, bin::Chunk},
+        reference_sequence::{self, Bin, bin::Chunk},
     },
     sam,
 };
@@ -69,6 +70,24 @@ fn groups_unsorted_duplicate_offsets_from_bai_and_csi() {
     let csi: csi::Index = index(&entries);
     assert_eq!(starts(&bai, MIN_CHUNK_BYTES), [a, b]);
     assert_eq!(starts(&csi, MIN_CHUNK_BYTES), [a, b]);
+    assert_eq!(starts(&bam::Index::Bai(bai), MIN_CHUNK_BYTES), [a, b]);
+    let boxed: Box<dyn BinningIndex> = Box::new(bam::Index::Csi(csi));
+    assert_eq!(starts(boxed.as_ref(), MIN_CHUNK_BYTES), [a, b]);
+}
+
+#[test]
+fn carries_spacing_across_references_in_file_order() {
+    let step = MIN_CHUNK_BYTES << 16;
+    let a = VirtualPosition::from(step);
+    let b = VirtualPosition::from(step * 2);
+    let c = VirtualPosition::from(step * 3);
+    let d = VirtualPosition::from(step * 4);
+    let first: bam::bai::Index = index(&[d, b]);
+    let next: bam::bai::Index = index(&[d, VirtualPosition::from(step * 3 - 1), a, c]);
+    let joined = bam::bai::Index::builder()
+        .set_reference_sequences([first.reference_sequences(), next.reference_sequences()].concat())
+        .build();
+    assert_eq!(starts(&joined, MIN_CHUNK_BYTES), [a, b, c, d]);
 }
 
 #[test]
