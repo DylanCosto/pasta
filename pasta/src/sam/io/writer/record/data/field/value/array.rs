@@ -27,6 +27,9 @@ where
         }
         Array::UInt8(values) => {
             write_subtype(writer, Subtype::UInt8)?;
+            if let Some(bytes) = values.as_slice() {
+                return num::write_u8_array(writer, bytes);
+            }
 
             for result in values.iter() {
                 let n = result?;

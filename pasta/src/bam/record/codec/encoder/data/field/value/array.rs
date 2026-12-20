@@ -21,6 +21,11 @@ pub fn write_array(dst: &mut Vec<u8>, array: &Array) -> io::Result<()> {
             }
         }
         Array::UInt8(values) => {
+            if let Some(bytes) = values.as_slice() {
+                write_header(dst, Subtype::UInt8, bytes.len())?;
+                dst.extend_from_slice(bytes);
+                return Ok(());
+            }
             write_header(dst, Subtype::UInt8, values.len())?;
 
             for result in values.iter() {

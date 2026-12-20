@@ -77,6 +77,22 @@ pub(crate) fn append_u8_array(dst: &mut Vec<u8>, values: &[u8]) -> Option<()> {
     Some(())
 }
 
+/// Format one bounded chunk at a time for streaming writers.
+pub(crate) fn write_u8_array<W: Write>(writer: &mut W, values: &[u8]) -> io::Result<()> {
+    const CHUNK: usize = 1024;
+    let mut buf = [0; 4 * CHUNK];
+    for chunk in values.chunks(CHUNK) {
+        let mut end = 0;
+        for &n in chunk {
+            let item = &U8_ITEMS[usize::from(n)];
+            buf[end..end + 4].copy_from_slice(&item.bytes);
+            end += usize::from(item.len);
+        }
+        writer.write_all(&buf[..end])?;
+    }
+    Ok(())
+}
+
 #[inline]
 pub(crate) fn u8_digits(n: u8) -> &'static [u8] {
     &u8_item(n)[1..]
@@ -280,6 +296,19 @@ mod tests {
                 assert_eq!(out[0], b'C');
             }
         }
+    }
+
+    #[test]
+    fn streaming_byte_arrays_match_at_chunk_boundaries() -> io::Result<()> {
+        let values: Vec<_> = (0..=255u8).cycle().take(4099).collect();
+        for n in [0, 1, 255, 1023, 1024, 1025, 4096, values.len()] {
+            let mut streamed = vec![b'C'];
+            let mut direct = streamed.clone();
+            write_u8_array(&mut streamed, &values[..n])?;
+            append_u8_array(&mut direct, &values[..n]).unwrap();
+            assert_eq!(streamed, direct);
+        }
+        Ok(())
     }
 
     #[test]

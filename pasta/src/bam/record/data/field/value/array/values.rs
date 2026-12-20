@@ -47,6 +47,10 @@ impl<'a> sam::alignment::record::data::field::value::array::Values<'a, u8> for V
         self.src.len()
     }
 
+    fn as_slice(&self) -> Option<&[u8]> {
+        Some(self.src)
+    }
+
     fn iter(&self) -> Box<dyn Iterator<Item = io::Result<u8>> + '_> {
         Box::new(self.iter())
     }

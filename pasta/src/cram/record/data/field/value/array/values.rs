@@ -58,6 +58,10 @@ impl<'c> sam::alignment::record::data::field::value::array::Values<'c, u8> for &
         self.len
     }
 
+    fn as_slice(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
+    }
+
     fn iter(&self) -> Box<dyn Iterator<Item = io::Result<u8>> + '_> {
         Box::new(self.src[OFFSET..].iter().copied().map(Ok))
     }
