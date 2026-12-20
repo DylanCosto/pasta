@@ -9,9 +9,24 @@ pub(super) fn read_bins<R>(reader: &mut R) -> io::Result<(IndexMap<usize, Bin>, 
 where
     R: Read,
 {
+    use crate::csi::io::reader::index::reference_sequences::bins::read_chunks;
+
+    read_bins_with(reader, IndexMap::with_capacity, |bins, id, reader| {
+        let chunks =
+            read_chunks(reader).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(bins.insert(id, Bin::new(chunks)).is_some())
+    })
+}
+
+// The packed and materialized readers use the same ID, metadata and
+// duplicate checks. The callback reads a chunk list and reports duplicates.
+pub(in crate::bam::bai::io::reader::index) fn read_bins_with<R: Read, B>(
+    reader: &mut R,
+    init: impl FnOnce(usize) -> B,
+    mut insert: impl FnMut(&mut B, usize, &mut R) -> io::Result<bool>,
+) -> io::Result<(B, Option<Metadata>)> {
     use crate::csi::io::reader::index::reference_sequences::{
-        bins::{invalid_bin_id_error, read_chunks},
-        initial_capacity, read_metadata,
+        bins::invalid_bin_id_error, initial_capacity, read_metadata,
     };
 
     use crate::bam::bai::DEPTH;
@@ -19,7 +34,7 @@ where
     const MAX_ID: usize = Bin::max_id(DEPTH).unwrap();
     const METADATA_ID: usize = Bin::metadata_id(DEPTH).unwrap();
 
-    fn duplicate_bin_error(id: usize) -> io::Result<(IndexMap<usize, Bin>, Option<Metadata>)> {
+    fn duplicate_bin_error<B>(id: usize) -> io::Result<B> {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("duplicate bin ID: {id}"),
@@ -30,7 +45,7 @@ where
         usize::try_from(n).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     })?;
 
-    let mut bins = IndexMap::with_capacity(initial_capacity(n_bin));
+    let mut bins = init(initial_capacity(n_bin));
     let mut metadata = None;
 
     for _ in 0..n_bin {
@@ -47,15 +62,8 @@ where
             }
         } else if id > MAX_ID {
             return Err(invalid_bin_id_error(id, MAX_ID));
-        } else {
-            let chunks =
-                read_chunks(reader).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-            let bin = Bin::new(chunks);
-
-            if bins.insert(id, bin).is_some() {
-                return duplicate_bin_error(id);
-            }
+        } else if insert(&mut bins, id, reader)? {
+            return duplicate_bin_error(id);
         }
     }
 

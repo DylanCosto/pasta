@@ -183,6 +183,12 @@ and reads the first eight blocks on the caller. During longer scans,
 a thread waiting for the next block can help decompress a queued block.
 Deferred startup can avoid creating a pool for requests that end early.
 
+When a large BAI only serves queries, use `bam::bai::fs::read_packed`.
+It retains the bytes of the index and decodes chunk pairs on demand. Pass
+`&index` directly to `Reader::query`, `Reader::query_unmapped`,
+`bam::io::fold_queries` or `bam::io::fold_indexed_chunks`. Use the regular
+`bam::bai::fs::read` if you need the individual bins or a writer.
+
 For nearby indexed BAM queries, keep one reader open. After a seek, both
 BGZF readers can reuse the current block. To keep more blocks, call
 `reader.get_mut().set_seek_cache_capacity(8)` on a `bam::io::Reader`

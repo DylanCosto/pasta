@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{
-    Index,
+    Index, PackedIndex,
     io::{Reader, Writer},
 };
 
@@ -29,6 +29,27 @@ where
 {
     let mut reader = File::open(src).map(BufReader::new).map(Reader::new)?;
     reader.read_index()
+}
+
+/// Reads a BAI for queries, retaining the encoded chunk and interval arrays.
+///
+/// The entire file is read into memory. Use [`read`] to access individual
+/// bins or to write the index back out. Both index types implement
+/// [`crate::csi::BinningIndex`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use pasta::bam::{self, bai};
+/// let index = bai::fs::read_packed("sample.bam.bai")?;
+/// let mut reader = bam::io::Reader::new(std::fs::File::open("sample.bam")?);
+/// let header = reader.read_header()?;
+/// let region = "sq0:8-13".parse()?;
+/// let query = reader.query(&header, &index, &region)?;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+pub fn read_packed<P: AsRef<Path>>(src: P) -> io::Result<PackedIndex> {
+    PackedIndex::from_bytes(std::fs::read(src)?)
 }
 
 /// Writes a BAM index to a file.

@@ -62,7 +62,7 @@ where
     Ok(chunks)
 }
 
-fn read_chunk_count<R>(reader: &mut R) -> Result<usize, ReadError>
+pub(crate) fn read_chunk_count<R>(reader: &mut R) -> Result<usize, ReadError>
 where
     R: Read,
 {

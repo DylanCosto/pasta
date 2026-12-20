@@ -26,6 +26,8 @@
 pub mod fs;
 pub mod io;
 
+pub use self::io::reader::PackedIndex;
+
 use crate::csi::binning_index::{self, index::reference_sequence::index::LinearIndex};
 
 const DEPTH: u8 = 5;
