@@ -36,6 +36,20 @@ impl Check {
         Ok(())
     }
 
+    // ML:B:C or absent. Count all elements and combine the per-record
+    // lengths and sums in file order. Distinguish an empty array from None.
+    fn byte_array(&mut self, value: Option<(usize, u64)>) {
+        self.records += 1;
+        self.digest = self.digest.wrapping_mul(Self::FACTOR);
+        if let Some((len, sum)) = value {
+            self.accepted += len as u64;
+            self.digest = self
+                .digest
+                .wrapping_add((len as u64).wrapping_mul(Self::FACTOR))
+                .wrapping_add(sum + 1);
+        }
+    }
+
     fn alignment(&mut self, flags: u16, mapq: u8) {
         self.records += 1;
         self.accepted += u64::from(flags & 4 == 0 && mapq >= 30);
@@ -153,6 +167,24 @@ fn noodles<R: BufRead>(src: R, mode: &str) -> Result<Check> {
         return Ok(check);
     }
     let mut record = noodles_bam::Record::default();
+    if mode == "noodles-array" {
+        use noodles_sam::alignment::record::data::field::{Value, value::Array};
+        while reader.read_record(&mut record)? != 0 {
+            let value = match record.data().get(b"ML").transpose()? {
+                Some(Value::Array(Array::UInt8(values))) => {
+                    let mut sum = 0u64;
+                    for v in values.iter() {
+                        sum += u64::from(v?);
+                    }
+                    Some((values.len(), sum))
+                }
+                None => None,
+                _ => return Err("expected ML:B:C".into()),
+            };
+            check.byte_array(value);
+        }
+        return Ok(check);
+    }
     if mode == "noodles-first" {
         if reader.read_record(&mut record)? == 0 {
             return Err("empty input for first-record timing".into());
@@ -240,7 +272,7 @@ fn query_bam<R: bgzf::io::BufRead + bgzf::io::Seek>(
 }
 
 #[cfg(feature = "scans")]
-fn decode_fold(path: &str, threads: usize) -> Result<Check> {
+fn decode_fold(path: &str, threads: usize, shared: bool) -> Result<Check> {
     let io = NonZeroUsize::new(threads / 2).ok_or("decode-fold needs at least two workers")?;
     let workers = NonZeroUsize::new(threads - io.get()).unwrap();
     let mut reader = bam::io::Reader::from(bgzf::io::MultithreadedReader::with_worker_count(
@@ -249,18 +281,55 @@ fn decode_fold(path: &str, threads: usize) -> Result<Check> {
     ));
     reader.read_header()?;
     let mut check = Check::default();
-    reader.fold_records(
-        workers,
-        |(part, buf): &mut (Check, sam::alignment::RecordBuf), r| {
-            r.decode_into(buf)?;
-            let decoded = std::hint::black_box(&*buf);
-            part.alignment(
-                decoded.flags().bits(),
-                decoded.mapping_quality().map_or(255, u8::from),
-            );
-            Ok(())
+    let decode = |(part, buf): &mut (Check, sam::alignment::RecordBuf), r: &bam::RecordRef<'_>| {
+        r.decode_into(buf)?;
+        let decoded = std::hint::black_box(&*buf);
+        part.alignment(
+            decoded.flags().bits(),
+            decoded.mapping_quality().map_or(255, u8::from),
+        );
+        Ok(())
+    };
+    let merge = |(part, _)| check.append(part);
+    if shared {
+        reader.fold_records_shared(workers, decode, merge)?;
+    } else {
+        reader.fold_records(workers, decode, merge)?;
+    }
+    Ok(check)
+}
+
+#[cfg(feature = "scans")]
+fn indexed_bam(path: &str, mode: &str, n: NonZeroUsize, index_path: &str) -> Result<Check> {
+    let index = bam::bai::fs::read(index_path)?;
+    let source = || File::open(path).map(|file| BufReader::with_capacity(64 * 1024, file));
+    let mut check = Check::default();
+    bam::io::fold_indexed_chunks(
+        source,
+        &index,
+        n,
+        |reader| {
+            let mut part = Check::default();
+            if mode == "index-core" {
+                reader.for_each_core(|r| {
+                    part.alignment(r.flags().bits(), r.mapping_quality().map_or(255, u8::from));
+                    Ok::<_, io::Error>(())
+                })?;
+            } else {
+                let mut buf = sam::alignment::RecordBuf::default();
+                reader.for_each_record(|r| {
+                    r.decode_into(&mut buf)?;
+                    let decoded = std::hint::black_box(&buf);
+                    part.alignment(
+                        decoded.flags().bits(),
+                        decoded.mapping_quality().map_or(255, u8::from),
+                    );
+                    Ok::<_, io::Error>(())
+                })?;
+            }
+            Ok(part)
         },
-        |(part, _)| check.append(part),
+        |part| check.append(part),
     )?;
     Ok(check)
 }
@@ -286,6 +355,13 @@ fn pasta_bam<R: BufRead>(src: R, mode: &str) -> Result<Check> {
                 } else {
                     check.alignment(flags, mapq);
                 }
+                Ok::<_, io::Error>(())
+            })?;
+        }
+        #[cfg(feature = "scans")]
+        "core" => {
+            reader.for_each_core(|r| {
+                check.alignment(r.flags().bits(), r.mapping_quality().map_or(255, u8::from));
                 Ok::<_, io::Error>(())
             })?;
         }
@@ -324,6 +400,44 @@ fn pasta_bam<R: BufRead>(src: R, mode: &str) -> Result<Check> {
                 );
             }
         }
+        #[cfg(feature = "scans")]
+        "array" => {
+            use sam::alignment::record::data::field::value::array::Subtype;
+            reader.for_each_record(|r| {
+                let value = match r.data().get_raw_array(b"ML").transpose()? {
+                    Some((Subtype::UInt8, bytes)) => {
+                        Some((bytes.len(), bytes.iter().map(|&v| u64::from(v)).sum()))
+                    }
+                    None => None,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "expected ML:B:C",
+                        ));
+                    }
+                };
+                check.byte_array(value);
+                Ok::<_, io::Error>(())
+            })?;
+        }
+        "array-iter" => {
+            use sam::alignment::record::data::field::{Value, value::Array};
+            let mut record = bam::Record::default();
+            while reader.read_record(&mut record)? != 0 {
+                let value = match record.data().get(b"ML").transpose()? {
+                    Some(Value::Array(Array::UInt8(values))) => {
+                        let mut sum = 0u64;
+                        for v in values.iter() {
+                            sum += u64::from(v?);
+                        }
+                        Some((values.len(), sum))
+                    }
+                    None => None,
+                    _ => return Err("expected ML:B:C".into()),
+                };
+                check.byte_array(value);
+            }
+        }
         "reuse" => {
             let mut record = bam::Record::default();
             while reader.read_record(&mut record)? != 0 {
@@ -342,7 +456,7 @@ fn pasta_cram(
     path: &str,
     mode: &str,
     workers: Option<NonZeroUsize>,
-    reference: Option<&str>,
+    auxiliary: Option<&str>,
 ) -> Result<Check> {
     use cram::io::reader::Fields;
     #[cfg(feature = "scans")]
@@ -352,11 +466,20 @@ fn pasta_cram(
     } else {
         Fields::FLAGS | Fields::MAPPING_QUALITY
     };
-    let mut reader = cram::io::Reader::new(open(path)?);
+    let selective = matches!(mode, "cram-scan-select" | "cram-scan-index");
+    if selective && workers.is_none() {
+        return Err("selective scans require workers".into());
+    }
+    let src = if selective {
+        BufReader::with_capacity(8 * 1024, File::open(path)?)
+    } else {
+        open(path)?
+    };
+    let mut reader = cram::io::Reader::new(src);
     let mut check = Check::default();
     if fields.contains(Fields::SEQUENCE) {
         let fai = fasta::io::indexed_reader::Builder::default()
-            .build_from_path(reference.ok_or("full decode requires a reference")?)?;
+            .build_from_path(auxiliary.ok_or("full decode requires a reference")?)?;
         reader.set_reference_sequence_repository(fasta::Repository::new(
             fasta::repository::adapters::IndexedReader::new(fai),
         ));
@@ -373,7 +496,22 @@ fn pasta_cram(
             Ok::<_, io::Error>(())
         };
         if let Some(n) = workers {
-            reader.fold_records(&header, n, fold, |part| check.append(part))?;
+            let merge = |part| check.append(part);
+            match mode {
+                "cram-scan-select" => reader.fold_selected_records(&header, n, fold, merge)?,
+                "cram-scan-index" => {
+                    let idx = cram::crai::fs::read(auxiliary.ok_or("provide a CRAI")?)?;
+                    reader.fold_indexed_selected_records(
+                        &header,
+                        &idx,
+                        n,
+                        || File::open(path).map(|file| BufReader::with_capacity(8 * 1024, file)),
+                        fold,
+                        merge,
+                    )?;
+                }
+                _ => reader.fold_records(&header, n, fold, merge)?,
+            }
         } else {
             reader.for_each_record(&header, |r| fold(&mut check, r))?;
         }
@@ -565,14 +703,20 @@ fn main() -> Result<()> {
     let workers = NonZeroUsize::new(threads);
     let check = match mode.as_str() {
         #[cfg(feature = "scans")]
-        "decode-fold" => decode_fold(&path, threads)?,
+        "index-core" | "index-decode" => indexed_bam(
+            &path,
+            &mode,
+            workers.ok_or("indexed scans require workers")?,
+            &args.next().ok_or("provide a BAI")?,
+        )?,
+        #[cfg(feature = "scans")]
+        "decode-fold" | "decode-shared" => decode_fold(&path, threads, mode == "decode-shared")?,
         #[cfg(feature = "scans")]
         "gt-fold" => genotype_fold(&path, threads)?,
         "synced-sites" => synced_sites(&path, threads)?,
         "sites" | "sites-full" | "ac" | "gt" | "gt-verify" => variants(&path, &mode, threads)?,
-        "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" => {
-            pasta_cram(&path, &mode, workers, args.next().as_deref())?
-        }
+        "cram-full" | "cram-owned" | "cram-scan" | "cram-scan-full" | "cram-scan-select"
+        | "cram-scan-index" => pasta_cram(&path, &mode, workers, args.next().as_deref())?,
         #[cfg(feature = "scans")]
         "regions-fold" => {
             let index = bam::bai::fs::read(args.next().ok_or("provide a BAI")?)?;
@@ -697,13 +841,15 @@ fn main() -> Result<()> {
             ),
             "first",
         )?,
-        "noodles" | "noodles-decode" | "noodles-first" | "noodles-iter" => match workers {
-            Some(n) => noodles(
-                noodles_bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
-                &mode,
-            )?,
-            None => noodles(noodles_bgzf::io::Reader::new(open(&path)?), &mode)?,
-        },
+        "noodles" | "noodles-decode" | "noodles-first" | "noodles-iter" | "noodles-array" => {
+            match workers {
+                Some(n) => noodles(
+                    noodles_bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
+                    &mode,
+                )?,
+                None => noodles(noodles_bgzf::io::Reader::new(open(&path)?), &mode)?,
+            }
+        }
         op => match workers {
             Some(n) => pasta_bam(
                 bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),

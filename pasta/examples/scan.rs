@@ -9,7 +9,7 @@ use std::{
 };
 
 use pasta::{
-    bam,
+    bam, bgzf,
     cram::{self, io::reader::Fields},
     sam::alignment::Record as _,
     variant::{self, GetError, Unpack},
@@ -23,15 +23,24 @@ fn main() -> Result<()> {
     let mode = args.next().ok_or(MODES)?;
     let path = args.next().ok_or("expected a file path")?;
 
-    let mut workers = || -> Result<NonZeroUsize> {
-        Ok(args
-            .next()
+    let count_arg = args.next();
+    let workers = || -> Result<NonZeroUsize> {
+        Ok(count_arg
+            .as_deref()
             .ok_or("expected the number of decoding workers")?
             .parse()?)
     };
 
     let count = match mode.as_str() {
-        "bam" => mapped_bam(&path)?,
+        "bam" => {
+            let src = BufReader::with_capacity(256 * 1024, File::open(&path)?);
+            if count_arg.is_some() {
+                let bgzf = bgzf::io::MultithreadedReader::try_with_worker_count(workers()?, src)?;
+                mapped_bam(bam::io::Reader::from(bgzf))?
+            } else {
+                mapped_bam(bam::io::Reader::new(src))?
+            }
+        }
         "cram" => mapped_cram(&path, None)?,
         "cram-fold" => mapped_cram(&path, Some(workers()?))?,
         "sites" => biallelic_sites(&path)?,
@@ -47,11 +56,12 @@ fn main() -> Result<()> {
 
 // Both alignment scans count mapped reads with MAPQ >= 30. Like samtools
 // view -F 4 -q 30, they treat missing MAPQ as its encoded value (255).
-fn mapped_bam(path: &str) -> io::Result<u64> {
-    let mut reader = bam::io::Reader::new(BufReader::new(File::open(path)?));
+fn mapped_bam(mut reader: bam::io::Reader<impl io::BufRead>) -> io::Result<u64> {
     reader.read_header()?;
     let mut n = 0;
-    reader.for_each_record(|r| {
+    // Long reads often span several BGZF blocks. A core scan reads the
+    // 32 fixed bytes and consumes the rest without assembling the record.
+    reader.for_each_core(|r| {
         if !r.flags().is_unmapped() && r.mapping_quality().map_or(255, u8::from) >= 30 {
             n += 1;
         }

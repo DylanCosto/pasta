@@ -1,4 +1,5 @@
 /* Reproduce the ordered reductions in src/main.rs via HTSlib. */
+#include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -39,13 +40,37 @@ static inline void alignment(const bam1_t *row, struct check *out) {
     out->digest = out->digest * UINT64_C(0x100000001b3) + (flag << 8) + mapq;
 }
 
-static int alignments(htsFile *fp, int first, struct check *out) {
+/* The bytes after the subtype and count are contiguous for a B:C tag. */
+static int byte_array(const bam1_t *row, struct check *out) {
+    out->rows++;
+    out->digest *= UINT64_C(0x100000001b3);
+    const uint8_t *tag = bam_aux_get(row, "ML");
+    if (!tag) return errno == ENOENT;
+    const size_t remaining = (size_t)(row->data + row->l_data - tag);
+    if (remaining < 6 || tag[0] != 'B' || tag[1] != 'C') return 0;
+    const uint64_t len = bam_auxB_len(tag);
+    if (len > remaining - 6) return 0;
+    uint64_t sum = 0;
+    for (size_t i = 0; i < len; i++) sum += tag[i + 6];
+    out->accepted += len;
+    out->digest += len * UINT64_C(0x100000001b3) + sum + 1;
+    return 1;
+}
+
+static int alignments(htsFile *fp, int first, int array, struct check *out) {
     sam_hdr_t *header = sam_hdr_read(fp);
     bam1_t *row = bam_init1();
     int status = -2;
     if (header && row) {
         while ((status = sam_read1(fp, header, row)) >= 0) {
-            alignment(row, out);
+            if (array) {
+                if (!byte_array(row, out)) {
+                    status = -2;
+                    break;
+                }
+            } else {
+                alignment(row, out);
+            }
             if (first) break;
         }
     }
@@ -115,6 +140,7 @@ static int sites(htsFile *fp, struct check *out) {
 int main(int argc, char **argv) {
     if (argc < 4) return 1;
     const char *op = argv[1];
+    const int array = !strcmp(op, "array");
     const int variants = !strcmp(op, "sites");
     const int first = !strcmp(op, "first") || !strcmp(op, "first-deferred");
     const int subset = !strcmp(op, "cram-scan");
@@ -125,8 +151,8 @@ int main(int argc, char **argv) {
     if (n < 0 || (regions ? argc < 6 : argc != 4 + full)) return 1;
     if (!strcmp(op, "inflate") || !strcmp(op, "dump"))
         return inflate_blocks(argv[2], n, !strcmp(op, "dump"));
-    if (!variants && !first && !subset && !full && !regions
-            && strcmp(op, "reuse") && strcmp(op, "scan"))
+    if (!array && !variants && !first && !subset && !full && !regions
+            && strcmp(op, "reuse") && strcmp(op, "scan") && strcmp(op, "core"))
         return 1;
     htsFile *fp = hts_open(argv[2], "r");
     if (!fp) return 2;
@@ -136,7 +162,7 @@ int main(int argc, char **argv) {
         ok = hts_set_opt(fp, CRAM_OPT_REQUIRED_FIELDS, SAM_FLAG | SAM_MAPQ) == 0;
     if (ok && full) ok = hts_set_fai_filename(fp, argv[4]) == 0;
     if (ok && regions) ok = indexed(fp, argv[2], argv[4], argc - 5, argv + 5, &out);
-    else if (ok) ok = variants ? sites(fp, &out) : alignments(fp, first, &out);
+    else if (ok) ok = variants ? sites(fp, &out) : alignments(fp, first, array, &out);
     if (hts_close(fp) != 0 || !ok) return 3;
     printf("%" PRIu64 " %" PRIu64 " %016" PRIx64 "\n", out.rows, out.accepted, out.digest);
     return 0;

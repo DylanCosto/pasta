@@ -17,7 +17,8 @@ def fixtures(d, cli):
     with (d / "t.sam").open("w") as sam:
         print(f"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:t\tLN:{len(ref)}", file=sam)
         for i in range(2048):
-            print(f"r{i}\t0\tt\t{4*i+1}\t{i%60}\t80M\t*\t0\t0\t{ref[:80]}\t{'I'*80}", file=sam)
+            print(f"r{i}\t0\tt\t{4*i+1}\t{i%60}\t80M\t*\t0\t0\t{ref[:80]}\t{'I'*80}"
+                  f"\tXX:B:i,3,7\tML:B:C,0,1,{i % 256}", file=sam)
     with (d / "t.vcf").open("w") as vcf:
         print('##fileformat=VCFv4.3\n##contig=<ID=t,length=40000>\n'
               '##FILTER=<ID=Low,Description="Low quality">\n'
@@ -35,6 +36,7 @@ def fixtures(d, cli):
         ("ntools", "view -b -o t.bam t.sam"),
         ("ntools", "index t.bam"),
         ("ntools", "view -C -T t.fa -o t.cram t.sam"),
+        ("ntools", "index t.cram"),
         ("vtools", "view --no-version -Ob -o t.bcf t.vcf"),
         ("vtools", "view --no-version -Oz -o t.vcf.gz t.vcf"),
     ]:
@@ -45,10 +47,14 @@ def smoke(d, cli, bench, hts_read=None, hts_gt=None):
     fixtures(d, cli)
     probe = bench / "pasta-io-bench"
     expected = sum(i % 60 >= 30 for i in range(2048))
-    for op, src in [("scan", "t.bam"), ("cram-scan", "t.cram")]:
+    for op, src in [("scan", "t.bam"), ("core", "t.bam"), ("cram-scan", "t.cram")]:
         records, accepted, _ = subprocess.check_output([probe, op, src], cwd=d).split()
         if (int(records), int(accepted)) != (2048, expected):
             raise RuntimeError(f"unexpected counts in {src}")
+    for op in ("array", "array-iter", "noodles-array"):
+        records, elements, _ = subprocess.check_output([probe, op, "t.bam", "2"], cwd=d).split()
+        if (int(records), int(elements)) != (2048, 3 * 2048):
+            raise RuntimeError(f"unexpected array counts in {op}")
     # t:1-70 includes 18 records, t:60-100 includes 25. Count the first
     # region twice, preserving every overlap in request order.
     for op in ("regions", "regions-default", "regions-scan", "regions-fold", "noodles-regions"):
@@ -68,13 +74,15 @@ def smoke(d, cli, bench, hts_read=None, hts_gt=None):
             args.extend(["--hts-gt", hts_gt])
         if src == "t.bcf":
             args.extend(["--bam", "t.bam", "--bai", "t.bam.bai", "--regions", "t:1-70", "t:60-100",
-                         "--cram", "t.cram", "--reference", "t.fa", "--pipe"])
+                         "--cram", "t.cram", "--crai", "t.cram.crai",
+                         "--reference", "t.fa", "--pipe"])
         subprocess.run(args, check=True, cwd=d)
-    subprocess.run(
-        [sys.executable, HERE / "write.py", "--bench", bench, "--csv", "write.csv",
-         "--rounds", "0", "t.bam"],
-        cwd=d, check=True,
-    )
+    for workers in ("0", "2"):
+        subprocess.run(
+            [sys.executable, HERE / "write.py", "--bench", bench, "--csv", f"write-{workers}.csv",
+             "--workers", workers, "--rounds", "0", "t.bam"],
+            cwd=d, check=True,
+        )
 
 
 if __name__ == "__main__":

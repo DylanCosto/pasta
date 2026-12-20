@@ -28,6 +28,8 @@ def summarize(rows, name):
     cases = {}
     for row in rows:
         case = row["case"] if "case" in row else f"write-{row['level']}"
+        if "case" not in row and row.get("workers", "0") != "0":
+            case += f"-{row['workers']}"
         method = row["method"]
         samples = cases.setdefault(case, {}).setdefault(method, {})
         i = int(row["round"])

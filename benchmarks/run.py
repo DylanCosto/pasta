@@ -30,9 +30,10 @@ def arguments():
     p.add_argument("--evict", action="store_true", help="advise eviction of the input before runs")
     p.add_argument("--pipe", action="store_true", help="also stream the alignment inputs on stdin")
     p.add_argument("--bam", type=Path)
-    p.add_argument("--bai", type=Path, help="also run indexed library queries with --regions")
+    p.add_argument("--bai", type=Path, help="run partitioned BAM scans and optional --regions queries")
     p.add_argument("--regions", nargs="+", help="regions in an indexed BAM")
     p.add_argument("--cram", type=Path)
+    p.add_argument("--crai", type=Path, help="also run selective scans using independent CRAM streams")
     p.add_argument("--reference", type=Path, help="indexed FASTA for full CRAM decode")
     p.add_argument("--variants", type=Path, help="a VCF or BCF")
     p.add_argument("--gt", action="store_true", help="all records have GT")
@@ -58,8 +59,10 @@ def arguments():
         p.error("this system lacks posix_fadvise")
     if (a.hts or a.pipe or (a.regions and not a.bai) or a.filter) and not a.cli:
         p.error("CLI comparisons require --cli")
-    if a.bai and not a.regions:
-        p.error("--bai needs --regions")
+    if a.bai and not a.bam:
+        p.error("--bai needs --bam")
+    if a.crai and not a.cram:
+        p.error("--crai needs --cram")
     if a.regions and not a.bam:
         p.error("regions need an indexed --bam")
     if (a.gt or a.filter) and not a.variants:
@@ -83,6 +86,8 @@ def cases(suite, a):
         if not enabled(name):
             return
         args = [path, str(n), *extra]
+        # The index is an argument only for the new whole-file scan.
+        simple_args = args[:2] if op in ("index-core", "index-decode", "cram-scan-index") else args
         if op == "inflate":
             subprocess.run([a.bench / probe, "verify-inflate", *args], check=True)
         if op in {"gt", "gt-fold", "ac"} and not verified_gt:
@@ -90,23 +95,28 @@ def cases(suite, a):
             verified_gt = True
         commands = {"pasta": [a.bench / probe, op, *args]}
         if a.before:
-            fallback = {"scan": "reuse", "cram-scan": "cram-owned",
+            fallback = {"scan": "reuse", "core": "reuse", "array": "array-iter",
+                        "cram-scan": "cram-owned", "cram-scan-select": "cram-owned",
+                        "cram-scan-index": "cram-owned", "index-core": "reuse",
+                        "index-decode": "decode",
                         "cram-scan-full": "cram-full", "regions-fold": "regions",
                         "regions-scan": "regions", "gt-fold": "gt",
-                        "decode-fold": "decode", "decode-selected": "decode",
+                        "decode-fold": "decode", "decode-shared": "decode",
+                        "decode-selected": "decode",
                         "first-deferred": "first"}
             old = fallback.get(op, op) if a.legacy else op
-            commands["before"] = [a.before / probe, old, *args]
+            before_args = simple_args if a.legacy else args
+            commands["before"] = [a.before / probe, old, *before_args]
         if a.hts_gt and op in {"gt", "gt-fold", "ac"}:
             commands["htslib"] = [a.hts_gt, path, "ac" if op == "ac" else "gt", str(n)]
         if a.hts_read and op in {
-            "inflate", "scan", "reuse", "first", "first-deferred",
+            "inflate", "scan", "core", "array", "reuse", "first", "first-deferred",
             "cram-scan", "cram-scan-full", "sites",
             "regions", "regions-scan", "regions-fold",
         }:
             commands["htslib"] = [a.hts_read, op, *args]
         for other in compare:
-            commands[other] = [a.bench / probe, other, *args]
+            commands[other] = [a.bench / probe, other, *simple_args]
         suite.case(f"{name}-{n}", commands, path)
 
     def cli(name, tool, path, n, options, pipe=False):
@@ -126,6 +136,11 @@ def cases(suite, a):
     for n in a.workers:
         if a.cram:
             api("cram-flags", a.cram, n, "cram-scan", compare=["cram-owned"])
+            if n:
+                api("cram-select", a.cram, n, "cram-scan-select", compare=["cram-scan"])
+                if a.crai:
+                    api("cram-indexed", a.cram, n, "cram-scan-index", a.crai,
+                        compare=["cram-scan", "cram-scan-select"])
             if a.reference:
                 api("cram-full", a.cram, n, "cram-scan-full", a.reference, compare=["cram-full"])
         if a.bam:
@@ -136,12 +151,19 @@ def cases(suite, a):
                     compare=["first", "noodles-first"])
             api("bam-read", a.bam, n, "reuse", compare=["noodles"])
             api("bam-scan", a.bam, n, "scan", compare=["reuse", "noodles"])
+            api("bam-core", a.bam, n, "core", compare=["scan", "noodles"])
+            api("bam-array", a.bam, n, "array", compare=["array-iter", "noodles-array"])
             api("bam-iter", a.bam, n, "iter", compare=["reuse", "noodles-iter"])
             api("bam-decode", a.bam, n, "decode", compare=["reuse", "noodles-decode"])
             api("bam-decode-selected", a.bam, n, "decode-selected", compare=["decode"])
             if n >= 2:
                 api("bam-decode-fold", a.bam, n, "decode-fold", compare=["decode"])
-            if a.bai:
+                api("bam-decode-shared", a.bam, n, "decode-shared",
+                    compare=["decode", "decode-fold"])
+            if a.bai and n:
+                api("bam-index-core", a.bam, n, "index-core", a.bai, compare=["core"])
+                api("bam-index-decode", a.bam, n, "index-decode", a.bai, compare=["decode"])
+            if a.bai and a.regions:
                 api("bam-regions", a.bam, n, "regions", a.bai, *a.regions,
                     compare=["regions-default", "noodles-regions"])
                 api("bam-regions-scan", a.bam, n, "regions-scan", a.bai, *a.regions,

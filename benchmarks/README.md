@@ -82,7 +82,14 @@ python3 benchmarks/run.py --csv benchmarks/results/sites.csv \
 python3 benchmarks/run.py --csv benchmarks/results/select.csv \
     --variants sample.vcf.gz --filter 'FMT/DP>40' --cli target/release \
     --before /path/to/baseline --legacy --gate --rounds 9 --only select
+python3 benchmarks/run.py --csv benchmarks/results/long-reads.csv \
+    --bam long-reads.bam --workers 4 16 --only bgzf bam-core bam-scan bam-array bam-decode
+python3 benchmarks/run.py --bench benchmarks/target/release --csv benchmarks/results/indexed.csv \
+    --bam long-reads.bam --bai long-reads.bam.bai --workers 4 16 --only bam-index-core bam-index-decode
+python3 benchmarks/run.py --bench benchmarks/target/release --csv benchmarks/results/selective.csv \
+    --cram long-reads.cram --crai long-reads.cram.crai --workers 4 16 --only cram-select cram-indexed
 python3 benchmarks/write.py sorted.bam --levels 5 6 7 --csv benchmarks/results/write.csv
+python3 benchmarks/write.py long-reads.bam --workers 4 --levels 1 6 --csv benchmarks/results/write-4.csv
 ```
 
 Use unique CSV paths. Set `--rounds 0` for correctness only. Build the
@@ -106,8 +113,13 @@ python3 benchmarks/smoke.py --hts-read benchmarks/target/hts_read --hts-gt bench
 | `bam-first` | Start the process, open the file, read its header and first record, then shut down. |
 | `bam-first-deferred` | The same startup test with a nonzero worker budget and eight synchronous blocks before starting any workers. Also time the eager constructor. |
 | `bam-read`, `bam-scan`, `bam-iter`, `bam-decode` | Reuse a BAM record, borrow records, return owned iterator items, or fully decode into a reusable alignment record. Both full decoders and both owned iterators pass the result to `black_box`. All reduce flags and MAPQ. |
+| `bam-core` | Read 32 fixed bytes and skip the remainder of each checked record. Compare with the borrowed-record scan and noodles using the same FLAG and MAPQ reduction. |
+| `bam-index-core`, `bam-index-decode` | With `--bai` and a positive worker count, split a whole BAM by index offsets. Compare with a streaming fixed-field scan or full decode, including index open time. |
+| `bam-array` | Sum every element of `ML:B:C`. Combine lengths and sums in input order, distinguishing absent and empty arrays. Compare the borrowed bytes with the public array iterators and, when available, HTSlib. Use input with `ML` tags to measure array access. |
 | `bam-decode-selected` | Check FLAG and MAPQ on each borrowed BAM record, fully decode only mapped records with MAPQ at least 30, and compare against decoding all records. Use valid input because skipped variable fields are not decoded. |
 | `bam-decode-fold` | Fully decode records in ordered batches. Split the worker budget between BGZF (half, rounded down) and decoding. Compare with putting the whole budget on BGZF. Long reads can favor the latter. |
+| `bam-decode-shared` | Repeat the split with idle batch workers also decompressing BGZF. Compare both splits with a full allocation to BGZF. |
+| `cram-select`, `cram-indexed` | With workers, compare FLAG and MAPQ on seekable CRAM with a full CRC scan. The selective paths skip unused external payloads and their CRCs. Add `--crai` for independent readers. |
 | `cram-flags`, `cram-full` | Request flags and MAPQ or all fields. Compare borrowed records and ordered parallel folds with owned iterators. Full decode requires an indexed FASTA. |
 | `synced-sites` | Visit coordinate-sorted rows with a single-input `SyncedReader` and compare the ordered result with `sites`. |
 | `sites` | Reduce contig, position and every allele byte. Compare the STR projection with ALL. Use well-formed inputs since the projection skips later VCF validation. |
@@ -132,6 +144,9 @@ aggregate CPU time when comparing wall times. Run
 inflates up to 64 MiB, times BGZF writing to memory including finish, then
 checks every byte with the opposite reader. Header and block layout can
 differ between implementations. Compare only levels supported by both.
+`--workers 0` selects the serial writer. Use a separate CSV for each
+positive worker count to measure the multithreaded writers, including
+worker startup and the final flush.
 
 ## Interpreting a run
 
