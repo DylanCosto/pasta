@@ -24,9 +24,27 @@ pub enum Integer {
     Gamma { offset: i32 },
 }
 
+// Most flag words, feature counts and mapping qualities use one or two
+// ITF8 bytes. Leave longer values and short reads to the generic decoder.
+#[inline]
+fn read_external(src: &mut &[u8]) -> io::Result<i32> {
+    match **src {
+        [b0 @ 0..=127, ref rest @ ..] => {
+            *src = rest;
+            Ok(i32::from(b0))
+        }
+        [b0 @ 128..=191, b1, ref rest @ ..] => {
+            *src = rest;
+            Ok(i32::from(u16::from_be_bytes([b0 & 0x3f, b1])))
+        }
+        _ => read_itf8(src),
+    }
+}
+
 impl<'de> Decode<'de> for Integer {
     type Value = i32;
 
+    #[inline]
     fn decode(
         &self,
         core_data_reader: &mut BitReader<'de>,
@@ -36,16 +54,28 @@ impl<'de> Decode<'de> for Integer {
             Self::External { block_content_id } => {
                 let src = external_data_readers
                     .get_mut(block_content_id)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("missing external block: {block_content_id}"),
-                        )
-                    })?;
+                    .ok_or_else(|| missing_external(*block_content_id))?;
 
-                read_itf8(src)
+                read_external(src)
             }
             Self::Huffman(decoder) => decoder.decode(core_data_reader),
+            _ => self.decode_core(core_data_reader),
+        }
+    }
+}
+
+#[cold]
+fn missing_external(id: block::ContentId) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("missing external block: {id}"),
+    )
+}
+
+impl Integer {
+    fn decode_core(&self, core_data_reader: &mut BitReader<'_>) -> io::Result<i32> {
+        match self {
+            Self::External { .. } | Self::Huffman(_) => unreachable!("handled in decode"),
             Self::Beta { offset, len } => decode_beta(core_data_reader, *offset, *len),
             Self::Subexp { offset, k } => decode_subexp(core_data_reader, *offset, *k),
             Self::Gamma { offset } => decode_gamma(core_data_reader, *offset),
@@ -183,6 +213,21 @@ impl Encode<'_> for Integer {
 mod tests {
     use super::*;
     use crate::cram::container::compression_header::Encoding;
+
+    #[test]
+    fn external_integers_match_stream_reads_including_truncation() {
+        for b in 0..=u8::MAX {
+            let bytes = [b, 0x81, 0xcd, 0xfd, 0x4c, 0x26];
+            for n in 0..=bytes.len() {
+                let (mut actual, mut expected) = (&bytes[..n], &bytes[..n]);
+                assert_eq!(
+                    read_external(&mut actual).map_err(|e| e.kind()),
+                    read_itf8(&mut expected).map_err(|e| e.kind())
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn test_decode() -> io::Result<()> {
