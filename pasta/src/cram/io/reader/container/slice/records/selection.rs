@@ -444,7 +444,7 @@ impl Uses {
     fn of_integer(encoding: &Encoding<Integer>) -> Self {
         match encoding.get() {
             Integer::External { block_content_id } => Self::external(*block_content_id),
-            Integer::Huffman { alphabet, .. } => Self::huffman(alphabet),
+            Integer::Huffman(decoder) => Self::huffman(decoder.alphabet()),
             Integer::Golomb { .. }
             | Integer::Beta { .. }
             | Integer::Subexp { .. }
@@ -456,7 +456,7 @@ impl Uses {
     fn of_byte(encoding: &Encoding<Byte>) -> Self {
         match encoding.get() {
             Byte::External { block_content_id } => Self::external(*block_content_id),
-            Byte::Huffman { alphabet, .. } => Self::huffman(alphabet),
+            Byte::Huffman(decoder) => Self::huffman(decoder.alphabet()),
             Byte::Beta { .. } => Self::core(),
         }
     }

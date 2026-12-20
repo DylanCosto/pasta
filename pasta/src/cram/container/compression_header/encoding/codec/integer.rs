@@ -15,32 +15,13 @@ use crate::cram::{
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Integer {
-    External {
-        block_content_id: block::ContentId,
-    },
-    Golomb {
-        offset: i32,
-        m: i32,
-    },
-    Huffman {
-        alphabet: Vec<i32>,
-        bit_lens: Vec<u32>,
-    },
-    Beta {
-        offset: i32,
-        len: u32,
-    },
-    Subexp {
-        offset: i32,
-        k: i32,
-    },
-    GolombRice {
-        offset: i32,
-        log2_m: i32,
-    },
-    Gamma {
-        offset: i32,
-    },
+    External { block_content_id: block::ContentId },
+    Golomb { offset: i32, m: i32 },
+    Huffman(CanonicalHuffmanDecoder),
+    Beta { offset: i32, len: u32 },
+    Subexp { offset: i32, k: i32 },
+    GolombRice { offset: i32, log2_m: i32 },
+    Gamma { offset: i32 },
 }
 
 impl<'de> Decode<'de> for Integer {
@@ -64,14 +45,7 @@ impl<'de> Decode<'de> for Integer {
 
                 read_itf8(src)
             }
-            Self::Huffman { alphabet, bit_lens } => {
-                if let [symbol] = alphabet[..] {
-                    Ok(symbol)
-                } else {
-                    let decoder = CanonicalHuffmanDecoder::new(alphabet, bit_lens)?;
-                    decoder.decode(core_data_reader)
-                }
-            }
+            Self::Huffman(decoder) => decoder.decode(core_data_reader),
             Self::Beta { offset, len } => decode_beta(core_data_reader, *offset, *len),
             Self::Subexp { offset, k } => decode_subexp(core_data_reader, *offset, *k),
             Self::Gamma { offset } => decode_gamma(core_data_reader, *offset),
@@ -185,8 +159,9 @@ impl Encode<'_> for Integer {
                 write_itf8(dst, value)
             }
             // A code of one symbol takes no bits, e.g., the length of a tag value of a fixed size.
-            Self::Huffman { alphabet, bit_lens } if bit_lens[..] == [0] => {
-                if alphabet[..] == [value] {
+            Self::Huffman(decoder) if decoder.bit_lens() == [0] => {
+                let alphabet = decoder.alphabet();
+                if alphabet == [value] {
                     Ok(())
                 } else {
                     Err(io::Error::new(
@@ -239,10 +214,7 @@ mod tests {
         )?;
         t(
             None,
-            &Encoding::new(Integer::Huffman {
-                alphabet: vec![0x4e],
-                bit_lens: vec![0],
-            }),
+            &Encoding::new(Integer::Huffman(CanonicalHuffmanDecoder::constant(0x4e))),
             0x4e,
         )?;
         t(None, &Encoding::new(Integer::Beta { offset: 1, len: 3 }), 3)?;
@@ -348,19 +320,14 @@ mod tests {
 
         t(
             &[0x01],
-            Integer::Huffman {
-                alphabet: Vec::new(),
-                bit_lens: Vec::new(),
-            },
+            Integer::Huffman(CanonicalHuffmanDecoder::new(Vec::new(), Vec::new()).unwrap()),
             io::ErrorKind::InvalidData,
         );
-        t(
-            &[0x01],
-            Integer::Huffman {
-                alphabet: vec![1, 2],
-                bit_lens: vec![1, 40],
-            },
-            io::ErrorKind::InvalidData,
+        assert_eq!(
+            CanonicalHuffmanDecoder::new(vec![1, 2], vec![1, 40])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
         );
 
         t(
@@ -450,10 +417,7 @@ mod tests {
             &[0x0d],
         )?;
 
-        let constant = Encoding::new(Integer::Huffman {
-            alphabet: vec![4],
-            bit_lens: vec![0],
-        });
+        let constant = Encoding::new(Integer::Huffman(CanonicalHuffmanDecoder::constant(4)));
         t(&constant, 4, &[], &[])?;
         assert!(matches!(
             t(&constant, 2, &[], &[]),

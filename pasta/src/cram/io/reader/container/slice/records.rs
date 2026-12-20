@@ -835,9 +835,9 @@ impl<'ch> TagDecoder<'ch> {
                 len_encoding,
                 value_encoding,
             } => {
-                if let (Integer::Huffman { alphabet, .. }, Byte::External { block_content_id }) =
+                if let (Integer::Huffman(decoder), Byte::External { block_content_id }) =
                     (len_encoding.get(), value_encoding.get())
-                    && let [len] = alphabet[..]
+                    && let &[len] = decoder.alphabet()
                     && let Ok(len) = usize::try_from(len)
                     && let Some(reader) = readers.index_of(block_content_id)
                 {
