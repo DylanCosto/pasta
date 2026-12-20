@@ -23,7 +23,7 @@ pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
 
     let bounds = &mut fields.bounds;
 
-    let ends = [
+    let mut ends = [
         &mut bounds.name_end,
         &mut bounds.flags_end,
         &mut bounds.reference_sequence_name_end,
@@ -35,9 +35,25 @@ pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
         &mut bounds.template_length_end,
     ];
 
+    // Parse consecutive complete fields from one buffer. Stop before
+    // a newline or split field so the streaming reader handles all
+    // short lines and refills in the same way.
+    let src = reader.fill_buf()?;
     let mut len = 0;
-
-    for end in ends {
+    let mut found = 0;
+    for (end, offset) in ends.iter_mut().zip(memchr::memchr2_iter(b'\t', b'\n', src)) {
+        if src[offset] != b'\t' {
+            break;
+        }
+        buf.extend_from_slice(&src[len..offset]);
+        **end = buf.len();
+        len = offset + 1;
+        found += 1;
+    }
+    if len != 0 {
+        reader.consume(len);
+    }
+    for end in ends.into_iter().skip(found) {
         len += read_required_field::<_, true>(reader, buf)?;
         *end = buf.len();
     }
@@ -130,6 +146,33 @@ where
 mod tests {
     use super::*;
     use crate::sam::record::fields::Bounds;
+
+    #[test]
+    fn prefix_fields_stop_at_record_boundaries_across_refills() -> io::Result<()> {
+        use std::io::BufReader;
+        let fields = b"query\t16\tref\t347\t29\t1S3M\t=\t88\t-3\tACGT\tIIII\tNM:i:0\r\n";
+        let mut record = Record::default();
+        let mut whole = Record::default();
+        assert_eq!(read_record(&mut &fields[..], &mut whole)?, fields.len());
+        assert_eq!(
+            whole.fields().buf,
+            b"query16ref347291S3M=88-3ACGTIIIINM:i:0"
+        );
+        for stop in memchr::memchr_iter(b'\t', fields).take(10) {
+            let mut data = fields[..stop].to_vec();
+            data.push(b'\n');
+            data.extend(fields);
+            for n in 1..=data.len() {
+                let mut src = BufReader::with_capacity(n, &data[..]);
+                let error = read_record(&mut src, &mut record).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(read_record(&mut src, &mut record)?, fields.len());
+                assert_eq!(record, whole);
+                assert_eq!(read_record(&mut src, &mut record)?, 0);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_read_record() -> io::Result<()> {
