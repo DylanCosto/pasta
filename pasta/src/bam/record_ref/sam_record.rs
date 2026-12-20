@@ -259,11 +259,8 @@ fn write_data(dst: &mut Vec<u8>, mut src: &[u8]) -> Option<()> {
                 let len = memchr::memchr(0, rest)?;
                 let s = &rest[..len];
 
-                // Written as a range test so that the check over long strings (e.g., `MM`)
-                // vectorizes.
                 let valid = if ty == b'Z' {
-                    s.iter()
-                        .fold(true, |valid, &c| valid & (b' '..=b'~').contains(&c))
+                    crate::sam::alignment::record::data::field::value::is_valid_string(s)
                 } else {
                     s.len() % 2 == 0 && s.iter().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'))
                 };

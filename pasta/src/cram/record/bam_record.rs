@@ -444,7 +444,7 @@ fn write_bam_value(dst: &mut Vec<u8>, value: &Value<'_>) -> Option<()> {
 
 fn write_string(dst: &mut Vec<u8>, s: &[u8]) -> Option<()> {
     // § 1.5 "The alignment section: optional fields" (2024-11-06): "`[ !-~]*`".
-    if !s.iter().all(|b| matches!(b, b' '..=b'~')) {
+    if !crate::sam::alignment::record::data::field::value::is_valid_string(s) {
         return None;
     }
 

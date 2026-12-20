@@ -1,10 +1,12 @@
 use std::io::{self, Write};
 
+use crate::sam::alignment::record::data::field::value::is_valid_string;
+
 pub(super) fn write_string<W>(writer: &mut W, buf: &[u8]) -> io::Result<()>
 where
     W: Write,
 {
-    if is_valid(buf) {
+    if is_valid_string(buf) {
         writer.write_all(buf)
     } else {
         Err(io::Error::new(
@@ -12,13 +14,6 @@ where
             "invalid string",
         ))
     }
-}
-
-// § 1.5 "The alignment section: optional fields" (2023-05-24): "`[ !-~]*`".
-fn is_valid(buf: &[u8]) -> bool {
-    // A reduction lets the compiler check long fields (e.g., MM) in parallel.
-    buf.iter()
-        .fold(true, |valid, &b| valid & (b' '..=b'~').contains(&b))
 }
 
 #[cfg(test)]
@@ -43,12 +38,12 @@ mod tests {
     }
 
     #[test]
-    fn test_is_valid() {
-        assert!(is_valid(b""));
-        assert!(is_valid(b"ndls"));
-        assert!(is_valid(b" "));
+    fn test_is_valid_string() {
+        assert!(is_valid_string(b""));
+        assert!(is_valid_string(b"ndls"));
+        assert!(is_valid_string(b" "));
 
-        assert!(!is_valid(b"\t"));
-        assert!(!is_valid("🍜".as_bytes()));
+        assert!(!is_valid_string(b"\t"));
+        assert!(!is_valid_string("🍜".as_bytes()));
     }
 }
