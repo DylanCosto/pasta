@@ -21,24 +21,60 @@ use crate::cram::container::{CompressionHeader, Header};
 pub(super) struct RecordCount(usize);
 
 impl RecordCount {
-    pub(super) fn add(&mut self, count: usize, expected: usize, last: bool) -> io::Result<()> {
+    pub(super) fn add(&mut self, count: usize, expected: usize) -> io::Result<()> {
         // Container and slice counts on disk are nonnegative i32 values.
         // An overflowing sum always exceeds the expected count.
         self.0 = self.0.saturating_add(count);
-        if self.0 > expected || (last && self.0 != expected) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "CRAM container declares {expected} records but slices contain {}",
-                    self.0
-                ),
-            ));
-        }
-        if last {
-            self.0 = 0;
+        if self.0 > expected {
+            return Err(self.mismatch(expected));
         }
         Ok(())
     }
+
+    pub(super) fn finish(&mut self, expected: usize) -> io::Result<()> {
+        if self.0 != expected {
+            return Err(self.mismatch(expected));
+        }
+        self.0 = 0;
+        Ok(())
+    }
+
+    fn mismatch(&self, expected: usize) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "CRAM container declares {expected} records but slices contain {}",
+                self.0
+            ),
+        )
+    }
+}
+
+/// Reject excess records before decoding them. Check for missing records
+/// only on exhaustion, so an early stop or a callback error takes precedence.
+fn checked_slices<'a>(
+    expected: usize,
+    mut slices: impl Iterator<Item = io::Result<Slice<'a>>>,
+) -> impl Iterator<Item = io::Result<Slice<'a>>> {
+    let mut count = Some(RecordCount::default());
+    std::iter::from_fn(move || {
+        let Some(item) = slices.next() else {
+            return count.take()?.finish(expected).err().map(Err);
+        };
+        let Some(total) = &mut count else {
+            return Some(item);
+        };
+        let result = item.and_then(|slice| {
+            total.add(slice.header().record_count(), expected)?;
+            Ok(slice)
+        });
+        if result.is_err() {
+            // A bad slice prevents a meaningful total. Keep reporting
+            // individual slice errors to callers that keep iterating.
+            count = None;
+        }
+        Some(result)
+    })
 }
 
 /// A CRAM container.
@@ -117,20 +153,11 @@ impl Container {
         read_slice(&mut src)
     }
 
-    /// Returns the slices in order, checking their total record count
-    /// against the container header as they are visited.
+    /// Returns the slices in order. If the container declares more records
+    /// than the slices contain, the iterator ends with an error.
     pub fn slices(&self) -> impl Iterator<Item = io::Result<Slice<'_>>> + '_ {
-        let len = self.slice_count();
-        let mut records = RecordCount::default();
-        (0..len).map(move |i| {
-            let slice = self.slice(i)?;
-            records.add(
-                slice.header().record_count(),
-                self.header.record_count(),
-                i + 1 == len,
-            )?;
-            Ok(slice)
-        })
+        let slices = (0..self.slice_count()).map(|i| self.slice(i));
+        checked_slices(self.header.record_count(), slices)
     }
 }
 
@@ -180,12 +207,14 @@ mod tests {
     #[test]
     fn record_count_accumulates_slices_and_resets_between_containers() -> io::Result<()> {
         let mut count = RecordCount::default();
-        count.add(1, 3, false)?;
-        count.add(2, 3, true)?;
-        count.add(1, 1, true)?;
-        count.add(1, 3, false)?;
+        count.add(1, 3)?;
+        count.add(2, 3)?;
+        count.finish(3)?;
+        count.add(1, 1)?;
+        count.finish(1)?;
+        count.add(1, 3)?;
         assert_eq!(
-            count.add(1, 3, true).unwrap_err().kind(),
+            count.finish(3).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         Ok(())

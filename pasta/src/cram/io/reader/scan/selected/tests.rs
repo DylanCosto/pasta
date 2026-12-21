@@ -106,7 +106,12 @@ fn whole_file_readers_reject_inconsistent_record_counts() -> io::Result<()> {
 
     // Re-encode the header including its CRC. Keep the compressed body,
     // the single CRAI offset and the EOF marker intact.
-    for (declared, omit_landmark) in [(0, false), (2, false), (1, true)] {
+    for (declared, omit_landmark) in [
+        (0, false),
+        (2, false),
+        (1, true),
+        (i32::MAX as usize, false),
+    ] {
         let mut h = container.header().clone();
         h.record_count = declared;
         if omit_landmark {
@@ -129,12 +134,44 @@ fn whole_file_readers_reject_inconsistent_record_counts() -> io::Result<()> {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         let mut reader = Reader::new(&input[..]);
         let header = reader.read_header()?;
+        let mut buffered = crate::cram::io::BufReader::new(reader);
+        let err = buffered
+            .read_record_buf(&header, &mut RecordBuf::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let mut reader = Reader::new(&input[..]);
+        let header = reader.read_header()?;
         let mut records = reader.multithreaded_records(&header, NonZeroUsize::new(2).unwrap());
         assert_eq!(
             records.next().unwrap().unwrap_err().kind(),
             ErrorKind::InvalidData
         );
         assert!(records.next().is_none());
+
+        if declared == 2 {
+            // Stopping on the first record does not request the end of
+            // the container. Preserve the callback's own error as well.
+            let mut reader = Reader::new(&input[..]);
+            let header = reader.read_header()?;
+            reader.for_each_record_while(&header, |_| Ok::<_, io::Error>(false))?;
+            let mut reader = Reader::new(&input[..]);
+            let header = reader.read_header()?;
+            reader.for_each_slice_while(&header, |_| Ok::<_, io::Error>(false))?;
+            for checked in [false, true] {
+                let mut reader = Reader::new(Cursor::new(&input));
+                let header = reader.read_header()?;
+                reader.set_required_fields(Fields::FLAGS);
+                let fold = |_: &mut (), _: &Record<'_>| Err(io::Error::other("stopped"));
+                let merge = |()| -> io::Result<()> { panic!("failed batch merged") };
+                let workers = NonZeroUsize::MIN;
+                let result = if checked {
+                    reader.fold_records(&header, workers, fold, merge)
+                } else {
+                    reader.fold_selected_records(&header, workers, fold, merge)
+                };
+                assert_eq!(result.unwrap_err().to_string(), "stopped");
+            }
+        }
     }
     Ok(())
 }

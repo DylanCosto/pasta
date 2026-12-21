@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    RecordCount,
     block::{read_block_header, validate_content_type},
+    checked_slices,
     header::read_header,
     read_compression_header, read_slice,
     slice::{Slice, records::Selection},
@@ -21,6 +21,7 @@ use crate::cram::{
 };
 
 pub(in crate::cram::io::reader) struct Selected {
+    record_count: usize,
     compression: CompressionHeader,
     selection: Selection,
     src: Vec<u8>,
@@ -34,6 +35,7 @@ impl Batch for Selected {
         f: impl FnMut(&crate::cram::Record<'_>) -> io::Result<bool>,
     ) -> io::Result<Vec<u8>> {
         let Self {
+            record_count,
             compression,
             selection,
             src,
@@ -42,7 +44,12 @@ impl Batch for Selected {
         let it = slices
             .into_iter()
             .map(|(h, range)| Ok(Slice::from_parts(h, &src[range])));
-        decoder.visit_slices(&compression, &selection, it, f)?;
+        decoder.visit_slices(
+            &compression,
+            &selection,
+            checked_slices(record_count, it),
+            f,
+        )?;
         Ok(src)
     }
 }
@@ -68,7 +75,6 @@ impl Selected {
         let selection = decoder.selection(&compression);
         src.clear();
         let mut slices = Vec::new();
-        let mut records = RecordCount::default();
         for (i, &start) in header.landmarks.iter().enumerate() {
             let end = header.landmarks.get(i + 1).copied().unwrap_or(size);
             if end > size || end <= start {
@@ -84,11 +90,6 @@ impl Selected {
                 |_| true,
             )?;
             let mut h = read_slice(&mut &src[offset..])?.into_header();
-            records.add(
-                h.record_count(),
-                header.record_count(),
-                i + 1 == header.landmarks.len(),
-            )?;
             src.truncate(offset);
             let embedded = h
                 .embedded_reference_bases_block_content_id()
@@ -121,6 +122,7 @@ impl Selected {
             slices.push((h, offset..src.len()));
         }
         Ok(Some(Self {
+            record_count: header.record_count(),
             compression,
             selection,
             src,

@@ -385,10 +385,12 @@ impl<'c> Slice<'c> {
             &Selection::all(),
         )?;
 
-        let mut records: Vec<Record<'c>> = vec![Record::default(); self.header.record_count()];
-
-        for record in &mut records {
-            reader.read_record(record)?;
+        let count = self.header.record_count();
+        let mut records = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let mut record = Record::default();
+            reader.read_record(&mut record)?;
+            records.push(record);
         }
 
         Ok(records)

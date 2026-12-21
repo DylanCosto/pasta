@@ -170,7 +170,10 @@ where
 
             match result.and_then(|slice| {
                 self.count
-                    .add(slice.records.len(), slice.container_records, slice.last)?;
+                    .add(slice.records.len(), slice.container_records)?;
+                if slice.last {
+                    self.count.finish(slice.container_records)?;
+                }
                 Ok(slice.records)
             }) {
                 Ok(records) => self.records = records.into_iter(),
