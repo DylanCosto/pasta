@@ -507,8 +507,10 @@ fn spawn<W: Write + Send + 'static>(
     };
     let started = threads::start(threads, |count| {
         let threads = count.get();
-        let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(threads * 4);
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<Done>(threads * 4);
+        // Bound allocations made before we know how many workers can start.
+        let capacity = threads.saturating_mul(4).min(8192);
+        let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(capacity);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<Done>(capacity);
         let workers = threads::spawn_all(threads, |_| {
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
@@ -544,12 +546,12 @@ fn spawn<W: Write + Send + 'static>(
                 }
             }
         })?;
-        Ok((threads, workers, job_tx, done_rx))
+        Ok((capacity, workers, job_tx, done_rx))
     });
-    let Ok((threads, workers, job_tx, done_rx)) = started else {
+    let Ok((capacity, workers, job_tx, done_rx)) = started else {
         return single(inner);
     };
-    let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(threads * 8);
+    let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(capacity * 2);
     let (size_tx, size_rx) = crossbeam_channel::unbounded::<(u64, u64)>();
     // The first compression or write error, or a panic of a compression job, ends the writer
     // thread. That closes the sizes channel, so the main thread stops waiting for sizes and joins
@@ -784,7 +786,7 @@ pub(super) mod tests {
 
     #[test]
     fn round_trip_and_addresses() {
-        for threads in [0, 3] {
+        for threads in [0, 3, usize::MAX] {
             let mut w = BlockWriter::new(Vec::new(), CompressionLevel::default(), threads);
             let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
             w.write_all(&data).unwrap();

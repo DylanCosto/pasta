@@ -35,6 +35,12 @@ use crate::{
 /// Bytes of input per batch.
 pub(crate) const BATCH_BYTES: usize = 1 << 20;
 
+// Both queues must accommodate the full in-flight window. Bound the
+// initial allocation even when the worker request cannot be satisfied.
+pub(crate) fn batch_capacity(workers: usize) -> usize {
+    workers.saturating_mul(2).min(8192)
+}
+
 enum Input {
     /// Whole lines, each ending with `\n` except perhaps the last of the file.
     Vcf(Vec<u8>),
@@ -318,8 +324,9 @@ fn stream_to(
     // Fewer workers when the system cannot start `threads`.
     let n = NonZero::new(threads).unwrap_or(NonZero::<usize>::MIN);
     let started = threads::start(n, |count| {
-        let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(count.get() * 2);
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<Reply>(count.get() * 2);
+        let capacity = batch_capacity(count.get());
+        let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(capacity);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<Reply>(capacity);
         let mut failed = false;
         let workers = threads::spawn_all(count.get(), |_| {
             let job_rx = job_rx.clone();
@@ -348,7 +355,7 @@ fn stream_to(
     let Ok((workers, job_tx, done_rx, failed)) = started else {
         return Ok(Streamed::NoThreads);
     };
-    let threads = workers.len();
+    let capacity = batch_capacity(workers.len());
     let result = if failed {
         Ok(Streamed::NoThreads)
     } else {
@@ -357,7 +364,7 @@ fn stream_to(
             test: filter.take(),
         };
         drive(
-            reader, writer, formats, &job_tx, &done_rx, threads, selection,
+            reader, writer, formats, &job_tx, &done_rx, capacity, selection,
         )
         .map(|()| Streamed::Done)
     };
@@ -378,7 +385,7 @@ fn drive(
     formats: Formats,
     job_tx: &Sender<Job>,
     done_rx: &Receiver<Reply>,
-    threads: usize,
+    capacity: usize,
     selection: Selection,
 ) -> Result<(), ViewError> {
     let snapshot = Arc::new(reader.header().clone());
@@ -390,7 +397,7 @@ fn drive(
     // and the error is reported after them, as a serial run does.
     let mut read_failed = false;
     loop {
-        while !eof && batches.len() < threads * 2 {
+        while !eof && batches.len() < capacity {
             let Buffers {
                 input: mut buf,
                 data,
@@ -991,6 +998,12 @@ mod tests {
             messages: Vec::new(),
             stop: None,
         }
+    }
+
+    #[test]
+    fn queue_sizes_are_bounded_before_worker_startup() {
+        assert_eq!(batch_capacity(4), 8);
+        assert_eq!(batch_capacity(usize::MAX), 8192);
     }
 
     #[test]

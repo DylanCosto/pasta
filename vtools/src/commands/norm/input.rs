@@ -23,7 +23,7 @@ use pasta::{
 };
 
 use crate::{
-    pipeline::{BATCH_BYTES, LastLineCr, next_line},
+    pipeline::{BATCH_BYTES, LastLineCr, batch_capacity, next_line},
     workers::{self, ReportPanic},
 };
 
@@ -151,7 +151,7 @@ impl ParallelVcf {
         }
         let last_line_cr = LastLineCr::of(reader.reader_mut().compression());
         let (workers, job_tx, done_rx) = threads::start(n, |count| {
-            let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(count.get() * 2);
+            let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(batch_capacity(count.get()));
             let (done_tx, done_rx) = crossbeam_channel::unbounded::<Reply>();
             let workers = threads::spawn_all(count.get(), |_| {
                 let (jobs, done) = (job_rx.clone(), done_tx.clone());
@@ -160,7 +160,7 @@ impl ParallelVcf {
             Ok((workers, job_tx, done_rx))
         })
         .ok()?;
-        let threads = workers.len();
+        let max_in_flight = batch_capacity(workers.len());
         Some(Self {
             jobs: Some(job_tx),
             done: done_rx,
@@ -171,7 +171,7 @@ impl ParallelVcf {
             next_seq: 0,
             next_take: 0,
             in_flight: 0,
-            max_in_flight: threads * 2,
+            max_in_flight,
             pending: BTreeMap::new(),
             ready: VecDeque::new(),
             serial: None,

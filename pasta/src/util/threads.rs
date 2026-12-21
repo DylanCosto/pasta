@@ -157,6 +157,16 @@ pub fn start<T>(
     }
 }
 
+// The requested count can exceed even the address space for the handles.
+// Report a shortfall before starting any threads so start can retry safely.
+fn worker_slots<T>(count: usize) -> Result<Vec<T>, Shortfall> {
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(count)
+        .map_err(|e| Shortfall::new(0, io::Error::other(e)))?;
+    Ok(slots)
+}
+
 /// Spawns `count` threads, the `i`th running `make(i)`.
 ///
 /// # Errors
@@ -171,7 +181,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let mut handles = Vec::with_capacity(count);
+    let mut handles = worker_slots(count)?;
     for i in 0..count {
         match thread::Builder::new().spawn(make(i)) {
             Ok(handle) => handles.push(handle),
@@ -229,7 +239,7 @@ pub fn start_idle_scoped<'scope, T: Send + 'scope>(
     n: NonZero<usize>,
 ) -> io::Result<Vec<ScopedIdle<'scope, T>>> {
     start(n, |count| {
-        let mut idle: Vec<ScopedIdle<'scope, T>> = Vec::with_capacity(count.get());
+        let mut idle: Vec<ScopedIdle<'scope, T>> = worker_slots(count.get())?;
         for started in 0..count.get() {
             let (job, jobs) = crossbeam_channel::bounded::<ScopedJob<'scope, T>>(1);
             match thread::Builder::new().spawn_scoped(scope, move || jobs.recv().ok().map(|f| f()))
@@ -512,6 +522,21 @@ mod tests {
         assert!(e.to_string().starts_with("Failed to create threads"), "{e}");
         // 8 threads, then one.
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn impossible_counts_follow_the_normal_startup_policy() -> io::Result<()> {
+        let Err(error) = spawn_all(usize::MAX, |_| || ()) else {
+            panic!("an impossible handle allocation succeeded");
+        };
+        assert_eq!(error.started(), 0);
+        let pool = crate::bgzf::io::WorkerPool::new(NonZero::<usize>::MAX)?;
+        assert_eq!(pool.worker_count().get(), 1);
+        thread::scope(|scope| {
+            let idle = start_idle_scoped::<()>(scope, NonZero::<usize>::MAX)?;
+            assert_eq!(idle.len(), 1);
+            Ok(())
+        })
     }
 
     #[test]
