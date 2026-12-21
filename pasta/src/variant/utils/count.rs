@@ -74,7 +74,7 @@ fn count_bytes_avx2(data: &[u8]) -> (u8, [i32; 2]) {
     let mut reference = zero;
     let mut alternate = zero;
     for block in blocks {
-        // SAFETY: alternate block is exactly one unaligned 32-byte load.
+        // SAFETY: as_chunks gives 32 readable bytes and loadu accepts unaligned input.
         let b = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
         max = _mm256_max_epu8(max, b);
         // Sum eight masked bytes per lane. Accumulate the original
@@ -84,14 +84,13 @@ fn count_bytes_avx2(data: &[u8]) -> (u8, [i32; 2]) {
         reference = _mm256_add_epi64(reference, _mm256_sad_epu8(zero, refs));
         alternate = _mm256_add_epi64(alternate, _mm256_sad_epu8(zero, alts));
     }
-    // SAFETY: the integer arrays and __m256i are 32 bytes and all
-    // bit patterns are valid for both. Lane order is immaterial.
     let sum = |v| {
+        // SAFETY: both types occupy 32 bytes and accept every bit pattern.
         unsafe { std::mem::transmute::<__m256i, [u64; 4]>(v) }
             .into_iter()
             .sum::<u64>()
     };
-    // SAFETY: as above, reducing the bytes of an integer vector.
+    // SAFETY: __m256i and [u8; 32] occupy 32 bytes and accept every bit pattern.
     let largest = unsafe { std::mem::transmute::<__m256i, [u8; 32]>(max) };
     let (high, [ref_tail, alt_tail]) = count_bytes(tail);
     (
