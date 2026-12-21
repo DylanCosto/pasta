@@ -170,7 +170,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   including at EOF. A complete last record can still omit its newline.
 - Worker startup can retry with one worker when the requested handle
   allocation is too large. Variant-processing queues limit their initial
-  allocations before workers start.
+  allocations before workers start. `ntools` uses one worker for requests
+  above both 1024 and the available CPU count to avoid oversized queues.
 - CRAM readers consume and verify the complete EOF marker. A zero-length
   data container cannot end a scan. Large buffers grow with the input.
 - CRAM slice readers reject a block count of zero and limit the initial

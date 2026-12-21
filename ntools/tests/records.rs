@@ -217,6 +217,19 @@ fn view_borrowed_bam_keeps_the_order_flags_and_missing_mapq() {
 }
 
 #[test]
+fn oversized_thread_request_keeps_sam_and_bam_output_readable() {
+    let huge = usize::MAX.to_string();
+    let record = b"r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\n";
+    let to_sam = ["view", "--no-PG", "-@", &huge, "-"];
+    assert_eq!(ntools(&to_sam, record).stdout, record);
+    let bam = ntools(&["view", "--no-PG", "-@", &huge, "-u", "-"], record);
+    assert_eq!(ntools(&to_sam, &bam.stdout).stdout, record);
+
+    let compressed = ntools(&["bgzip", "-c", "-@", &i64::MAX.to_string()], record);
+    assert_eq!(ntools(&to_sam, &compressed.stdout).stdout, record);
+}
+
+#[test]
 fn view_keeps_both_outputs_ordered_when_sharing_bgzf_workers() -> std::io::Result<()> {
     use std::{fs::File, io::Read};
 

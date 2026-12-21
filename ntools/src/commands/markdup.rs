@@ -181,7 +181,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 

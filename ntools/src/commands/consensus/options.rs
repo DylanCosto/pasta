@@ -519,7 +519,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Parsed> {
             "ref-qual" => o.ref_qual = atoi(v),
             "threads" => {
                 let n: i64 = v.trim().parse().context("Invalid threads value.")?;
-                o.threads = usize::try_from(n).unwrap_or(0);
+                o.threads = getopt::worker_count(usize::try_from(n).unwrap_or(0));
             }
             _ => unreachable!("every option key is handled"),
         }

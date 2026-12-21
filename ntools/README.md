@@ -84,6 +84,10 @@ samtools mostly uses its threads for, ntools also formats SAM text, decodes CRAM
 (region queries a slice per task, so even one region uses every thread), encodes them, sorts,
 and fixes mates in parallel.
 
+An `-@` request greater than both 1024 and the available CPU count falls
+back to one worker before any command sizes its queues. Negative counts
+continue to mean zero additional workers.
+
 When reading BAM or BGZF-compressed SAM, `view` shares the active BGZF
 worker pool with BAM and compressed SAM outputs. This includes
 the output for rejected records (`-U`). Each stream has its own I/O thread,

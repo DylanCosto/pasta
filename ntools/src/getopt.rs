@@ -146,9 +146,36 @@ where
     }
 }
 
+/// Parses `-@`, treating a negative count as zero.
+pub fn threads(s: &str) -> Result<usize, String> {
+    negative_as_0(s).map(worker_count)
+}
+
+/// Some commands size queues or partition records before they start workers.
+/// Guard these allocations even when the underlying pool can retry. Allow
+/// the same 1024 workers as vtools, or more on machines with more CPUs.
+pub fn worker_count(requested: usize) -> usize {
+    if requested > 1024 && requested > std::thread::available_parallelism().map_or(1, usize::from) {
+        1
+    } else {
+        requested
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_worker_counts_fall_back_for_oversized_requests() {
+        assert_eq!(threads("-1"), Ok(0));
+        assert_eq!(threads("0"), Ok(0));
+        assert_eq!(threads("1024"), Ok(1024));
+        assert!(threads("invalid").is_err());
+        let huge = usize::MAX.to_string();
+        assert_eq!(threads(&huge), Ok(1));
+        assert_eq!(negative_as_0::<usize>(&huge), Ok(usize::MAX));
+    }
 
     const SHORT: &[ShortOption<'static>] = &[('a', "a", false), ('f', "format", true)];
     const LONG: &[LongOption<'static>] = &[
