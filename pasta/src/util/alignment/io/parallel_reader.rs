@@ -521,6 +521,52 @@ mod tests {
     }
 
     #[test]
+    fn detects_and_replays_short_initial_bgzf_blocks() -> io::Result<()> {
+        let header = sam::Header::default();
+        let mut bam = bam::io::Writer::from(Vec::new());
+        bam.write_header(&header)?;
+        bam.write_record(&header, &bam::Record::default())?;
+        let sam = b"r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\n";
+        for (format, bytes) in [
+            (Format::Bam, bam.get_ref().as_slice()),
+            (Format::Sam, &sam[..]),
+        ] {
+            for split in 1..=4 {
+                let mut writer = bgzf::io::Writer::new(Vec::new());
+                writer.write_all(&bytes[..split])?;
+                writer.flush()?;
+                writer.write_all(&bytes[split..])?;
+                let data = writer.finish()?;
+                let mut serial = Builder::default().build_from_reader(&data[..])?;
+                let h = serial.read_header()?;
+                assert_eq!(serial.records(&h).collect::<io::Result<Vec<_>>>()?.len(), 1);
+                for workers in [1, 4] {
+                    let mut reader = Builder::default().build_parallel_from_reader(
+                        Pieces(Cursor::new(data.clone())),
+                        NonZeroUsize::new(workers).unwrap(),
+                    )?;
+                    assert_eq!(reader.format(), format);
+                    let h = reader.read_header()?;
+                    let mut n = 0;
+                    reader.fold_flags(
+                        &h,
+                        |part: &mut usize, _, _| {
+                            *part += 1;
+                            Ok(())
+                        },
+                        |part| {
+                            n += part;
+                            Ok::<_, io::Error>(())
+                        },
+                    )?;
+                    assert_eq!(n, 1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn damaged_bgzf_does_not_fall_back_to_gzip() -> io::Result<()> {
         let mut writer = bgzf::io::Writer::new(Vec::new());
         writer.write_all(b"r0\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tNDLS\n")?;

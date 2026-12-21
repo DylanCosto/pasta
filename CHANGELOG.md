@@ -160,6 +160,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- Format detection handles SAM and BAM streams with fewer than four
+  decoded bytes in the first BGZF block, including input from pipes.
 - SAM readers and `ntools view -c` reject records cut off before QUAL,
   including at EOF. A complete last record can still omit its newline.
 - Worker startup can retry with one worker when the requested handle

@@ -231,7 +231,13 @@ pub(crate) fn detect_format(
     if matches!(compression_method, Some(CompressionMethod::Bgzf)) {
         let mut decoder = MultiGzDecoder::new(src);
         let mut buf = [0; BAM_MAGIC_NUMBER.len()];
-        decoder.read_exact(&mut buf)?;
+        // A complete, empty gzip stream is an empty SAM input. A partial
+        // magic number still has to be completed by another member.
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            return Ok(Format::Sam);
+        }
+        decoder.read_exact(&mut buf[n..])?;
 
         if buf == BAM_MAGIC_NUMBER {
             return Ok(Format::Bam);
@@ -263,6 +269,9 @@ mod tests {
 
         t(b"@HD\tVN:1.6\n", Format::Sam, None);
         t(b"", Format::Sam, None);
+
+        let empty = bgzf::io::Writer::new(Vec::new()).finish()?;
+        t(&empty, Format::Sam, Some(CompressionMethod::Bgzf));
 
         let mut writer = bgzf::io::Writer::new(Vec::new());
         writer.write_all(b"@HD\tVN:1.6\n")?;

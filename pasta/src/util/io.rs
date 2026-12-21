@@ -77,11 +77,17 @@ const GZIP_MAGIC_NUMBER: [u8; 2] = [0x1f, 0x8b];
 /// How much of a gzip stream that is not BGZF to read: enough to decompress its first bytes.
 const GZIP_PREFIX_LEN: usize = 1 << 16;
 
-/// Reads the start of a stream for format detection: the whole first BGZF block, the start of
-/// other gzip data, or a few bytes of anything else, stopping early at the end of the stream.
+/// Reads the start of a stream for format detection. For BGZF this includes
+/// the first block and any additional blocks needed for four decoded bytes.
+/// For other gzip input it reads up to 64 KiB, and less for plain input.
 ///
-/// A pipe can return fewer bytes per read than detection needs (say, a BGZF header without its
-/// compressed data), so this reads until it has enough.
+/// The result contains all compressed bytes consumed, including empty
+/// blocks, so a nonseekable input can be replayed with [`Rewound`].
+///
+/// # Errors
+///
+/// Returns an error on a failed read, an invalid continuation block, or
+/// if empty BGZF blocks push the detection prefix past 1 MiB.
 pub fn read_detection_prefix<R>(reader: &mut R) -> io::Result<Vec<u8>>
 where
     R: Read,
@@ -90,11 +96,45 @@ where
     fill(reader, &mut buf, BGZF_HEADER_SIZE)?;
 
     if buf.starts_with(&GZIP_MAGIC_NUMBER) {
-        let len = bgzf_block_size(&buf).unwrap_or(GZIP_PREFIX_LEN);
-        fill(reader, &mut buf, len)?;
+        if let Some(len) = bgzf_block_size(&buf) {
+            fill(reader, &mut buf, len)?;
+            // ISIZE is only a hint for taking the slow path. Leave the
+            // usual single-frame probe and its validation to the caller.
+            if buf.len() == len
+                && let Some(size) = buf.last_chunk::<4>()
+                && u32::from_le_bytes(*size) < 4
+            {
+                extend_bgzf_prefix(reader, &mut buf)?;
+            }
+        } else {
+            fill(reader, &mut buf, GZIP_PREFIX_LEN)?;
+        }
     }
 
     Ok(buf)
+}
+
+fn extend_bgzf_prefix(reader: &mut impl Read, prefix: &mut Vec<u8>) -> io::Result<()> {
+    use crate::bgzf::io::reader::frame::{inflate_frame_into, read_frame_into};
+
+    // A flush can split the BAM magic across blocks. Check the actual
+    // decoded lengths, and bound replay storage for runs of empty blocks.
+    let mut decoded = Vec::new();
+    inflate_frame_into(prefix, &mut decoded)?;
+    let mut available = decoded.len();
+    let mut next = Vec::new();
+    while available < 4 && read_frame_into(reader, &mut next)?.is_some() {
+        if prefix.len() + next.len() > 1 << 20 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many empty BGZF blocks during format detection",
+            ));
+        }
+        inflate_frame_into(&next, &mut decoded)?;
+        available += decoded.len();
+        prefix.extend_from_slice(&next);
+    }
+    Ok(())
 }
 
 /// Returns the size of the BGZF block whose header starts `src`, if it is one.
@@ -259,6 +299,43 @@ mod tests {
         assert_eq!(read_detection_prefix(&mut Trickle(b"CRAM", 1))?, b"CRAM");
         assert!(read_detection_prefix(&mut Trickle(b"", 1))?.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn detection_replays_empty_blocks_and_split_magic_on_a_pipe() -> io::Result<()> {
+        use std::io::Write;
+
+        let empty = crate::bgzf::io::Writer::new(Vec::new()).finish()?;
+        let mut bytes = empty.clone();
+        for &b in b"BAM\x01" {
+            let mut writer = crate::bgzf::io::Writer::new(Vec::new());
+            writer.write_all(&[b])?;
+            bytes.extend(writer.finish()?);
+        }
+        let mut pipe = Trickle(&bytes, 1);
+        let prefix = read_detection_prefix(&mut pipe)?;
+        assert_eq!(pipe.0, empty);
+        let mut replay = Vec::new();
+        Rewound::new(prefix, pipe).read_to_end(&mut replay)?;
+        assert_eq!(replay, bytes);
+
+        let mut cut = &bytes[..empty.len() + 3];
+        assert_eq!(
+            read_detection_prefix(&mut cut).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn detection_limits_empty_block_replay() -> io::Result<()> {
+        let empty = crate::bgzf::io::Writer::new(Vec::new()).finish()?;
+        let data = empty.repeat((1 << 20) / empty.len() + 2);
+        let mut src = data.as_slice();
+        let err = read_detection_prefix(&mut src).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!src.is_empty());
         Ok(())
     }
 

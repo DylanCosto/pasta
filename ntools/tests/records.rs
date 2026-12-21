@@ -379,6 +379,25 @@ fn view_parallel_sam_input_keeps_alternative_names_counts_and_order() -> std::io
 }
 
 #[test]
+fn view_detects_a_bam_header_split_across_bgzf_blocks_on_stdin() -> std::io::Result<()> {
+    use pasta::{bam, bgzf, sam};
+    let header = sam::Header::default();
+    let mut bam = bam::io::Writer::from(Vec::new());
+    bam.write_header(&header)?;
+    bam.write_record(&header, &bam::Record::default())?;
+    let data = bam.into_inner();
+    let mut compressed = bgzf::io::Writer::new(Vec::new());
+    compressed.write_all(&data[..2])?;
+    compressed.flush()?;
+    compressed.write_all(&data[2..])?;
+    assert_eq!(
+        ntools(&["view", "-@", "4", "-c", "-"], &compressed.finish()?).stdout,
+        b"1\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn count_rejects_a_short_final_sam_record() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("cut.sam");
