@@ -186,10 +186,12 @@ frame to complete a pair. The parallel alignment reader and `ntools`
 BAM input also use this option. On 64-bit Arm the decoder keeps its
 existing batch strategy.
 
-For a sequential scan, allow up to eight outstanding frames per worker
-plus two for the caller and input thread. A frame holds up to 64 KiB of
-compressed bytes and 64 KiB of decoded bytes. The reader can also
-reserve room for idle record workers helping with decompression.
+For a sequential scan, budget eight outstanding frames per worker
+plus two for the caller and input thread. With one to four workers,
+buffered pairs can add up to eight more frames so the caller and input
+thread can help decompress. A frame holds up to 64 KiB of compressed
+bytes and 64 KiB of decoded bytes. The reader can also reserve room for
+idle record workers helping with decompression.
 Short reads and indexed seeks retain their smaller initial windows.
 
 Set the number of BGZF workers separately from the number of

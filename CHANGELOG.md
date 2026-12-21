@@ -85,7 +85,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - Multithreaded BGZF readers use ordered reply slots directly. Sequential
   scalar reads allow eight outstanding frames per worker, up from four.
   The parallel alignment reader, the `bam` scan example and `ntools`
-  BAM input enable buffered pairs. The initial reads, post-seek window
+  BAM input enable buffered pairs. Paired reads with one to four workers
+  allow up to eight extra frames. The initial reads, post-seek window
   and 64-bit Arm decoder retain their previous limits.
 - `ntools view -c` uses a packed BAI for supported region counts. For
   repeated queries the CLI can retain up to 128 decoded BGZF blocks

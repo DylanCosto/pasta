@@ -72,13 +72,14 @@ const INITIAL_BLOCKS: usize = 8;
 // input thread are also inflating. Queries keep the smaller seek window.
 const STREAM_BLOCKS_PER_WORKER: usize = 8;
 const SEEK_BLOCKS_PER_WORKER: usize = 4;
+const MIN_JOBS_PER_PARTICIPANT: usize = 3;
 
 /// Decoder batch size. On 64-bit Arm, zflate's batch decoder decodes two
 /// blocks at a time on one thread, overlapping their work. Elsewhere the
 /// decoder processes one at a time, even when a job carries two frames.
 const MAX_BATCH: usize = if cfg!(target_arch = "aarch64") { 8 } else { 1 };
 
-// Bound the number of frames, including when every buffer holds a pair.
+// Bound the number of outstanding jobs, including when every buffer holds a pair.
 fn buffer_count(workers: usize, max_batch: usize, grouped: bool, after_seek: bool) -> usize {
     let per_worker = if after_seek {
         SEEK_BLOCKS_PER_WORKER
@@ -87,7 +88,10 @@ fn buffer_count(workers: usize, max_batch: usize, grouped: bool, after_seek: boo
     };
     let frames = workers * per_worker.max(max_batch) + NON_WORKER_COUNT;
     if grouped {
-        frames / batch::FRAMES
+        // The caller and input thread can both inflate. For small pools,
+        // halving the job count can leave them waiting on the same pair.
+        let participants = workers + NON_WORKER_COUNT;
+        (frames / batch::FRAMES).max(MIN_JOBS_PER_PARTICIPANT * participants)
     } else {
         frames
     }
@@ -1208,11 +1212,21 @@ mod tests {
     }
 
     #[test]
-    fn grouping_preserves_the_frame_budget() {
-        for n in [1, 2, 16] {
+    fn paired_window_keeps_small_pools_busy() {
+        for (workers, jobs) in [(1, 9), (2, 12), (3, 15), (4, 18)] {
+            assert_eq!(buffer_count(workers, 1, true, false), jobs);
+        }
+    }
+
+    #[test]
+    fn frame_budget_is_bounded() {
+        for n in 1..=64 {
             let single = buffer_count(n, 1, false, false);
             let paired = buffer_count(n, 1, true, false);
-            assert_eq!(paired * batch::FRAMES, single);
+            assert!((single..=single + 8).contains(&(paired * batch::FRAMES)));
+            if n >= 5 {
+                assert_eq!(paired * batch::FRAMES, single);
+            }
             assert_eq!(single, n * 8 + NON_WORKER_COUNT);
             assert_eq!(buffer_count(n, 1, false, true), n * 4 + NON_WORKER_COUNT);
             assert_eq!(buffer_count(n, 8, false, false), single);
