@@ -35,7 +35,7 @@ use crate::{
     reference::IndexedFasta,
 };
 
-/// Arguments, parsed as samtools parses them (see [`options`]).
+// Arguments, parsed as samtools parses them (see [`options`]).
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Options and the input file, as for `samtools consensus`.

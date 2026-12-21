@@ -1,6 +1,7 @@
 pub mod block;
 pub mod compression_header;
 pub mod header;
+pub(super) mod projected;
 pub mod slice;
 
 use std::io::{self, Read};
@@ -13,6 +14,68 @@ pub use self::{
     slice::read_slice,
 };
 use crate::cram::container::{CompressionHeader, Header};
+
+/// Counts records across a whole container. A region query can visit
+/// individual slices without reading the others.
+#[derive(Default)]
+pub(super) struct RecordCount(usize);
+
+impl RecordCount {
+    pub(super) fn add(&mut self, count: usize, expected: usize) -> io::Result<()> {
+        // Container and slice counts on disk are nonnegative i32 values.
+        // An overflowing sum always exceeds the expected count.
+        self.0 = self.0.saturating_add(count);
+        if self.0 > expected {
+            return Err(self.mismatch(expected));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&mut self, expected: usize) -> io::Result<()> {
+        if self.0 != expected {
+            return Err(self.mismatch(expected));
+        }
+        self.0 = 0;
+        Ok(())
+    }
+
+    fn mismatch(&self, expected: usize) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "CRAM container declares {expected} records but slices contain {}",
+                self.0
+            ),
+        )
+    }
+}
+
+/// Reject excess records before decoding them. Check for missing records
+/// only on exhaustion, so an early stop or a callback error takes precedence.
+fn checked_slices<'a>(
+    expected: usize,
+    mut slices: impl Iterator<Item = io::Result<Slice<'a>>>,
+) -> impl Iterator<Item = io::Result<Slice<'a>>> {
+    let mut count = Some(RecordCount::default());
+    std::iter::from_fn(move || {
+        let Some(item) = slices.next() else {
+            return count.take()?.finish(expected).err().map(Err);
+        };
+        let Some(total) = &mut count else {
+            return Some(item);
+        };
+        let result = item.and_then(|slice| {
+            total.add(slice.header().record_count(), expected)?;
+            Ok(slice)
+        });
+        if result.is_err() {
+            // A bad slice prevents a meaningful total. Keep reporting
+            // individual slice errors to callers that keep iterating.
+            count = None;
+        }
+        Some(result)
+    })
+}
 
 /// A CRAM container.
 #[derive(Default)]
@@ -90,9 +153,11 @@ impl Container {
         read_slice(&mut src)
     }
 
-    /// Returns the iterator over slices.
+    /// Returns the slices in order. If the container declares more records
+    /// than the slices contain, the iterator ends with an error.
     pub fn slices(&self) -> impl Iterator<Item = io::Result<Slice<'_>>> + '_ {
-        (0..self.slice_count()).map(|i| self.slice(i))
+        let slices = (0..self.slice_count()).map(|i| self.slice(i));
+        checked_slices(self.header.record_count(), slices)
     }
 }
 
@@ -103,16 +168,73 @@ where
     match read_header(reader, &mut container.header)? {
         0 => Ok(0),
         len => {
-            container.src.resize(len, 0);
-            reader.read_exact(&mut container.src)?;
+            read_data(reader, &mut container.src, len)?;
             Ok(len)
         }
     }
 }
 
+// Large ONT reads can require large containers. Let those grow with
+// the input, while keeping the common case to a single read_exact.
+fn read_data<R: Read>(reader: &mut R, dst: &mut Vec<u8>, len: usize) -> io::Result<()> {
+    const MAX_INITIAL: usize = 8 << 20;
+    let initial = len.min(dst.capacity().max(MAX_INITIAL));
+    dst.resize(initial, 0);
+    reader.read_exact(dst)?;
+    if initial < len {
+        let remaining = len - initial;
+        if reader.take(remaining as u64).read_to_end(dst)? != remaining {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_end<R: Read>(src: &mut R) -> io::Result<()> {
+    if read_header(src, &mut Header::default())? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected the CRAM EOF container after the last indexed offset",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_count_accumulates_slices_and_resets_between_containers() -> io::Result<()> {
+        let mut count = RecordCount::default();
+        count.add(1, 3)?;
+        count.add(2, 3)?;
+        count.finish(3)?;
+        count.add(1, 1)?;
+        count.finish(1)?;
+        count.add(1, 3)?;
+        assert_eq!(
+            count.finish(3).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn large_container_grows_only_as_data_arrives() -> io::Result<()> {
+        let mut dst = Vec::new();
+        let err = read_data(&mut io::empty(), &mut dst, i32::MAX as usize).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(dst.capacity() <= 8 << 20);
+
+        let len = dst.capacity() + 123;
+        let mut src = io::repeat(37).take(len as u64 + 1);
+        read_data(&mut src, &mut dst, len)?;
+        assert_eq!(src.limit(), 1);
+        assert_eq!(dst.len(), len);
+        assert!(dst.iter().all(|&b| b == 37));
+        Ok(())
+    }
 
     #[test]
     fn test_slices_with_a_landmark_past_the_end() {

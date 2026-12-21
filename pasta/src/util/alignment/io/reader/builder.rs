@@ -1,6 +1,7 @@
 use std::{
     fs::File,
     io::{self, BufReader, Read},
+    num::NonZeroUsize,
     path::Path,
 };
 
@@ -11,7 +12,7 @@ use crate::fasta;
 use crate::sam;
 
 use super::Reader;
-use crate::util::alignment::io::{CompressionMethod, Format};
+use crate::util::alignment::io::{CompressionMethod, Format, ParallelReader};
 
 /// An alignment reader builder.
 #[derive(Default)]
@@ -123,16 +124,7 @@ impl Builder {
         let mut reader = reader;
         let prefix = read_detection_prefix(&mut reader)?;
 
-        let compression_method = match self.compression_method {
-            Some(compression_method) => compression_method,
-            None => detect_compression_method(&prefix),
-        };
-
-        let format = match self.format {
-            Some(format) => format,
-            None => detect_format(&prefix, compression_method)?,
-        };
-
+        let (format, compression_method) = self.detect(&prefix)?;
         let reader = BufReader::new(Rewound::new(prefix, reader));
 
         let inner = match (format, compression_method) {
@@ -159,6 +151,71 @@ impl Builder {
 
         Ok(Reader(inner))
     }
+
+    /// Builds a whole-file reader for ordered parallel folds.
+    /// The format and compression are detected unless explicitly set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened or
+    /// [`Self::build_parallel_from_reader`] fails.
+    pub fn build_parallel_from_path<P: AsRef<Path>>(
+        self,
+        path: P,
+        workers: NonZeroUsize,
+    ) -> io::Result<ParallelReader> {
+        self.build_parallel_from_reader(File::open(path)?, workers)
+    }
+
+    /// Builds a [`ParallelReader`] from a stream, including a pipe.
+    ///
+    /// For a whole file on Linux, [`crate::util::io::open_sequential`]
+    /// can request extra read-ahead on the new handle.
+    ///
+    /// The stream must be owned because BGZF decompression can read
+    /// ahead on a background thread. A single worker uses serial BGZF
+    /// with a separate worker for the fold. Auto-detected plain gzip is
+    /// decompressed sequentially before distributing record batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the prefix cannot be read or decoded, the format
+    /// and compression are incompatible, or BGZF workers cannot start.
+    pub fn build_parallel_from_reader<R: Read + Send + 'static>(
+        self,
+        mut reader: R,
+        workers: NonZeroUsize,
+    ) -> io::Result<ParallelReader> {
+        use crate::util::io::{Rewound, bgzf_block_size, read_detection_prefix};
+
+        let prefix = read_detection_prefix(&mut reader)?;
+        let (format, compression) = self.detect(&prefix)?;
+        let gzip = self.compression_method.is_none()
+            && compression.is_some()
+            && bgzf_block_size(&prefix).is_none();
+        ParallelReader::from_prefix(
+            Rewound::new(prefix, reader),
+            format,
+            compression,
+            gzip,
+            self.reference_sequence_repository,
+            workers,
+        )
+    }
+
+    fn detect(&self, prefix: &[u8]) -> io::Result<(Format, Option<CompressionMethod>)> {
+        let compression_method = match self.compression_method {
+            Some(compression_method) => compression_method,
+            None => detect_compression_method(prefix),
+        };
+
+        let format = match self.format {
+            Some(format) => format,
+            None => detect_format(prefix, compression_method)?,
+        };
+
+        Ok((format, compression_method))
+    }
 }
 
 /// Detects the compression method from the start of a stream (see
@@ -184,7 +241,13 @@ pub(crate) fn detect_format(
     if matches!(compression_method, Some(CompressionMethod::Bgzf)) {
         let mut decoder = MultiGzDecoder::new(src);
         let mut buf = [0; BAM_MAGIC_NUMBER.len()];
-        decoder.read_exact(&mut buf)?;
+        // A complete, empty gzip stream is an empty SAM input. A partial
+        // magic number still has to be completed by another member.
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            return Ok(Format::Sam);
+        }
+        decoder.read_exact(&mut buf[n..])?;
 
         if buf == BAM_MAGIC_NUMBER {
             return Ok(Format::Bam);
@@ -216,6 +279,9 @@ mod tests {
 
         t(b"@HD\tVN:1.6\n", Format::Sam, None);
         t(b"", Format::Sam, None);
+
+        let empty = bgzf::io::Writer::new(Vec::new()).finish()?;
+        t(&empty, Format::Sam, Some(CompressionMethod::Bgzf));
 
         let mut writer = bgzf::io::Writer::new(Vec::new());
         writer.write_all(b"@HD\tVN:1.6\n")?;

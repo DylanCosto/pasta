@@ -708,6 +708,9 @@ fn threads_give_the_serial_output_on_a_corrupt_block() {
         &["norm", "--no-version", "-m-", "-Oz"],
         &["norm", "--no-version", "-m+", "-Ob"],
         &["view", "--no-version"],
+        &["view", "--no-version", "-f", "PASS", "-i", "POS>2000"],
+        &["view", "--no-version", "-e", "QUAL<40", "-Oz"],
+        &["view", "--no-version", "-i", "FMT/PL[*:1]>5", "-Ob"],
         &["filter", "--no-version", "-i", "QUAL>40", "-Oz"],
         &["annotate", "--no-version", "-x", "INFO/PAD"],
         &["query", "-f", "%POS\\n"],
@@ -903,4 +906,86 @@ fn a_corrupt_plain_gzip_input_is_a_read_failure() {
         failures.push(format!("head on gz_bad.vcf.gz wrote {n} records"));
     }
     assert_no_failures(&failures);
+}
+
+#[test]
+fn threaded_site_queries_keep_groups_and_serial_fallback_in_order() {
+    let files = TestDir::new("site-query");
+    let dir = files.path();
+    let mut text = String::from(
+        "##fileformat=VCFv4.3\n##contig=<ID=one>\n\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n",
+    );
+    let pad = "A".repeat(2048);
+    // One position across several batches. Only a larger position or
+    // clean EOF releases those records, even when the header grows.
+    text.push_str("one\t1\t.\tC\tT\t99\tPASS\t.\tGT\t0/1\n");
+    for i in 0..1100 {
+        text.push_str(&format!(
+            "one\t2\tid{i}\t{pad}\tC,G\t.\t.\tEND=4000\tGT\t./1\r\n"
+        ));
+    }
+    fs::write(dir.join("input.vcf"), &text).unwrap();
+    assert_success(dir, &["view", "-Ob", "-o", "input.bcf", "input.vcf"]);
+    fs::write(dir.join("cut.vcf"), format!("{text}one\tX")).unwrap();
+    text.push_str("two\t3\tlast\tAT\tG\t2\tq\tEND=5\tGT\t1/1");
+    fs::write(dir.join("late.vcf"), &text).unwrap();
+    for name in ["input.vcf", "input.bcf", "cut.vcf", "late.vcf"] {
+        for format in [
+            "%CHROM:%POS:%ID:%ALT{1}\\n",
+            "%CHROM:%POS:%END:%QUAL:%FILTER\\n",
+        ] {
+            let run = |n| vtools(dir, &["query", "--threads", n, "-f", format, name]);
+            let serial = run("0");
+            let parallel = run("3");
+            assert_eq!(
+                serial.status.success(),
+                name != "cut.vcf",
+                "{name} {format}"
+            );
+            assert_eq!(serial.status, parallel.status, "{name} {format}");
+            assert_eq!(serial.stderr, parallel.stderr, "{name} {format}");
+            assert!(serial.stdout == parallel.stdout, "{name} {format}");
+            let rows = serial.stdout.iter().filter(|&&b| b == b'\n').count();
+            assert_eq!(
+                rows,
+                match name {
+                    "cut.vcf" => 1,
+                    "late.vcf" => 1102,
+                    _ => 1101,
+                },
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn equal_positions_on_different_contigs_release_one_record_before_a_late_error() {
+    let files = TestDir::new("position-contigs");
+    let dir = files.path();
+    for declared in [false, true] {
+        let mut text = String::from("##fileformat=VCFv4.3\n##contig=<ID=a>\n");
+        if declared {
+            text.push_str("##contig=<ID=b>\n");
+        }
+        text.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+        for id in ["first", "second", "third"] {
+            text.push_str(&format!("a\t2\t{id}\tA\tC\t.\t.\t.\n"));
+        }
+        text.push_str("b\t2\tfourth\tA\tC\t.\t.\t.\nb\tbroken\n");
+        fs::write(dir.join("in.vcf"), text).unwrap();
+        for args in [&["view", "-H"][..], &["query", "-f", "%ID\\n"][..]] {
+            let run = |n| vtools(dir, &[args, &["--threads", n, "in.vcf"]].concat());
+            let serial = run("0");
+            let parallel = run("3");
+            assert!(!serial.status.success());
+            assert_eq!(serial.status, parallel.status);
+            assert_eq!(serial.stderr, parallel.stderr);
+            assert_eq!(serial.stdout, parallel.stdout);
+            assert_eq!(serial.stdout.iter().filter(|&&c| c == b'\n').count(), 1);
+        }
+    }
 }

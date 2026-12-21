@@ -23,7 +23,7 @@ use pasta::{
 };
 
 use crate::{
-    pipeline::{LastLineCr, next_line, read_vcf_batch},
+    pipeline::{BATCH_BYTES, LastLineCr, batch_capacity, next_line},
     workers::{self, ReportPanic},
 };
 
@@ -112,7 +112,6 @@ pub(crate) struct ParallelVcf {
     workers: Vec<thread::JoinHandle<()>>,
     snapshot: Arc<Header>,
     last_line_cr: LastLineCr,
-    carry: Vec<u8>,
     eof: bool,
     next_seq: u64,
     next_take: u64,
@@ -152,7 +151,7 @@ impl ParallelVcf {
         }
         let last_line_cr = LastLineCr::of(reader.reader_mut().compression());
         let (workers, job_tx, done_rx) = threads::start(n, |count| {
-            let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(count.get() * 2);
+            let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(batch_capacity(count.get()));
             let (done_tx, done_rx) = crossbeam_channel::unbounded::<Reply>();
             let workers = threads::spawn_all(count.get(), |_| {
                 let (jobs, done) = (job_rx.clone(), done_tx.clone());
@@ -161,19 +160,18 @@ impl ParallelVcf {
             Ok((workers, job_tx, done_rx))
         })
         .ok()?;
-        let threads = workers.len();
+        let max_in_flight = batch_capacity(workers.len());
         Some(Self {
             jobs: Some(job_tx),
             done: done_rx,
             workers,
             snapshot: Arc::new(reader.header().clone()),
             last_line_cr,
-            carry: Vec::new(),
             eof: false,
             next_seq: 0,
             next_take: 0,
             in_flight: 0,
-            max_in_flight: threads * 2,
+            max_in_flight,
             pending: BTreeMap::new(),
             ready: VecDeque::new(),
             serial: None,
@@ -241,12 +239,9 @@ impl ParallelVcf {
         while !self.eof && self.in_flight < self.max_in_flight {
             let mut buf = self.recycled.pop().unwrap_or_default();
             buf.clear();
-            match read_vcf_batch(reader, &mut self.carry, &mut buf) {
+            match reader.reader_mut().read_vcf_batch(&mut buf, BATCH_BYTES) {
                 Ok(more) => self.eof = !more,
                 Err(_) => {
-                    // The line being read when the block failed is lost.
-                    buf.truncate(memchr::memrchr(b'\n', &buf).map_or(0, |i| i + 1));
-                    self.carry.clear();
                     self.read_error = Some(SyncedError::BcfRead);
                     self.eof = true;
                 }

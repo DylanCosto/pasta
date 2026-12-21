@@ -32,8 +32,8 @@ impl<T, F: FnMut() -> T> Drop for ReportPanic<'_, T, F> {
 #[cfg(test)]
 pub(crate) const PANIC_MARKER: &str = "vtools-test-worker-panic";
 
-/// Panics in test builds when `input` holds [`PANIC_MARKER`], so that tests can make a real
-/// worker panic; does nothing in other builds.
+/// Panics in test builds when `input` holds `PANIC_MARKER`, so that tests can make a real
+/// worker panic. Does nothing in other builds.
 #[inline(always)]
 pub(crate) fn panic_if_marked(input: &[u8]) {
     #[cfg(test)]

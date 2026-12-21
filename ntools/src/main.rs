@@ -3,7 +3,6 @@
 mod alignment;
 mod bam_blocks;
 mod bam_raw;
-mod bam_sam;
 mod base_mods;
 mod bgzf_stream;
 mod commands;
@@ -61,6 +60,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 enum Command {
     /// Convert, filter, count, and query SAM/BAM/CRAM.
     View(Box<commands::view::Args>),
@@ -242,14 +242,12 @@ const USAGES: &[Usage] = &[
 /// (see [`USAGES`]), and returns the exit status. `matches` are the parsed arguments, or `None`
 /// before parsing, when only the bare cases are checked.
 fn print_usage(
+    cli: &clap::Command,
     args: &[std::ffi::OsString],
     matches: Option<&clap::ArgMatches>,
 ) -> Option<ExitCode> {
     let name = args.get(1)?.to_str()?;
     let bare = args.len() == 2;
-
-    let mut cli = Cli::command();
-    cli.build();
     let command = cli.find_subcommand(name)?;
 
     let applies = |when| match (when, matches) {
@@ -310,17 +308,32 @@ fn allow_negative_values(cli: clap::Command) -> clap::Command {
 fn main() -> ExitCode {
     let args = expand_output_format(std::env::args_os());
 
-    if let Some(status) = print_usage(&args, None) {
+    // Build only the chosen command before inspecting its deferred
+    // arguments. Bare commands use the complete tree for usage text.
+    let mut parser = Cli::command();
+    if args.len() == 2 {
+        parser.build();
+    } else if let Some(command) = args
+        .get(1)
+        .and_then(|name| parser.find_subcommand_mut(name))
+    {
+        command.build();
+    }
+    let mut parser = allow_negative_values(parser);
+    if args.len() == 2
+        && let Some(status) = print_usage(&parser, &args, None)
+    {
         return status;
     }
 
-    let matches = allow_negative_values(Cli::command())
-        .try_get_matches_from(&args)
+    let matches = parser
+        .try_get_matches_from_mut(&args)
         .unwrap_or_else(|e| exit_with_usage_error(e));
 
-    if let Some(status) = print_usage(&args, Some(&matches)) {
+    if let Some(status) = print_usage(&parser, &args, Some(&matches)) {
         return status;
     }
+    drop(parser);
 
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| exit_with_usage_error(e));
 
@@ -482,6 +495,21 @@ mod tests {
     #[test]
     fn test_cli() {
         allow_negative_values(Cli::command()).debug_assert();
+    }
+
+    #[test]
+    fn building_flattened_options_preserves_the_command_summaries() {
+        let mut parser = Cli::command();
+        let summaries = parser
+            .get_subcommands()
+            .filter_map(|cmd| Some((cmd.get_name().to_owned(), cmd.get_about()?.to_string())))
+            .collect::<Vec<_>>();
+        assert!(summaries.iter().any(|(name, _)| name == "view"));
+        parser.build();
+        for (name, before) in summaries {
+            let cmd = parser.find_subcommand(&name).unwrap();
+            assert_eq!(cmd.get_about().unwrap().to_string(), before, "{name}");
+        }
     }
 
     #[test]

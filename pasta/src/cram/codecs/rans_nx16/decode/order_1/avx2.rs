@@ -1,21 +1,22 @@
 //! AVX2 decoding of 32-state order-1 rANS Nx16 streams.
 //!
-//! Each round decodes one symbol per state, 8 states per vector: the context offsets and table
-//! entries are gathered, the states advance together, and renormalization expands the next input
+//! Each round decodes one symbol per state, 8 states per vector. A direct
+//! table needs only one gather per vector. A sparse table also gathers
+//! the context offsets. Renormalization expands the next input
 //! words into the lanes that need them, in state order. This is the same computation as the
 //! scalar loop, so the two can hand off between rounds.
 
 use std::{
     arch::x86_64::{
-        __m256i, _mm_cvtsi32_si128, _mm256_add_epi32, _mm256_and_si256, _mm256_i32gather_epi32,
-        _mm256_loadu_si256, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_srl_epi32,
-        _mm256_srli_epi32, _mm256_storeu_si256,
+        _mm_cvtsi32_si128, _mm256_add_epi32, _mm256_and_si256, _mm256_i32gather_epi32,
+        _mm256_min_epu32, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32, _mm256_sll_epi32,
+        _mm256_slli_epi32, _mm256_srl_epi32, _mm256_srli_epi32,
     },
     io,
 };
 
 use super::{
-    super::avx2::{LANES, STATE_COUNT, VECTORS, load_states, renormalize, store_states},
+    super::avx2::{STATE_COUNT, VECTORS, load_states, renormalize, store_states},
     Tables,
 };
 
@@ -32,7 +33,7 @@ use super::{
 ///
 /// The CPU must support AVX2.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn decode(
+pub(super) unsafe fn decode<const DIRECT: bool>(
     tables: &Tables,
     bits: u32,
     states: &mut [u32; STATE_COUNT],
@@ -45,31 +46,37 @@ pub(super) unsafe fn decode(
 
     let slot_mask = _mm256_set1_epi32((1 << bits) - 1);
     let shift = _mm_cvtsi32_si128(bits as i32);
-    let sym_mask = _mm256_set1_epi32(0xff);
     let frequency_mask = _mm256_set1_epi32(0xfff);
     let one = _mm256_set1_epi32(1);
 
+    // In a direct table, the last row represents any context above
+    // the largest populated one. Clamping also covers malformed streams.
+    let limit = _mm256_set1_epi32(((tables.entries.len() >> bits) - 1) as i32);
     let offsets = tables.offsets.as_ptr().cast::<i32>();
     let entries = tables.entries.as_ptr().cast::<i32>();
 
     // SAFETY: AVX2 is available, as this function requires.
     let mut s = unsafe { load_states(states) };
 
-    let mut prev: [__m256i; VECTORS] = std::array::from_fn(|v| {
-        let syms: [u32; LANES] = std::array::from_fn(|k| u32::from(prev_syms[v * LANES + k]));
-        // SAFETY: `syms` has `LANES` values.
-        unsafe { _mm256_loadu_si256(syms.as_ptr().cast()) }
-    });
-
-    let mut syms = [0u32; STATE_COUNT];
+    // Each lane holds its last four symbols in output order. The newest
+    // symbol is the high byte and selects the context of the next round.
+    let mut words = prev_syms.map(|sym| u32::from(sym) << 24);
+    // SAFETY: AVX2 is available.
+    let mut history = unsafe { load_states(&words) };
 
     for round in 0..chunk_size {
         for v in 0..VECTORS {
-            // SAFETY: `prev` lanes are symbols (< 256 = `offsets.len()`), and every offset plus a
-            // slot (< `1 << bits`) is within `entries` (see `Tables`). Both tables are far smaller
-            // than `i32::MAX` elements.
+            let context = _mm256_srli_epi32::<24>(history[v]);
+            // SAFETY: A context fits in a byte and indexes `offsets`.
+            // Either the clamp or the stored offset gives a complete
+            // row. A slot below `1 << bits` is within that row. Both
+            // arrays have fewer than i32::MAX elements.
             let entry = unsafe {
-                let offset = _mm256_i32gather_epi32::<4>(offsets, prev[v]);
+                let offset = if DIRECT {
+                    _mm256_sll_epi32(_mm256_min_epu32(context, limit), shift)
+                } else {
+                    _mm256_i32gather_epi32::<4>(offsets, context)
+                };
                 let i = _mm256_add_epi32(offset, _mm256_and_si256(s[v], slot_mask));
                 _mm256_i32gather_epi32::<4>(entries, i)
             };
@@ -82,14 +89,18 @@ pub(super) unsafe fn decode(
             let x = _mm256_srl_epi32(s[v], shift);
             s[v] = _mm256_add_epi32(_mm256_mullo_epi32(frequency, x), offset);
 
-            prev[v] = _mm256_and_si256(entry, sym_mask);
-
-            // SAFETY: `syms` has `LANES` values from `v * LANES`.
-            unsafe { _mm256_storeu_si256(syms.as_mut_ptr().add(v * LANES).cast(), prev[v]) };
+            history[v] = _mm256_or_si256(
+                _mm256_srli_epi32::<8>(history[v]),
+                _mm256_slli_epi32::<24>(entry),
+            );
         }
 
-        for (j, &sym) in syms.iter().enumerate() {
-            dst[j * chunk_size + round] = sym as u8;
+        if round % 4 == 3 {
+            // SAFETY: AVX2 is available.
+            unsafe { store_states(&history, &mut words) };
+            for (chunk, &word) in dst.chunks_exact_mut(chunk_size).zip(&words) {
+                chunk[round - 3..=round].copy_from_slice(&word.to_le_bytes());
+            }
         }
 
         // SAFETY: AVX2 is available, as this function requires.
@@ -97,15 +108,20 @@ pub(super) unsafe fn decode(
     }
 
     // SAFETY: AVX2 is available, as this function requires.
-    unsafe { store_states(&s, states) };
-
-    for (v, &prev) in prev.iter().enumerate() {
-        // SAFETY: `syms` has `LANES` values from `v * LANES`.
-        unsafe { _mm256_storeu_si256(syms.as_mut_ptr().add(v * LANES).cast(), prev) };
+    unsafe {
+        store_states(&s, states);
+        store_states(&history, &mut words);
     }
 
-    for (prev_sym, &sym) in prev_syms.iter_mut().zip(&syms) {
-        *prev_sym = sym as u8;
+    *prev_syms = words.map(|word| (word >> 24) as u8);
+
+    // A partial group occupies the high bytes. Exclude both the input
+    // context and any earlier symbols that were already stored.
+    let tail = chunk_size % 4;
+    if tail != 0 {
+        for (chunk, &word) in dst.chunks_exact_mut(chunk_size).zip(&words) {
+            chunk[chunk_size - tail..].copy_from_slice(&word.to_le_bytes()[4 - tail..]);
+        }
     }
 
     Ok(())

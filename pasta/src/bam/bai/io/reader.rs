@@ -2,6 +2,7 @@ mod index;
 
 use std::io::{self, Read};
 
+pub use self::index::PackedIndex;
 use self::index::read_index;
 use crate::bam::bai::Index;
 

@@ -25,7 +25,7 @@ where
 fn is_valid(buf: &[u8]) -> bool {
     (1..=MAX_LENGTH).contains(&buf.len())
         && buf != MISSING
-        && buf.iter().all(|&b| b.is_ascii_graphic() && b != b'@')
+        && crate::sam::alignment::record::valid_name_bytes(buf)
 }
 
 #[cfg(test)]

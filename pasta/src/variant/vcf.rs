@@ -1,6 +1,7 @@
 //! VCF text: parsing lines into records and formatting records as lines, byte-compatible with
 //! HTSlib.
 
+mod diploid;
 pub(crate) mod format;
 mod format_fields;
 mod parse;

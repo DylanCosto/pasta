@@ -255,11 +255,7 @@ struct ReaderState {
     fname: String,
     /// Slot 0 holds the current record; slots 1..=nbuffer the records read ahead, those at
     /// one position and then one past it.
-    #[expect(
-        clippy::vec_box,
-        reason = "boxes keep records in place, for cheap rotation and identity by address"
-    )]
-    buffer: Vec<Box<Record>>,
+    buffer: RecordBuffer,
     nbuffer: usize,
     /// FILTER IDs to require, -1 for `.` (HTSlib's `filter_ids`).
     filter_ids: Option<Vec<i32>>,
@@ -269,10 +265,69 @@ struct ReaderState {
     max_unpack: Option<Unpack>,
 }
 
+/// A queue of boxes. Keep the current record and its lookahead contiguous
+/// for pairing, leaving popped records available to reuse on a refill.
+#[derive(Default)]
+struct RecordBuffer {
+    #[expect(clippy::vec_box, reason = "pairing uses a record's stable address")]
+    slots: Vec<Box<Record>>,
+    start: usize,
+}
+
+impl std::ops::Deref for RecordBuffer {
+    type Target = [Box<Record>];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.slots[self.start..]
+    }
+}
+
+impl std::ops::DerefMut for RecordBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots[self.start..]
+    }
+}
+
+impl RecordBuffer {
+    #[cold]
+    fn refill(&mut self, slot: usize) {
+        // Rotate only after consuming at least half the slots. Each
+        // retired record pays for moving at most two pointers.
+        if self.start != 0 && self.start >= self.len() {
+            self.slots.rotate_left(self.start);
+            self.start = 0;
+        }
+        while self.len() <= slot {
+            let mut rec = Box::new(Record::new());
+            rec.set_pos(-1);
+            self.slots.push(rec);
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, n: usize) {
+        // The usual one or two lookahead records fit in a few swaps.
+        // For long runs, moving the start makes a full drain linear.
+        if n <= 4 {
+            rotate_left1(&mut self[..=n]);
+        } else {
+            self.start += 1;
+        }
+    }
+}
+
 impl ReaderState {
     /// Whether the region (or the stream) has nothing left to return.
     fn is_done(&self) -> bool {
         self.query.is_none() && self.nbuffer == 0
+    }
+
+    /// Makes the first record read ahead current and frees the previous slot.
+    #[inline]
+    fn advance(&mut self) {
+        self.buffer.advance(self.nbuffer);
+        self.nbuffer -= 1;
     }
 
     /// Drops the first buffered record (HTSlib's `_reader_shift_buffer`).
@@ -280,9 +335,8 @@ impl ReaderState {
         if self.nbuffer == 0 {
             return;
         }
-        let n = self.nbuffer;
-        rotate_left1(&mut self.buffer[1..=n]);
-        self.nbuffer -= 1;
+        self.buffer.swap(0, 1);
+        self.advance();
     }
 }
 
@@ -448,8 +502,9 @@ impl SyncedReaders {
         self.apply_filters = filters.map(<[u8]>::to_vec);
     }
 
-    /// Limits how much of each VCF line is parsed (`sr->max_unpack`). Applies to records
-    /// read afterwards.
+    /// Limits how much of each VCF line is parsed (`sr->max_unpack`). Applies to
+    /// future reads, including reads into slots returned by [`Self::swap_line`].
+    /// Already buffered records retain their original contents.
     pub fn set_max_unpack(&mut self, which: Unpack) {
         self.max_unpack = which;
     }
@@ -458,11 +513,7 @@ impl SyncedReaders {
     /// [`Self::set_max_unpack`] for that reader: for a reader whose records are only paired
     /// and never written, say.
     pub fn set_reader_max_unpack(&mut self, i: usize, which: Unpack) {
-        let reader = &mut self.readers[i];
-        reader.max_unpack = Some(which);
-        for rec in &mut reader.buffer {
-            rec.set_max_unpack(which);
-        }
+        self.readers[i].max_unpack = Some(which);
     }
 
     /// Sets the number of BGZF decompression threads of each reader added afterwards
@@ -662,7 +713,7 @@ impl SyncedReaders {
             query: None,
             eof: false,
             fname: data_path.to_owned(),
-            buffer: Vec::new(),
+            buffer: RecordBuffer::default(),
             nbuffer: 0,
             filter_ids,
             samples: Vec::new(),
@@ -942,7 +993,7 @@ impl SyncedReaders {
     /// current position not yet returned, then possibly one past it.
     pub fn buffered(&self, i: usize) -> impl ExactSizeIterator<Item = &Record> + '_ {
         let r = &self.readers[i];
-        r.buffer[1..=r.nbuffer].iter().map(|b| &**b)
+        r.buffer.iter().skip(1).take(r.nbuffer).map(|b| &**b)
     }
 
     /// Returns the number of records reader `i` has read ahead (`reader->nbuffer`).
@@ -990,8 +1041,13 @@ impl SyncedReaders {
     pub fn discard_buffered(&mut self, i: usize, n: usize) {
         let r = &mut self.readers[i];
         assert!(n <= r.nbuffer, "discarding {n} of {} records", r.nbuffer);
-        let nb = r.nbuffer;
-        r.buffer[1..=nb].rotate_left(n);
+        if n == 0 {
+            return;
+        }
+        // The current record stays visible. Discard the n following
+        // records by moving only the current pointer.
+        r.buffer.swap(0, n);
+        r.buffer.start += n;
         r.nbuffer -= n;
     }
 
@@ -1260,12 +1316,12 @@ impl SyncedReaders {
         let mut at_end = false;
         loop {
             let slot = reader.nbuffer + 1;
-            while reader.buffer.len() <= slot {
-                let mut rec = Box::new(Record::new());
-                rec.set_max_unpack(reader.max_unpack.unwrap_or(self.max_unpack));
-                rec.set_pos(-1);
-                reader.buffer.push(rec);
+            if reader.buffer.len() <= slot {
+                reader.buffer.refill(slot);
             }
+            // A swap can return a caller's record with a different
+            // projection. Apply the current limit on every refill.
+            reader.buffer[slot].set_max_unpack(reader.max_unpack.unwrap_or(self.max_unpack));
             if !Self::read_one(reader, &mut self.line, slot)? {
                 at_end = true;
                 break;
@@ -1293,7 +1349,7 @@ impl SyncedReaders {
             reader.query = None;
         }
         if self.require_index == IndexRequirement::AllowMissing
-            && reader.buffer.len() > 1
+            && reader.nbuffer > 1
             && reader.buffer[reader.nbuffer].rid() < reader.buffer[1].rid()
         {
             log::error(
@@ -1345,6 +1401,21 @@ impl SyncedReaders {
 
     /// HTSlib's `next_line`.
     fn next_line_inner(&mut self) -> Result<usize, SyncedError> {
+        // A single stream still needs the same filtering, duplicate
+        // lookahead and contig checks, but no pairing or name copy.
+        if self.readers.len() == 1 && self.regions.is_none() && self.targets.is_none() {
+            self.fill_buffer(0)?;
+            let reader = &mut self.readers[0];
+            if reader.nbuffer == 0 || reader.buffer[1].pos() == i64::MAX {
+                return Ok(0);
+            }
+            if reader.header.contig_name(reader.buffer[1].rid()).is_none() {
+                return Err(SyncedError::BcfRead);
+            }
+            reader.advance();
+            self.has_line[0] = true;
+            return Ok(1);
+        }
         let mut have_chr = false;
         let mut min_pos = i64::MAX;
         loop {
@@ -1467,6 +1538,25 @@ impl std::fmt::Debug for SyncedReader {
     }
 }
 
+/// The FILTER test for a sequential stream of complete VCF or BCF records.
+///
+/// A reader resolves FILTER IDs in the original header once. Keeping that set
+/// fixed also preserves the behavior for labels first defined later in the file.
+#[derive(Clone, Debug)]
+pub struct StreamFilter {
+    ids: Option<Vec<i32>>,
+}
+
+impl StreamFilter {
+    /// Returns whether a complete record passes the reader's FILTER selection.
+    /// Apply this before grouping records at the same position.
+    pub fn matches(&self, record: &mut Record) -> bool {
+        self.ids
+            .as_deref()
+            .is_none_or(|ids| record.has_filter_in(ids))
+    }
+}
+
 impl SyncedReader {
     /// Opens an input and reads its header (HTSlib's `bcf_sr_add_reader`). With regions, the
     /// input must be BGZF-compressed and indexed (`FILE##idx##INDEX` names the index).
@@ -1529,6 +1619,19 @@ impl SyncedReader {
     #[must_use]
     pub fn is_plain_stream(&self) -> bool {
         self.inner.is_plain_stream(0)
+    }
+
+    /// Returns the FILTER selection when all input records can be read sequentially.
+    ///
+    /// For callers reading batches from [`Self::reader_mut`] before consuming any
+    /// records. Returns `None` for indexed regions or targets, which need the
+    /// synced reader's traversal. Without a FILTER restriction, every record passes.
+    #[must_use]
+    pub fn stream_filter(&self) -> Option<StreamFilter> {
+        let r = &self.inner.readers[0];
+        (matches!(r.access, Access::Stream) && self.inner.targets.is_none()).then(|| StreamFilter {
+            ids: r.filter_ids.clone(),
+        })
     }
 
     /// Takes the error to report after reading everything (a missing BGZF EOF marker, which

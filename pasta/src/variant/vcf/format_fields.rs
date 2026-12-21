@@ -81,7 +81,7 @@ pub(super) fn parse_format<H: HeaderAccess>(
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let fmt = &mut scratch.fmt;
-        let n_fmt = dict2(h, s, v, p, fmt)?;
+        let n_fmt = dict2(h, s, v, p, q, fmt)?;
         let fmt = &mut fmt[..n_fmt];
         if let [gt] = &*fmt
             && gt.is_gt
@@ -91,6 +91,14 @@ pub(super) fn parse_format<H: HeaderAccess>(
         {
             return Ok(());
         }
+        if nsamples == 1 && h.get().keep_samples.is_none() && fmt.len() > 1 {
+            let start = v.indiv.len();
+            if single_integer_sample(&s[q + 1..end], fmt, &mut v.indiv) {
+                v.n_sample = 1;
+                return Ok(());
+            }
+            v.indiv.truncate(start);
+        }
         max3(h, s, end, v, q, fmt)?;
         alloc4(h, v, fmt)?;
         fill5(h, s, end, v, q, fmt)?;
@@ -99,35 +107,93 @@ pub(super) fn parse_format<H: HeaderAccess>(
     })
 }
 
-/// The common case of a FORMAT of only GT whose samples are all unprefixed diploid genotypes of
-/// single digits (`0|1`, `1/0`): encodes the sample block in one pass, exactly as the general
-/// steps (`max3` to `gt6`) would, as two int8 values per sample. Returns `false`, leaving the
-/// record as it was, for anything else.
+/// A GT-only row of unprefixed diploid calls. Leave the record unchanged
+/// and let the general parser handle every other layout.
 fn diploid_gt_only(samples: &[u8], nsamples: usize, key: i32, v: &mut Record) -> bool {
-    // "a|b" per sample with a tab between samples; `alloc4`'s memory limit.
-    if samples.len() + 1 != 4 * nsamples || 8 * nsamples as u64 > i32::MAX as u64 {
+    // Three bytes per genotype, plus intervening tabs. Respect `alloc4`'s memory limit.
+    if 8 * nsamples as u64 > i32::MAX as u64 || samples.len() + 1 != 4 * nsamples {
         return false;
     }
     let start = v.indiv.len();
     enc_int1(&mut v.indiv, key);
     enc_size(&mut v.indiv, 2, BcfType::Int8 as u8);
-    v.indiv.reserve(2 * nsamples);
-    for gt in samples.chunks(4) {
-        let (a, sep, b) = (gt[0], gt[1], gt[2]);
-        let phased = u8::from(sep == b'|');
-        if !(a.is_ascii_digit()
-            && b.is_ascii_digit()
-            && (phased == 1 || sep == b'/')
-            && gt.get(3).is_none_or(|&c| c == b'\t'))
-        {
-            v.indiv.truncate(start);
-            return false;
-        }
-        v.indiv.push(((a - b'0' + 1) << 1) | phased);
-        v.indiv.push(((b - b'0' + 1) << 1) | phased);
+    let offset = v.indiv.len();
+    v.indiv.resize(offset + 2 * nsamples, 0);
+    if !super::diploid::parse(samples, &mut v.indiv[offset..]) {
+        v.indiv.truncate(start);
+        return false;
     }
     v.n_sample = nsamples as u32;
     true
+}
+
+/// With only one sample a field's width is known as soon as it has
+/// been read. Encode short integer vectors and diploid calls directly
+/// without measuring every field first. The caller discards the result
+/// on any mismatch, leaving all diagnostics to the general parser.
+fn single_integer_sample(sample: &[u8], fields: &[FmtAux], dst: &mut Vec<u8>) -> bool {
+    let mut seen = 0u128;
+    let mut pos = 0;
+    for (i, f) in fields.iter().enumerate() {
+        // Distinct small keys need neither a duplicate check afterwards
+        // nor a wider integer for the key. Larger IDs take the usual path.
+        if !(0..128).contains(&f.key) || seen & (1 << f.key) != 0 {
+            return false;
+        }
+        seen |= 1 << f.key;
+        if i > 0 {
+            if sample.get(pos) != Some(&b':') {
+                return false;
+            }
+            pos += 1;
+        }
+        enc_int1(dst, f.key);
+        if f.is_gt && f.htype() == 3 {
+            let Some(gt) = sample[pos..].get(..3) else {
+                return false;
+            };
+            let mut pair = [0; 2];
+            if !super::diploid::parse(gt, &mut pair) {
+                return false;
+            }
+            enc_size(dst, 2, BcfType::Int8 as u8);
+            dst.extend_from_slice(&pair);
+            pos += 3;
+        } else if !f.is_gt && f.htype() == 1 {
+            let mut values = [0; 8];
+            let mut n = 0;
+            loop {
+                let Some(value) = values.get_mut(n) else {
+                    return false;
+                };
+                let Some(&byte) = sample.get(pos) else {
+                    return false;
+                };
+                if byte == b'.' {
+                    *value = INT32_MISSING;
+                    pos += 1;
+                } else if byte.is_ascii_digit() {
+                    let (v, end, overflow) = number::str2int(sample, pos, 64);
+                    if overflow || v > i64::from(MAX_INT32) {
+                        return false;
+                    }
+                    *value = v as i32;
+                    pos = end;
+                } else {
+                    return false;
+                }
+                n += 1;
+                if sample.get(pos) != Some(&b',') {
+                    break;
+                }
+                pos += 1;
+            }
+            enc_vint(dst, &values[..n], None);
+        } else {
+            return false;
+        }
+    }
+    pos == sample.len()
 }
 
 /// Looks up the FORMAT keys, defining missing ones (HTSlib's `vcf_parse_format_dict2`).
@@ -137,12 +203,13 @@ fn dict2<H: HeaderAccess>(
     s: &mut [u8],
     v: &mut Record,
     p: usize,
+    end: usize,
     fmt: &mut Vec<FmtAux>,
 ) -> Result<usize, ParseError> {
     let mut j = 0usize;
     let mut t = p;
     loop {
-        let e = t + memchr::memchr2(b':', 0, &s[t..]).unwrap_or(s.len() - t);
+        let e = t + s[t..end].iter().position(|&b| b == b':').unwrap_or(end - t);
         let last = s[e] == 0;
         if j >= MAX_N_FMT {
             v.errcode |= RecordError::LIMITS;

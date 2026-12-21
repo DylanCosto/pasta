@@ -179,6 +179,18 @@ pub(super) enum Cmp {
 }
 
 impl Cmp {
+    pub(super) fn from_op(op: Op) -> Option<Self> {
+        match op {
+            Op::Eq => Some(Self::Eq),
+            Op::Ne => Some(Self::Ne),
+            Op::Le => Some(Self::Le),
+            Op::Lt => Some(Self::Lt),
+            Op::Bt => Some(Self::Bt),
+            Op::Be => Some(Self::Be),
+            _ => None,
+        }
+    }
+
     #[inline]
     fn test<T: PartialOrd>(self, a: T, b: T) -> bool {
         match self {
@@ -194,7 +206,7 @@ impl Cmp {
     /// Compares as floats, as values read from VCF are, unless a value is too large for a
     /// float to hold exactly (bcftools issue #871).
     #[inline]
-    fn numbers(self, a: f64, b: f64) -> bool {
+    pub(super) fn numbers(self, a: f64, b: f64) -> bool {
         if a > FLOAT_EXACT_MAX || b > FLOAT_EXACT_MAX {
             self.test(a, b)
         } else {
@@ -203,7 +215,7 @@ impl Cmp {
     }
 
     /// What to do with one or both sides missing: `[either, one, both]`.
-    fn missing_logic(self) -> [bool; 3] {
+    pub(super) fn missing_logic(self) -> [bool; 3] {
         match self {
             Self::Eq => [true, false, true],
             Self::Ne => [true, true, false],

@@ -42,7 +42,7 @@ pub struct Args {
     #[arg(short = 'c', long = "csi", overrides_with = "bai")]
     csi: bool,
 
-    /// Build a CSI index with intervals of 2^INT bases at its finest level [14].
+    #[arg(help = "Build a CSI index with intervals of 2^INT bases at its finest level [14]")]
     #[arg(
         short = 'm',
         long = "min-shift",
@@ -60,7 +60,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 }

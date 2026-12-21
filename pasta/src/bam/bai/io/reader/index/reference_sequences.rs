@@ -1,4 +1,4 @@
-mod bins;
+pub(super) mod bins;
 mod intervals;
 
 use std::io::{self, Read};

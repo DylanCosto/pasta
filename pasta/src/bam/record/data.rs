@@ -6,10 +6,13 @@ use std::{borrow::Borrow, fmt, io, iter};
 
 use crate::sam::{
     self as sam,
-    alignment::record::data::field::{Tag, Value},
+    alignment::record::data::field::{Tag, Type, Value, value::array::Subtype},
 };
 
-use self::field::decode_field;
+use self::field::{
+    decode_field, decode_tag, decode_type, decode_value,
+    value::array::{decode_raw_array, decode_subtype},
+};
 
 /// BAM record data.
 ///
@@ -61,18 +64,60 @@ impl<'r> Data<'r> {
     where
         K: Borrow<[u8; 2]>,
     {
-        for result in self.iter() {
-            match result {
-                Ok((t, value)) => {
-                    if &t == tag.borrow() {
-                        return Some(Ok(value));
-                    }
-                }
-                Err(e) => return Some(Err(e)),
-            };
-        }
+        let mut src = self.src;
+        find_type(&mut src, tag.borrow(), self.holds_cigar)
+            .transpose()
+            .map(|ty| decode_value(&mut src, ty?))
+    }
 
-        None
+    /// Borrows the subtype and encoded elements of a BAM array (`B`) tag.
+    ///
+    /// The returned bytes exclude the subtype and length. One-byte elements
+    /// such as `ML:B:C` can be read directly. Wider elements are little-endian
+    /// and may be unaligned. This skips earlier arrays without boxing them.
+    ///
+    /// As with [`Self::get`], the first occurrence wins and a `CG` holding
+    /// the CIGAR is hidden. A missing tag returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed data encountered while searching or
+    /// when the first matching tag is not an array.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// # use pasta::bam;
+    /// use pasta::sam::alignment::record::data::field::{Tag, value::array::Subtype};
+    ///
+    /// # fn scores<'a>(r: &bam::RecordRef<'a>) -> io::Result<Option<&'a [u8]>> {
+    /// let tag = Tag::BASE_MODIFICATION_PROBABILITIES;
+    /// if let Some((Subtype::UInt8, scores)) = r.data().get_raw_array(&tag).transpose()? {
+    ///     return Ok(Some(scores));
+    /// }
+    /// # Ok(None)
+    /// # }
+    /// ```
+    pub fn get_raw_array<K>(&self, tag: &K) -> Option<io::Result<(Subtype, &'r [u8])>>
+    where
+        K: Borrow<[u8; 2]>,
+    {
+        let mut src = self.src;
+        find_type(&mut src, tag.borrow(), self.holds_cigar)
+            .transpose()
+            .map(|ty| {
+                let ty = ty?;
+                if ty != Type::Array {
+                    // Report a truncated scalar or string before the type mismatch.
+                    decode_value(&mut src, ty)?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a BAM array",
+                    ));
+                }
+                read_array_bytes(&mut src)
+            })
     }
 
     /// Returns an iterator over all tag-value pairs.
@@ -145,36 +190,38 @@ impl<'a> TryFrom<Data<'a>> for sam::alignment::record_buf::Data {
     }
 }
 
-/// The operations of the first `CG` field, if it is an array of 32-bit integers (`B:I`, or
-/// `B:i`, which HTSlib also accepts) that can hold a CIGAR.
-pub(crate) fn get_raw_cigar<'a>(src: &mut &'a [u8]) -> io::Result<Option<&'a [u8]>> {
-    use crate::sam::alignment::record::data::field::{Type, value::array::Subtype};
-
-    use self::field::{
-        decode_tag, decode_type, decode_value,
-        value::array::{decode_raw_array, decode_subtype},
-    };
-
+// Leave the matching value in src. Check the lengths and types of all
+// preceding fields, including a CG field hidden from the user.
+fn find_type(src: &mut &[u8], wanted: &[u8; 2], holds_cigar: bool) -> io::Result<Option<Type>> {
     while !src.is_empty() {
         let tag = decode_tag(src)?;
         let ty = decode_type(src)?;
-
-        if tag != Tag::CIGAR {
+        if tag == *wanted && !(holds_cigar && tag == Tag::CIGAR) {
+            return Ok(Some(ty));
+        }
+        if ty == Type::Array {
+            read_array_bytes(src)?;
+        } else {
             decode_value(src, ty)?;
-            continue;
         }
-
-        if ty != Type::Array {
-            return Ok(None);
-        }
-
-        let subtype = decode_subtype(src)?;
-        let buf = decode_raw_array(src, subtype)?;
-
-        return Ok(matches!(subtype, Subtype::UInt32 | Subtype::Int32).then_some(buf));
     }
-
     Ok(None)
+}
+
+fn read_array_bytes<'a>(src: &mut &'a [u8]) -> io::Result<(Subtype, &'a [u8])> {
+    let subtype = decode_subtype(src)?;
+    let buf = decode_raw_array(src, subtype)?;
+    Ok((subtype, buf))
+}
+
+/// The operations of the first `CG` field, if it is an array of 32-bit integers (`B:I`, or
+/// `B:i`, which HTSlib also accepts) that can hold a CIGAR.
+pub(crate) fn get_raw_cigar<'a>(src: &mut &'a [u8]) -> io::Result<Option<&'a [u8]>> {
+    if find_type(src, Tag::CIGAR.as_ref(), false)? != Some(Type::Array) {
+        return Ok(None);
+    }
+    let (subtype, buf) = read_array_bytes(src)?;
+    Ok(matches!(subtype, Subtype::UInt32 | Subtype::Int32).then_some(buf))
 }
 
 #[cfg(test)]
@@ -249,6 +296,81 @@ mod tests {
                 data.get(b"HP"),
                 Some(Err(e)) if e.kind() == io::ErrorKind::InvalidData
             ));
+        }
+    }
+
+    #[test]
+    fn array_elements_are_borrowed_and_the_first_match_wins() -> io::Result<()> {
+        let bytes = b"XXZabc\0XBC\x01MLBC\x04\0\0\0\x00\x01\x10\xffMLBC\x00\0\0\0";
+        let data = Data::new(bytes);
+        let (subtype, values) = data
+            .get_raw_array(&Tag::BASE_MODIFICATION_PROBABILITIES)
+            .unwrap()?;
+        assert_eq!(subtype, Subtype::UInt8);
+        assert_eq!(values, &[0, 1, 16, 255]);
+        assert!(std::ptr::eq(values, &bytes[19..23]));
+        assert!(data.get_raw_array(b"YY").is_none());
+        assert_eq!(
+            data.get_raw_array(b"XB").unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let empty = Data::new(b"MLBi\0\0\0\0");
+        assert_eq!(
+            empty.get_raw_array(b"ML").unwrap()?,
+            (Subtype::Int32, &[][..])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn arrays_before_a_tag_are_checked_and_hidden_cigar_is_skipped() -> io::Result<()> {
+        let bytes = b"CGBI\x01\0\0\0\x10\0\0\0UBBs\x01\0\0\0\x00\xffHPC\x03";
+        let data = Data::with_cigar(bytes);
+        assert!(data.get(b"CG").is_none());
+        assert!(data.get_raw_array(b"CG").is_none());
+        assert_eq!(
+            data.get_raw_array(b"UB").unwrap()?,
+            (Subtype::Int16, &[0, 255][..])
+        );
+        assert!(matches!(data.get(b"HP"), Some(Ok(Value::UInt8(3)))));
+        assert_eq!(get_raw_cigar(&mut &bytes[..])?, Some(&bytes[8..12]));
+        for prefix in 0..bytes.len() {
+            let partial = Data::with_cigar(&bytes[..prefix]);
+            let expected = partial
+                .iter()
+                .find(|r| !r.as_ref().is_ok_and(|(t, _)| t != b"HP"));
+            let actual = partial.get(b"HP");
+            assert_eq!(actual.is_some(), expected.is_some());
+            if let Some(Err(e)) = expected {
+                assert_eq!(actual.unwrap().unwrap_err().kind(), e.kind());
+                assert_eq!(
+                    partial.get_raw_array(b"HP").unwrap().unwrap_err().kind(),
+                    e.kind()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_array_lengths_cannot_wrap_or_hide_an_error() {
+        for ty in b"cCsSiIf" {
+            for len in [1u32, 1 << 30, 1 << 31, u32::MAX] {
+                let mut bytes = b"MLB".to_vec();
+                bytes.push(*ty);
+                bytes.extend_from_slice(&len.to_le_bytes());
+                let data = Data::new(&bytes);
+                for tag in [b"ML", b"NM"] {
+                    assert_eq!(
+                        data.get_raw_array(tag).unwrap().unwrap_err().kind(),
+                        io::ErrorKind::UnexpectedEof
+                    );
+                    assert_eq!(
+                        data.get(tag).unwrap().unwrap_err().kind(),
+                        io::ErrorKind::UnexpectedEof
+                    );
+                }
+            }
         }
     }
 }

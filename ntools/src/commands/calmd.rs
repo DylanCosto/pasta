@@ -1,6 +1,6 @@
 //! `ntools calmd`: recalculate MD and NM tags (samtools calmd).
 //!
-//! A port of `bam_md.c` from samtools 1.24, with BAQ (`-r`) from [`crate::baq`].
+//! A port of `bam_md.c` from samtools 1.24, with BAQ (`-r`) from [`pasta::pileup::baq`].
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -98,7 +98,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 

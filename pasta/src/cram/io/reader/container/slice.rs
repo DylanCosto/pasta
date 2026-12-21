@@ -1,3 +1,4 @@
+mod flag_rows;
 mod header;
 pub mod records;
 
@@ -38,6 +39,14 @@ pub struct Slice<'c> {
 }
 
 impl<'c> Slice<'c> {
+    pub(super) fn from_parts(header: Header, src: &'c [u8]) -> Self {
+        Self { header, src }
+    }
+
+    pub(super) fn into_header(self) -> Header {
+        self.header
+    }
+
     pub(crate) fn header(&self) -> &Header {
         &self.header
     }
@@ -66,6 +75,14 @@ impl<'c> Slice<'c> {
         tags: &Tags,
     ) -> io::Result<(Cow<'c, [u8]>, Vec<(block::ContentId, Cow<'c, [u8]>)>)> {
         let selection = Selection::new(compression_header, fields, tags, MdNm::AsStored);
+        self.blocks_for(&selection)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn blocks_for(
+        &self,
+        selection: &Selection,
+    ) -> io::Result<(Cow<'c, [u8]>, Vec<(block::ContentId, Cow<'c, [u8]>)>)> {
         let embedded_reference_id = self
             .header
             .embedded_reference_bases_block_content_id()
@@ -89,10 +106,14 @@ impl<'c> Slice<'c> {
         let block = read_block_as(&mut src, ContentType::CoreData)?;
         let core_data_src = block.decode()?;
 
-        let external_data_block_count = self.header.block_count() - 1;
-        let mut external_data_srcs = Vec::with_capacity(external_data_block_count);
+        let external_blocks = 1..self.header.block_count();
+        // Each external block needs at least five header bytes and a CRC.
+        // Bound the initial allocation even when a truncated input claims
+        // many blocks. Read in order so the first block error is preserved.
+        let capacity = external_blocks.len().min(src.len() / 9).min(1024);
+        let mut external_data_srcs = Vec::with_capacity(capacity);
 
-        for _ in 0..external_data_block_count {
+        for _ in external_blocks {
             let block = read_block_as(&mut src, ContentType::ExternalData)?;
 
             if is_selected(block.content_id) {
@@ -208,28 +229,54 @@ impl<'c> Slice<'c> {
         tags: &Tags,
     ) -> io::Result<Vec<Record<'c>>> {
         let selection = Selection::new(compression_header, fields, tags, md_nm);
-        let md_nm = selection.md_nm();
-
-        let core_data_reader = BitReader::new(core_data_src);
-
-        let mut external_data_readers = ExternalDataReaders::new();
-
-        for (block_content_id, src) in external_data_srcs {
-            external_data_readers.insert(*block_content_id, src);
-        }
-
-        let reference_sequence_context = self.header.reference_sequence_context();
-        let initial_id = self.header.record_counter();
-
-        let mut reader = Records::new(
+        self.records_for(
+            reference_sequence_repository,
+            header,
             compression_header,
-            core_data_reader,
-            external_data_readers,
-            reference_sequence_context,
-            initial_id,
+            core_data_src,
+            external_data_srcs,
             &selection,
-        )?;
+        )
+    }
 
+    fn record_reader<'ch: 'c>(
+        &self,
+        compression_header: &'ch CompressionHeader,
+        core: &'c [u8],
+        external: &'c [(block::ContentId, Cow<'c, [u8]>)],
+        selection: &Selection,
+    ) -> io::Result<Records<'c, 'ch>> {
+        let mut sources = ExternalDataReaders::new();
+        for (id, src) in external {
+            sources.insert(*id, src);
+        }
+        Records::new(
+            compression_header,
+            BitReader::new(core),
+            sources,
+            self.header.reference_sequence_context(),
+            self.header.record_counter(),
+            selection,
+        )
+    }
+
+    pub(crate) fn records_for<'h: 'c, 'ch: 'c>(
+        &self,
+        reference_sequence_repository: fasta::Repository,
+        header: &'h sam::Header,
+        compression_header: &'ch CompressionHeader,
+        core_data_src: &'c [u8],
+        external_data_srcs: &'c [(block::ContentId, Cow<'c, [u8]>)],
+        selection: &Selection,
+    ) -> io::Result<Vec<Record<'c>>> {
+        let mut reader = self.record_reader(
+            compression_header,
+            core_data_src,
+            external_data_srcs,
+            selection,
+        )?;
+        let reference_sequence_context = self.header.reference_sequence_context();
+        let md_nm = selection.md_nm();
         let reads_reference_sequences = selection.reads_reference_sequences();
 
         let slice_reference_sequence = if reads_reference_sequences {
@@ -250,9 +297,14 @@ impl<'c> Slice<'c> {
 
         let substitution_matrix = compression_header.preservation_map().substitution_matrix();
 
-        let mut records: Vec<Record<'c>> = vec![Record::default(); self.header.record_count()];
+        let count = self.header.record_count();
+        // Initialize each record as it is decoded. Cap the initial reservation
+        // because the count comes from the slice header.
+        let mut records = Vec::with_capacity(count.min(1 << 16));
 
-        for record in &mut records {
+        for _ in 0..count {
+            records.push(Record::default());
+            let record = records.last_mut().expect("just pushed");
             reader.read_record(record)?;
 
             record.header = Some(header);
@@ -326,27 +378,19 @@ impl<'c> Slice<'c> {
         core_data_src: &'c [u8],
         external_data_srcs: &'c [(block::ContentId, Cow<'c, [u8]>)],
     ) -> io::Result<Vec<Record<'c>>> {
-        let core_data_reader = BitReader::new(core_data_src);
-
-        let mut external_data_readers = ExternalDataReaders::new();
-
-        for (block_content_id, src) in external_data_srcs {
-            external_data_readers.insert(*block_content_id, src);
-        }
-
-        let mut reader = Records::new(
+        let mut reader = self.record_reader(
             compression_header,
-            core_data_reader,
-            external_data_readers,
-            self.header.reference_sequence_context(),
-            self.header.record_counter(),
+            core_data_src,
+            external_data_srcs,
             &Selection::all(),
         )?;
 
-        let mut records: Vec<Record<'c>> = vec![Record::default(); self.header.record_count()];
-
-        for record in &mut records {
-            reader.read_record(record)?;
+        let count = self.header.record_count();
+        let mut records = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let mut record = Record::default();
+            reader.read_record(&mut record)?;
+            records.push(record);
         }
 
         Ok(records)
@@ -369,6 +413,11 @@ enum Names {
 }
 
 fn resolve_mates(records: &mut [Record], names: Names) -> io::Result<()> {
+    // A slice of single-segment reads with stored names needs no fixups.
+    if names == Names::Stored && records.iter().all(|r| r.mate_distance.is_none()) {
+        return Ok(());
+    }
+
     let mut mate_indices: Vec<_> = records
         .iter()
         .enumerate()
@@ -423,23 +472,14 @@ fn resolve_mates(records: &mut [Record], names: Names) -> io::Result<()> {
 }
 
 fn set_mate(record: &mut Record, mate: &mut Record) {
-    set_mate_chunk(
-        &mut record.bam_flags,
-        &mut record.mate_reference_sequence_id,
-        &mut record.mate_alignment_start,
-        mate.bam_flags,
-        mate.reference_sequence_id,
-        mate.alignment_start,
-    );
+    set_mate_flags(&mut record.bam_flags, mate.bam_flags);
+    record.mate_reference_sequence_id = mate.reference_sequence_id;
+    record.mate_alignment_start = mate.alignment_start;
 }
 
-fn set_mate_chunk(
+fn set_mate_flags(
     record_bam_flags: &mut sam::alignment::record::Flags,
-    record_mate_reference_sequence_id: &mut Option<usize>,
-    record_mate_alignment_start: &mut Option<Position>,
     mate_bam_flags: sam::alignment::record::Flags,
-    mate_reference_sequence_id: Option<usize>,
-    mate_alignment_start: Option<Position>,
 ) {
     if mate_bam_flags.is_reverse_complemented() {
         *record_bam_flags |= sam::alignment::record::Flags::MATE_REVERSE_COMPLEMENTED;
@@ -448,9 +488,6 @@ fn set_mate_chunk(
     if mate_bam_flags.is_unmapped() {
         *record_bam_flags |= sam::alignment::record::Flags::MATE_UNMAPPED;
     }
-
-    *record_mate_reference_sequence_id = mate_reference_sequence_id;
-    *record_mate_alignment_start = mate_alignment_start;
 }
 
 /// Returns the alignment start and end of a record, as HTSlib uses them for template lengths:
@@ -471,6 +508,27 @@ fn template_extent(record: &Record) -> (usize, usize) {
     (start, end)
 }
 
+// The two-segment case has no intermediate segments to visit. The first
+// segment is positive if it starts first, ends first on a shared start,
+// or has the first-segment flag when both extents match.
+fn pair_length(
+    first: sam::alignment::record::Flags,
+    second: sam::alignment::record::Flags,
+    same_reference: bool,
+    a: (usize, usize),
+    b: (usize, usize),
+) -> i32 {
+    if !same_reference || first.is_unmapped() || second.is_unmapped() {
+        return 0;
+    }
+    let len = i32::try_from(a.1.max(b.1) - a.0.min(b.0) + 1).unwrap_or_default();
+    if a < b || (a == b && first.is_first_segment()) {
+        len
+    } else {
+        -len
+    }
+}
+
 /// Sets the template lengths of the attached template that starts at record `i`, as HTSlib does
 /// (`cram_decode_slice_xref`), and detaches its records in `mate_indices`.
 ///
@@ -479,14 +537,39 @@ fn template_extent(record: &Record) -> (usize, usize) {
 /// with another segment), with ties of identical extents broken by the first-segment flag, and the
 /// other records get the opposite sign. Unmapped records and records with unmapped mates get 0.
 fn set_template_lengths(records: &mut [Record], mate_indices: &mut [Option<usize>], i: usize) {
+    if let Some(j) = mate_indices[i]
+        && mate_indices[j].is_none()
+    {
+        let a = &records[i];
+        let b = &records[j];
+        let len = pair_length(
+            a.bam_flags,
+            b.bam_flags,
+            a.reference_sequence_id.is_some() && a.reference_sequence_id == b.reference_sequence_id,
+            template_extent(a),
+            template_extent(b),
+        );
+        records[i].template_length = len;
+        records[j].template_length = -len;
+        mate_indices[i] = None;
+        return;
+    }
+
+    set_chain_lengths(records, mate_indices, i);
+}
+
+// Walk all segments when a template has more than two.
+fn set_chain_lengths(records: &mut [Record], mate_indices: &mut [Option<usize>], i: usize) {
     let (first_start, first_end) = template_extent(&records[i]);
     let reference_sequence_id = records[i].reference_sequence_id;
 
     let (mut left, mut right) = (first_start, first_end);
-    let (mut left_count, mut right_count) = (0, 0);
+    // The first record already contributed its extent. Start with its
+    // mate so that we visit the first record's features only once.
+    let (mut left_count, mut right_count) = (1, 1);
     let mut same_reference_sequence = reference_sequence_id.is_some();
 
-    let mut j = Some(i);
+    let mut j = mate_indices[i];
 
     while let Some(k) = j {
         let (start, end) = template_extent(&records[k]);
@@ -1079,6 +1162,42 @@ mod tests {
     use crate::cram::record::Flags;
 
     #[test]
+    fn slice_block_count_must_include_the_core() -> io::Result<()> {
+        fn slice(count: &[u8]) -> Vec<u8> {
+            let mut header = vec![0, 1, 1, 1, 0];
+            header.extend_from_slice(count);
+            header.extend([0, 0xff, 0xff, 0xff, 0xff, 0x0f]);
+            header.extend([0; 16]);
+            let size = header.len() as u8;
+            let mut data = vec![0, 2, 0, size, size];
+            data.extend(header);
+            data.extend(zflate::crc32(0, &data).to_le_bytes());
+            let core = [0, 5, 0, 0, 0];
+            data.extend(core);
+            data.extend(zflate::crc32(0, &core).to_le_bytes());
+            data
+        }
+
+        let err = read_slice(&mut &slice(&[0])[..])
+            .err()
+            .expect("missing core count");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let valid = slice(&[1]);
+        let (core, external) = read_slice(&mut &valid[..])?.decode_blocks()?;
+        assert!(core.is_empty() && external.is_empty());
+
+        // i32::MAX blocks declared, only the core is present.
+        let truncated = slice(&[0xf7, 0xff, 0xff, 0xff, 0x0f]);
+        let err = read_slice(&mut &truncated[..])?
+            .decode_blocks()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_resolve_mates() -> io::Result<()> {
         let mut records = vec![
             Record {
@@ -1164,6 +1283,40 @@ mod tests {
         resolve_mates(&mut records, Names::Generated)?;
 
         Ok(records)
+    }
+
+    #[test]
+    fn pair_lengths_match_the_general_chain_resolver() {
+        use sam::alignment::record::Flags as BamFlags;
+        let mut cases = Vec::new();
+        for flags in [
+            BamFlags::FIRST_SEGMENT,
+            BamFlags::LAST_SEGMENT,
+            BamFlags::UNMAPPED,
+        ] {
+            for reference in [None, Some(0), Some(1)] {
+                for (start, len) in [(0, 0), (1, 0), (1, 5), (1, 9), (5, 1), (21, 4)] {
+                    cases.push(Record {
+                        bam_flags: flags,
+                        reference_sequence_id: reference,
+                        alignment_start: Position::new(start),
+                        read_length: len,
+                        ..Record::default()
+                    });
+                }
+            }
+        }
+        for a in &cases {
+            for b in &cases {
+                let mut expected = [a.clone(), b.clone()];
+                let mut actual = expected.clone();
+                let mut links = [Some(1), None];
+                set_chain_lengths(&mut expected, &mut links.clone(), 0);
+                set_template_lengths(&mut actual, &mut links, 0);
+                assert_eq!(links, [None; 2]);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

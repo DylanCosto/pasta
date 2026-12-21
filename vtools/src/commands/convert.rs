@@ -74,7 +74,9 @@ pub struct Args {
     )]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(
         long = "regions-overlap",
         value_name = "0|1|2",
@@ -118,7 +120,9 @@ pub struct Args {
     )]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(
         long = "targets-overlap",
         value_name = "0|1|2",
@@ -130,7 +134,7 @@ pub struct Args {
     #[arg(long = "no-version")]
     no_version: bool,
 
-    /// Output file name [stdout].
+    #[arg(help = "Output file name [stdout]")]
     #[arg(
         short = 'o',
         long = "output",
@@ -139,11 +143,11 @@ pub struct Args {
     )]
     output: Vec<String>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(short = 'O', long = "output-type", value_name = "u|b|v|z[0-9]", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     output_type: Vec<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -156,7 +160,7 @@ pub struct Args {
     )]
     verbosity: Option<String>,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",
@@ -167,7 +171,7 @@ pub struct Args {
     )]
     write_index: Option<String>,
 
-    /// Convert IMPUTE2 gen/sample to VCF: <PREFIX>|<GEN-FILE>,<SAMPLE-FILE>.
+    #[arg(help = "Convert IMPUTE2 gen/sample to VCF: <PREFIX>|<GEN-FILE>,<SAMPLE-FILE>")]
     #[arg(
         short = 'G',
         long = "gensample2vcf",
@@ -176,7 +180,7 @@ pub struct Args {
     )]
     gensample2vcf: Vec<String>,
 
-    /// Convert to IMPUTE2 gen/sample: <PREFIX>|<GEN-FILE>,<SAMPLE-FILE>.
+    #[arg(help = "Convert to IMPUTE2 gen/sample: <PREFIX>|<GEN-FILE>,<SAMPLE-FILE>")]
     #[arg(
         short = 'g',
         long = "gensample",
@@ -189,7 +193,7 @@ pub struct Args {
     #[arg(long = "3N6")]
     gen_3n6: bool,
 
-    /// Tag to take values for .gen file: GT,PL,GP [GT].
+    #[arg(help = "Tag to take values for .gen file: GT,PL,GP [GT]")]
     #[arg(long = "tag", value_name = "STRING", allow_hyphen_values = true)]
     tag: Option<String>,
 
@@ -201,7 +205,7 @@ pub struct Args {
     #[arg(long = "keep-duplicates")]
     keep_duplicates: bool,
 
-    /// Output sex column in the sample-file, input format is: Sample\t[MF].
+    #[arg(help = "Output sex column in the sample-file, input format is: Sample\\t[MF]")]
     #[arg(long = "sex", value_name = "FILE", allow_hyphen_values = true)]
     sex: Option<String>,
 
@@ -222,7 +226,7 @@ pub struct Args {
     )]
     fasta_ref: Option<String>,
 
-    /// Convert SHAPEIT hap/sample to VCF: <PREFIX>|<HAP-FILE>,<SAMPLE-FILE>.
+    #[arg(help = "Convert SHAPEIT hap/sample to VCF: <PREFIX>|<HAP-FILE>,<SAMPLE-FILE>")]
     #[arg(
         long = "hapsample2vcf",
         value_name = "FILES",
@@ -230,7 +234,7 @@ pub struct Args {
     )]
     hapsample2vcf: Vec<String>,
 
-    /// Convert to SHAPEIT hap/sample: <PREFIX>|<HAP-FILE>,<SAMPLE-FILE>.
+    #[arg(help = "Convert to SHAPEIT hap/sample: <PREFIX>|<HAP-FILE>,<SAMPLE-FILE>")]
     #[arg(long = "hapsample", value_name = "FILES", allow_hyphen_values = true)]
     hapsample: Vec<String>,
 
@@ -238,7 +242,8 @@ pub struct Args {
     #[arg(long = "haploid2diploid")]
     haploid2diploid: bool,
 
-    /// Convert IMPUTE2 hap/legend/sample to VCF: <PREFIX>|<HAP-FILE>,<LEGEND-FILE>,<SAMPLE-FILE>.
+    #[arg(help = "Convert IMPUTE2 hap/legend/sample to VCF: \
+        <PREFIX>|<HAP-FILE>,<LEGEND-FILE>,<SAMPLE-FILE>")]
     #[arg(
         short = 'H',
         long = "haplegendsample2vcf",
@@ -247,7 +252,8 @@ pub struct Args {
     )]
     haplegendsample2vcf: Vec<String>,
 
-    /// Convert to IMPUTE2 hap/legend/sample: <PREFIX>|<HAP-FILE>,<LEGEND-FILE>,<SAMPLE-FILE>.
+    #[arg(help = "Convert to IMPUTE2 hap/legend/sample: \
+        <PREFIX>|<HAP-FILE>,<LEGEND-FILE>,<SAMPLE-FILE>")]
     #[arg(
         short = 'h',
         long = "haplegendsample",
@@ -260,7 +266,7 @@ pub struct Args {
     #[arg(long = "tsv2vcf", value_name = "FILE", allow_hyphen_values = true)]
     tsv2vcf: Vec<String>,
 
-    /// Columns of the input tsv file [ID,CHROM,POS,AA].
+    #[arg(help = "Columns of the input tsv file [ID,CHROM,POS,AA]")]
     #[arg(
         short = 'c',
         long = "columns",

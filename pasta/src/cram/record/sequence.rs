@@ -130,6 +130,10 @@ impl sam::alignment::record::Sequence for Sequence<'_, '_> {
             self.read_length,
         ))
     }
+
+    fn append_to(&self, dst: &mut Vec<u8>) {
+        self.extend_to(dst);
+    }
 }
 
 #[cfg(test)]
@@ -165,7 +169,12 @@ mod tests {
                 let reference = [base; 64];
                 let reference = Some(&reference[..]);
                 let sequence = Sequence::new(reference, matrix.clone(), &features, p(3), 20);
-                assert_eq!(sequence.to_vec(), sequence.iter().collect::<Vec<_>>());
+                let expected = sequence.iter().collect::<Vec<_>>();
+                assert_eq!(sequence.to_vec(), expected);
+                let mut out = b"seq:".to_vec();
+                sequence.append_to(&mut out);
+                assert_eq!(&out[..4], b"seq:");
+                assert_eq!(&out[4..], expected);
             }
         }
         // An empty read.

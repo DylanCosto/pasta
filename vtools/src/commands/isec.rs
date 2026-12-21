@@ -78,7 +78,7 @@ pub struct Args {
     /// Input VCF/BCF files, bgzipped and indexed.
     inputs: Vec<String>,
 
-    /// Treat as identical records with <snps|indels|both|all|some|none|id> [none].
+    #[arg(help = "Treat as identical records with <snps|indels|both|all|some|none|id> [none]")]
     #[arg(
         short = 'c',
         long = "collapse",
@@ -154,7 +154,7 @@ pub struct Args {
     )]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(
         short = 'O',
         long = "output-type",
@@ -191,7 +191,9 @@ pub struct Args {
     )]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(
         long = "regions-overlap",
         value_name = "0|1|2",
@@ -217,7 +219,9 @@ pub struct Args {
     )]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(
         long = "targets-overlap",
         value_name = "0|1|2",
@@ -225,7 +229,7 @@ pub struct Args {
     )]
     targets_overlap: Option<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -249,7 +253,7 @@ pub struct Args {
     )]
     write: Vec<String>,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",

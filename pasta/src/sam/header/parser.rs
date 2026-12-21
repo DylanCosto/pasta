@@ -1,13 +1,13 @@
 mod context;
 mod record;
 
-use std::{collections::HashMap, error, fmt, hash::Hash, mem, str};
+use std::{collections::HashMap, error, fmt, hash::Hash, str};
 
 use bstr::{BString, ByteSlice};
 use indexmap::IndexMap;
 
 pub(crate) use self::context::Context;
-use self::record::parse_record;
+use self::record::{parse_record, value::map::reference_sequence::parse_matching_reference};
 use super::{
     Header, Programs, ReadGroups, Record, ReferenceSequences,
     layout::{self, Kind},
@@ -72,6 +72,7 @@ pub struct Parser {
     programs: Programs,
     comments: Vec<BString>,
     binary_reference_sequences: Option<ReferenceSequences>,
+    matched_binary_prefix: usize,
     allow_other_record_types: bool,
     layout: layout::Builder,
     program_lines: HashMap<BString, usize>,
@@ -140,6 +141,7 @@ impl Parser {
         reference_sequences: ReferenceSequences,
     ) {
         self.binary_reference_sequences = Some(reference_sequences);
+        self.matched_binary_prefix = 0;
     }
 
     /// Accepts records of types other than `HD`, `SQ`, `RG`, `PG`, and `CO`, which are kept as
@@ -156,6 +158,7 @@ impl Parser {
 
     fn is_empty(&self) -> bool {
         self.header.is_none()
+            && self.matched_binary_prefix == 0
             && self.reference_sequences.is_empty()
             && self.read_groups.is_empty()
             && self.programs.as_ref().is_empty()
@@ -178,6 +181,19 @@ impl Parser {
             && let Some(version) = extract_version(src)
         {
             self.ctx = Context::from(version);
+        }
+
+        // Most BAM headers repeat the binary dictionary in the same
+        // order. Keep the original lines without building a second map.
+        if self.ctx.is_lenient()
+            && self.reference_sequences.is_empty()
+            && let Some(binary) = &mut self.binary_reference_sequences
+            && let Some((name, entry)) = binary.get_index_mut(self.matched_binary_prefix)
+            && parse_matching_reference(src, &self.ctx, name, entry).is_some()
+        {
+            self.layout.push(Kind::ReferenceSequence(name.clone()), src);
+            self.matched_binary_prefix += 1;
+            return Ok(());
         }
 
         let rewritten = self
@@ -213,6 +229,15 @@ impl Parser {
                 }
             }
             Record::ReferenceSequence(name, reference_sequence) => {
+                // The earlier matching lines are absent from the text map below.
+                if self.matched_binary_prefix != 0
+                    && let Some(binary) = &self.binary_reference_sequences
+                    && let Some(i) = binary.get_index_of(&name)
+                    && i < self.matched_binary_prefix
+                {
+                    return Err(ParseError::DuplicateReferenceSequenceName(name));
+                }
+
                 try_insert(
                     &mut self.reference_sequences,
                     name.clone(),
@@ -288,7 +313,7 @@ impl Parser {
 
         let mut header = Header {
             header: self.header,
-            reference_sequences,
+            reference_sequences: reference_sequences.into(),
             read_groups: self.read_groups,
             programs: self.programs,
             comments: self.comments,
@@ -469,31 +494,16 @@ fn strtoll(src: &[u8]) -> i128 {
 
 /// Merges the `@SQ` records into the authoritative (binary) reference sequences.
 fn merge_reference_sequences(
-    binary_reference_sequences: ReferenceSequences,
-    mut text_reference_sequences: ReferenceSequences,
+    mut binary_reference_sequences: ReferenceSequences,
+    text_reference_sequences: ReferenceSequences,
 ) -> ReferenceSequences {
-    let mut reference_sequences = ReferenceSequences::with_capacity(
-        binary_reference_sequences
-            .len()
-            .max(text_reference_sequences.len()),
-    );
-
-    for (name, mut reference_sequence) in binary_reference_sequences {
-        if let Some(text_reference_sequence) = text_reference_sequences.get_mut(&name) {
-            // Its length is already the binary length.
-            mem::swap(&mut reference_sequence, text_reference_sequence);
-        }
-
-        reference_sequences.insert(name, reference_sequence);
-    }
-
+    // IndexMap replaces existing values in place and appends text-only names.
+    // The parser already adjusted lengths to agree with the binary dictionary.
     for (name, reference_sequence) in text_reference_sequences {
-        reference_sequences
-            .entry(name)
-            .or_insert(reference_sequence);
+        binary_reference_sequences.insert(name, reference_sequence);
     }
 
-    reference_sequences
+    binary_reference_sequences
 }
 
 /// Parses a raw SAM header.
@@ -1042,6 +1052,89 @@ mod tests {
         assert!(parse_with_binary_reference_sequences("@SQ\tSN:chr3\tLN:0\n", &binary).is_err());
 
         Ok(())
+    }
+
+    #[test]
+    fn the_original_dictionary_survives_mutating_and_clearing_copies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::{num::NonZero, sync::Arc};
+        let text = "@SQ\tSN:a\tLN:2\tAS:one\n@CO\ttest\n@SQ\tSN:b\tLN:3\n";
+        let mut input = parse_with_binary_reference_sequences(text, &[("a", 2), ("b", 3)])?;
+        let mut edited = input.clone();
+        let mut cleared = input.clone();
+        let original = edited.layout().unwrap().snapshot();
+        assert!(Arc::ptr_eq(
+            &input.reference_sequences,
+            &original.reference_sequences
+        ));
+        assert!(Arc::ptr_eq(
+            &edited.reference_sequences,
+            &original.reference_sequences
+        ));
+        assert_eq!(write(&input)?, text);
+        *edited
+            .reference_sequences_mut()
+            .get_index_mut(1)
+            .unwrap()
+            .1
+            .length_mut() = NonZero::new(41).unwrap();
+        cleared.clear();
+        assert!(cleared.is_empty());
+        assert!(cleared.layout().is_none());
+        assert_eq!(write(&input)?, text);
+        assert_eq!(write(&edited)?, text.replace("LN:3", "LN:41"));
+        assert_eq!(
+            write(edited.layout().unwrap().snapshot())?.lines().count(),
+            3
+        );
+        let original = edited.layout().unwrap().snapshot();
+        assert!(!Arc::ptr_eq(
+            &edited.reference_sequences,
+            &original.reference_sequences
+        ));
+        assert_eq!(names_and_lengths(original)[1].1, 3);
+        input.clear();
+        assert_eq!(
+            names_and_lengths(edited.layout().unwrap().snapshot())[1].1,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn matching_binary_lines_keep_optional_tags_and_recheck_repeated_name_or_length()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::sam::header::record::value::map::reference_sequence::tag;
+        let refs = [("a", 2), ("b", 3), ("c", 4)];
+        let s = "@SQ\tSN:a\tLN:2\tAS:first\tAS:last\n@SQ\tSN:b\tLN:3\tAS:x\tSN:c\n";
+        let h = parse_with_binary_reference_sequences(s, &refs)?;
+        let dict = h.reference_sequences();
+        assert_eq!(dict[&b"a"[..]].other_fields()[&tag::ASSEMBLY_ID], "first");
+        assert!(dict[&b"b"[..]].other_fields().is_empty());
+        assert_eq!(dict[&b"c"[..]].other_fields()[&tag::ASSEMBLY_ID], "x");
+        assert_eq!(dict[&b"c"[..]].length().get(), 4);
+        for tail in ["\tAS:x\tLN:3", "\tSP:valid\tXY", "\t"] {
+            let text = format!("@SQ\tSN:a\tLN:2{tail}\n");
+            assert!(parse_with_binary_reference_sequences(&text, &refs).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_matching_binary_prefix_still_detects_duplicate_names() {
+        let refs = [("a", 2), ("b", 3), ("c", 4)];
+        for rest in [
+            "@SQ\tSN:a\tLN:2",
+            "@CO\tcomment\n@SQ\tSN:b\tLN:3\n@SQ\tSN:a\tLN:2",
+            "@SQ\tSN:c\tAS:x\tLN:4\n@SQ\tSN:a\tLN:0",
+            "@SQ\tSN:extra\tLN:1\n@SQ\tSN:other\tSN:a",
+        ] {
+            let text = format!("@SQ\tSN:a\tLN:2\n{rest}\n");
+            assert!(matches!(
+                parse_with_binary_reference_sequences(&text, &refs),
+                Err(ParseError::DuplicateReferenceSequenceName(name)) if name == b"a"
+            ));
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! a tab-delimited file (`-a file.tab.gz -c CHROM,POS,...`, streamed with its tabix index, or
 //! held in memory when it has END columns), or from the record itself (`-c NEW:=OLD`). The
 //! columns (`-c`) decide what is transferred and how ([`columns`]); the setters
-//! ([`setters`], [`format`]) copy values into each record. `-x` removes annotations, `-I`
+//! ([`setters`], [`format`](mod@format)) copy values into each record. `-x` removes annotations, `-I`
 //! sets IDs, `-m` marks sites, and `--rename-*` rename sequences and tags.
 
 mod columns;
@@ -114,7 +114,10 @@ pub struct Args {
     #[arg(short = 'c', long = "columns", value_name = "LIST", allow_hyphen_values = true, action = clap::ArgAction::Append)]
     columns: Vec<String>,
 
-    /// Read -c columns from FILE, one name per row, with optional --merge-logic TYPE: NAME[ TYPE].
+    #[arg(
+        help = "Read -c columns from FILE, one name per row, with optional --merge-logic TYPE: \
+        NAME[ TYPE]"
+    )]
     #[arg(short = 'C', long = "columns-file", value_name = "FILE", action = clap::ArgAction::Append)]
     columns_file: Vec<String>,
 
@@ -176,11 +179,11 @@ pub struct Args {
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(short = 'O', long = "output-type", value_name = "u|b|v|z[0-9]", action = clap::ArgAction::Append)]
     output_type: Vec<String>,
 
-    /// Matching records by <snps|indels|both|all|some|exact|id> [some].
+    #[arg(help = "Matching records by <snps|indels|both|all|some|exact|id> [some]")]
     #[arg(long = "pair-logic", visible_alias = "collapse", value_name = "STR", action = clap::ArgAction::Append)]
     pair_logic: Vec<String>,
 
@@ -192,7 +195,9 @@ pub struct Args {
     #[arg(short = 'R', long = "regions-file", value_name = "FILE")]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(long = "regions-overlap", value_name = "0|1|2", action = clap::ArgAction::Append)]
     regions_overlap: Vec<String>,
 
@@ -231,7 +236,7 @@ pub struct Args {
     )]
     remove: Option<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -245,7 +250,7 @@ pub struct Args {
     )]
     verbosity: Vec<String>,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",

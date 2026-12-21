@@ -77,6 +77,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[command(defer = true)]
 enum Command {
     /// Convert, subset, and filter VCF/BCF files.
     View(Box<commands::view::Args>),
@@ -136,13 +137,13 @@ fn print_to(out: &mut impl io::Write, args: std::fmt::Arguments<'_>, end: &str) 
 fn main() -> ExitCode {
     sigpipe::restore();
     limits::fit_arenas();
-    let args = match top_level(std::env::args_os().collect()) {
-        TopLevel::Run(args) => args,
+    let (args, parser) = match top_level(std::env::args_os().collect()) {
+        TopLevel::Run(args, parser) => (args, parser),
         TopLevel::Plugin(args) => return exit_status(plugins::run(&args)),
         TopLevel::Exit(code) => return code,
     };
     let name = args[1].to_string_lossy().into_owned();
-    let matches = match Cli::command().try_get_matches_from(&args) {
+    let matches = match parser.try_get_matches_from(&args) {
         Ok(m) => m,
         Err(e) => return clap_error(&e, &name),
     };
@@ -239,7 +240,8 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
 /// What the program's own arguments (before a subcommand's) ask for.
 enum TopLevel {
     /// Run the subcommand: `vtools NAME` and the subcommand's arguments as clap reads them.
-    Run(Vec<OsString>),
+    /// Pass the parser used to normalize short options along with the arguments.
+    Run(Vec<OsString>, Box<ClapCommand>),
     /// Run the plugin interface with the arguments after `vtools plugin`, as given (clap would
     /// drop a leading `--`, which ends bcftools' options before any plugin name).
     Plugin(Vec<OsString>),
@@ -404,7 +406,7 @@ fn top_level(mut argv: Vec<OsString>) -> TopLevel {
         let mut all = Vec::with_capacity(args.len() + 2);
         all.extend(argv[..2].iter().cloned());
         all.extend(args);
-        TopLevel::Run(all)
+        TopLevel::Run(all, Box::new(cli))
     };
     match shortopt::rewrite(&sub, &name, &argv[2..], style, on_error) {
         Parsed::Args { args, warnings } => {

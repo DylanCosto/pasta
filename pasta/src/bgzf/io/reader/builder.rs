@@ -49,6 +49,8 @@ impl Builder {
             position: 0,
             data_end: 0,
             block: Block::default(),
+            can_rewind: false,
+            history: Default::default(),
         }
     }
 }

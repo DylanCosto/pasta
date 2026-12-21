@@ -87,7 +87,7 @@ pub struct Args {
     #[arg(short = 'u')]
     uncompressed: bool,
 
-    /// Sanitize alignment fields [all].
+    #[arg(help = "Sanitize alignment fields [all]")]
     #[arg(short = 'z', long = "sanitize", default_value = "all")]
     sanitize: String,
 
@@ -104,7 +104,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 

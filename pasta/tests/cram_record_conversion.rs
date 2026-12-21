@@ -36,6 +36,8 @@ fn test_records_match_generic_conversion() -> Result<(), Box<dyn Error>> {
     let actual: Vec<RecordBuf> = reader.records(&header).collect::<io::Result<_>>()?;
 
     let mut expected = Vec::new();
+    let mut direct = Vec::new();
+    let mut sam_via_bam = Vec::new();
     let mut sam_via_view = Vec::new();
     let mut sam_via_record = Vec::new();
 
@@ -73,6 +75,9 @@ fn test_records_match_generic_conversion() -> Result<(), Box<dyn Error>> {
                 generic_bam.write_alignment_record(&header, &view)?;
                 record.encode_bam_record(&header, &mut bam_record)?;
                 assert_eq!(bam_record, generic_bam.get_ref()[size_of::<u32>()..]);
+                let encoded = bam::Record::try_from(bam_record.clone())?;
+                sam::io::Writer::new(&mut sam_via_bam).write_alignment_record(&header, &encoded)?;
+                record.append_sam_record(&header, &mut direct)?;
             }
         }
     }
@@ -80,6 +85,7 @@ fn test_records_match_generic_conversion() -> Result<(), Box<dyn Error>> {
     assert_eq!(actual.len(), records.len());
     assert_eq!(actual, expected);
     assert_eq!(sam_via_view, sam_via_record);
+    assert_eq!(direct, sam_via_bam);
 
     Ok(())
 }
@@ -174,6 +180,94 @@ fn test_records_with_required_fields_match_full_decoding() -> Result<(), Box<dyn
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn test_for_each_record_matches_owned_records() -> Result<(), Box<dyn Error>> {
+    use cram::io::reader::Tags;
+
+    let reference = reference_sequence(REFERENCE_LEN);
+    let header = header();
+    let src = write(&header, &reference, &records(&reference))?;
+
+    for tags in [Tags::All, Tags::Only(vec![Tag::from(*b"XI")])] {
+        let open = || -> io::Result<_> {
+            let mut reader = cram::io::Reader::new(&src[..]);
+            reader.set_reference_sequence_repository(repository(&reference));
+            reader.set_required_tags(tags.clone());
+            reader.read_header()?;
+            Ok(reader)
+        };
+        let expected = open()?.records(&header).collect::<io::Result<Vec<_>>>()?;
+        let mut reader = open()?;
+        let mut actual = Vec::new();
+        reader.for_each_record(&header, |record| {
+            actual.push(RecordBuf::try_from_alignment_record(&header, record)?);
+            Ok::<_, io::Error>(())
+        })?;
+        assert_eq!(actual, expected);
+
+        let mut batches = Vec::new();
+        open()?.fold_records(
+            &header,
+            std::num::NonZero::new(2).unwrap(),
+            |batch: &mut Vec<RecordBuf>, record| {
+                batch.push(RecordBuf::try_from_alignment_record(&header, record)?);
+                Ok(())
+            },
+            |batch| {
+                batches.extend(batch);
+                Ok::<_, io::Error>(())
+            },
+        )?;
+        assert_eq!(batches, expected);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_for_each_record_with_only_flags_stops_on_error() -> Result<(), Box<dyn Error>> {
+    use pasta::sam::alignment::Record as _;
+
+    let reference = reference_sequence(REFERENCE_LEN);
+    let header = header();
+    let records = records(&reference);
+    let src = write(&header, &reference, &records)?;
+    let mut reader = cram::io::Reader::new(&src[..]);
+    reader.read_header()?;
+    reader.set_required_fields(cram::io::reader::Fields::FLAGS);
+
+    let mut count = 0;
+    let result = reader.for_each_record(&header, |record| {
+        assert_eq!(record.flags()?, records[count].flags());
+        count += 1;
+        if count == 2 {
+            return Err(io::Error::other("stop"));
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "stop");
+    assert_eq!(count, 2);
+
+    Ok(())
+}
+
+#[test]
+fn test_for_each_record_while_stops_without_decoding_sequences() -> Result<(), Box<dyn Error>> {
+    let reference = reference_sequence(REFERENCE_LEN);
+    let header = header();
+    let src = write(&header, &reference, &records(&reference))?;
+    let mut reader = cram::io::Reader::new(&src[..]);
+    reader.read_header()?;
+    reader.set_required_fields(cram::io::reader::Fields::FLAGS);
+    let mut n = 0;
+    reader.for_each_record_while(&header, |_| {
+        n += 1;
+        Ok::<_, io::Error>(n < 3)
+    })?;
+    assert_eq!(n, 3);
     Ok(())
 }
 

@@ -1,12 +1,9 @@
 //! Region queries decoded on several threads.
 
 use std::{
-    collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom},
     num::NonZeroUsize,
-    panic::{self, AssertUnwindSafe},
     sync::Arc,
-    thread,
 };
 
 use crossbeam_channel::{Receiver, Sender};
@@ -15,19 +12,10 @@ use super::{index_record_intersects, record_intersects};
 use crate::core::{Region, region::Interval};
 use crate::cram::{
     self as cram, crai,
-    io::reader::{Container, Fields, MdNm, Reader, Tags},
+    io::reader::{Container, Reader, scan::Decoder},
 };
-use crate::fasta;
 use crate::sam;
-use crate::util::threads;
-
-/// Slices in flight per worker: read and not yet merged, whether queued, being decoded, or
-/// decoded and waiting for an earlier slice. This bounds memory, even behind a slow slice, while
-/// keeping the workers busy.
-pub(crate) const IN_FLIGHT_PER_WORKER: usize = 4;
-
-/// A decoded slice's accumulator, or the panic of the worker that decoded it.
-type Outcome<T> = thread::Result<io::Result<T>>;
+use crate::util::ordered;
 
 /// A slice to decode for a region: the container holding it (shared by the region's other
 /// slices in it) and its landmark.
@@ -35,15 +23,6 @@ struct Task {
     region: usize,
     container: Arc<Container>,
     landmark: u64,
-}
-
-/// What decoding a slice takes besides the slice.
-struct Decoder<'a> {
-    header: &'a sam::Header,
-    repository: fasta::Repository,
-    md_nm: MdNm,
-    fields: Fields,
-    tags: Tags,
 }
 
 impl<R> Reader<R>
@@ -59,7 +38,7 @@ where
     /// accumulator, in query order, so folding and then merging gives what folding every record
     /// of every query in turn would. A record in more than one region is folded for each. At
     /// most a few slices per worker are read and not yet merged at any time, however slow one
-    /// slice is to decode.
+    /// slice is to decode. See [`Self::set_fold_read_ahead`] to tighten that limit.
     ///
     /// Records are decoded as the reader decodes them ([`Self::set_required_fields`],
     /// [`Self::set_required_tags`], [`Self::set_md_nm`]). To read them as BAM records, encode
@@ -114,7 +93,7 @@ where
         regions: &[Region],
         workers: NonZeroUsize,
         fold: F,
-        mut merge: M,
+        merge: M,
     ) -> Result<(), E>
     where
         T: Default + Send,
@@ -124,94 +103,18 @@ where
     {
         let queries = resolve(header, regions)?;
 
-        let decoder = Decoder {
-            header,
-            repository: self.reference_sequence_repository.clone(),
-            md_nm: self.md_nm(),
-            fields: self.required_fields(),
-            tags: self.required_tags().clone(),
-        };
+        let decoder = Decoder::new(self, header);
 
-        thread::scope(|scope| {
-            // The workers start first, fewer of them when the system cannot start them all.
-            let idle = threads::start_idle_scoped(scope, workers)?;
-            let in_flight = idle.len() * IN_FLIGHT_PER_WORKER;
-            let (work_tx, work_rx) = crossbeam_channel::bounded::<(u64, Task)>(in_flight);
-            let (done_tx, done_rx) = crossbeam_channel::bounded::<(u64, Outcome<T>)>(in_flight);
-
-            for t in idle {
-                let work_rx = work_rx.clone();
-                let done_tx = done_tx.clone();
-                let (decoder, queries, fold) = (&decoder, &queries, &fold);
-
-                t.run(move || {
-                    for (id, task) in work_rx {
-                        let (reference_sequence_id, interval) = queries[task.region];
-
-                        // A panic is sent on to be raised on the calling thread in order: a
-                        // slice that never arrives would leave it waiting forever.
-                        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-                            decoder.decode(&task, reference_sequence_id, interval, fold)
-                        }));
-
-                        if done_tx.send((id, outcome)).is_err() {
-                            // The caller stopped; it reports why.
-                            break;
-                        }
-                    }
-                });
-            }
-
-            drop(work_rx);
-
-            // One permit per slice that may be in flight; this thread returns each once the
-            // slice is merged. Neither channel can then hold more than `in_flight` slices.
-            let (permits_tx, permits_rx) = crossbeam_channel::bounded(in_flight);
-
-            for _ in 0..in_flight {
-                permits_tx
-                    .send(())
-                    .expect("the permit channel has room for every permit");
-            }
-
-            {
-                let done_tx = done_tx.clone();
-                let queries = &queries;
-
-                // Returning the error drops the work channel, which stops the workers.
-                thread::Builder::new()
-                    .spawn_scoped(scope, move || {
-                        // A read error takes the place of the next task, so that it is reported
-                        // after every task before it.
-                        if let Err((id, e)) = self.send_tasks(index, queries, &permits_rx, &work_tx)
-                        {
-                            let _ = done_tx.send((id, Ok(Err(e))));
-                        }
-                    })
-                    .map_err(threads::failed)?;
-            }
-
-            // Only the threads hold this now, so the channel closes when they finish.
-            drop(done_tx);
-
-            let mut pending = BTreeMap::new();
-            let mut next = 0;
-
-            for (id, outcome) in &done_rx {
-                pending.insert(id, outcome);
-
-                while let Some(outcome) = pending.remove(&next) {
-                    let result = outcome.unwrap_or_else(|payload| panic::resume_unwind(payload));
-                    merge(result?)?;
-                    next += 1;
-
-                    // The slice is merged: let another one in. The reader may have finished.
-                    let _ = permits_tx.send(());
-                }
-            }
-
-            Ok(())
-        })
+        ordered::run(
+            workers,
+            self.fold_read_ahead,
+            |permits, tx| self.send_tasks(index, &queries, permits, tx),
+            |_: &mut (), _, task: Task| {
+                let (id, interval) = queries[task.region];
+                decoder.decode(&task, id, interval, &fold)
+            },
+            merge,
+        )
     }
 
     /// Reads the containers of every query's slices in order, sending one task per slice. A
@@ -316,29 +219,20 @@ impl Decoder<'_> {
     {
         let compression_header = task.container.compression_header()?;
         let slice = task.container.slice_at_landmark(task.landmark)?;
-        let (core_data_src, external_data_srcs) =
-            slice.decode_blocks_for(&compression_header, self.fields, &self.tags)?;
-
-        let records = slice.records_with_fields(
-            self.repository.clone(),
-            self.header,
+        self.with_records(
             &compression_header,
-            &core_data_src,
-            &external_data_srcs,
-            self.md_nm,
-            self.fields,
-            &self.tags,
-        )?;
-
-        let mut acc = T::default();
-
-        for record in &records {
-            if record_intersects(record, reference_sequence_id, interval) {
-                fold(&mut acc, task.region, record)?;
-            }
-        }
-
-        Ok(acc)
+            &slice,
+            &self.selection(&compression_header),
+            |records| {
+                let mut acc = T::default();
+                for record in records {
+                    if record_intersects(record, reference_sequence_id, interval) {
+                        fold(&mut acc, task.region, record)?;
+                    }
+                }
+                Ok(acc)
+            },
+        )
     }
 }
 

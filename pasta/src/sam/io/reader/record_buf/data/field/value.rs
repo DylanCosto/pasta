@@ -104,7 +104,7 @@ fn parse_double(src: &[u8]) -> Result<Value, ParseError> {
 }
 
 fn parse_string(src: &[u8]) -> Result<Value, ParseError> {
-    if src.iter().all(|n| matches!(n, b' '..=b'~')) {
+    if crate::sam::alignment::record::data::field::value::is_valid_string(src) {
         Ok(Value::String(src.into()))
     } else {
         Err(ParseError::InvalidString)

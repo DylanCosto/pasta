@@ -1111,6 +1111,17 @@ impl Header {
         self.special[tag as usize]
     }
 
+    /// Number of consecutive known IDs when there are no IDX holes.
+    /// Each occupied ID slot has exactly one key in the name-to-ID map.
+    #[inline]
+    pub(crate) fn dense_id_count(&self) -> usize {
+        if self.id_map.len() == self.ids.len() {
+            self.ids.len()
+        } else {
+            0
+        }
+    }
+
     /// Returns the number of slots in the ID dictionary (HTSlib's `bcf_hdr_nids`).
     #[inline]
     #[must_use]

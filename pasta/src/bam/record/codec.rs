@@ -1,5 +1,6 @@
 #![doc(hidden)]
 
+pub(crate) mod bases;
 pub mod decoder;
 pub mod encoder;
 

@@ -9,6 +9,7 @@ use std::{
 use crate::bgzf;
 use indexmap::IndexMap;
 
+pub(crate) use self::chunks::read_chunk_count;
 pub use self::chunks::read_chunks;
 use super::{initial_capacity, read_metadata, reserve_map_entry};
 use crate::csi::{

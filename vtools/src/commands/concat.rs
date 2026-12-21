@@ -147,11 +147,11 @@ pub struct Args {
     )]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(short = 'O', long = "output-type", value_name = "u|b|v|z[0-9]", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     output_type: Vec<String>,
 
-    /// Break phase set if phasing quality is lower than INT [30].
+    #[arg(help = "Break phase set if phasing quality is lower than INT [30]")]
     #[arg(
         short = 'q',
         long = "min-PQ",
@@ -186,7 +186,7 @@ pub struct Args {
     )]
     regions_overlap: Option<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -200,7 +200,7 @@ pub struct Args {
     )]
     verbosity: Option<String>,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",

@@ -30,15 +30,20 @@ impl<'c> ExternalDataReaders<'c> {
         }
     }
 
+    #[inline]
     pub fn get_mut(&mut self, id: &block::ContentId) -> Option<&mut &'c [u8]> {
         match *id {
             i @ 0..LOW_READER_COUNT_I32 => self.low_readers[i as usize].as_mut(),
-            _ => self
-                .high_readers
-                .binary_search_by_key(id, |(i, _)| *i)
-                .ok()
-                .map(|i| &mut self.high_readers[i].1),
+            _ => self.get_high_mut(id),
         }
+    }
+
+    fn get_high_mut(&mut self, id: &block::ContentId) -> Option<&mut &'c [u8]> {
+        let i = self
+            .high_readers
+            .binary_search_by_key(id, |(i, _)| *i)
+            .ok()?;
+        Some(&mut self.high_readers[i].1)
     }
 }
 
@@ -60,6 +65,7 @@ impl<'c> ExternalDataReaders<'c> {
     /// # Panics
     ///
     /// Panics if the index is not one `index_of` returned for these readers.
+    #[inline]
     pub(crate) fn get_mut_by_index(&mut self, i: usize) -> &mut &'c [u8] {
         match i.checked_sub(LOW_READER_COUNT) {
             None => self.low_readers[i]

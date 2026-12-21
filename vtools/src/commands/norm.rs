@@ -109,11 +109,13 @@ pub struct Args {
     #[arg(short = 'a', long = "atomize")]
     atomize: bool,
 
-    /// Use the star allele (*) for overlapping alleles or set to missing (.) [*].
+    #[arg(help = "Use the star allele (*) for overlapping alleles or set to missing (.) [*]")]
     #[arg(long = "atom-overlaps", value_name = "'*'|.", action = clap::ArgAction::Append)]
     atom_overlaps: Vec<String>,
 
-    /// Check REF alleles and exit (e), warn (w), exclude (x), or set (s) bad sites [e].
+    #[arg(
+        help = "Check REF alleles and exit (e), warn (w), exclude (x), or set (s) bad sites [e]"
+    )]
     #[arg(short = 'c', long = "check-ref", value_name = "e|w|x|s", action = clap::ArgAction::Append)]
     check_ref: Vec<String>,
 
@@ -159,7 +161,10 @@ pub struct Args {
     #[arg(long = "keep-sum", value_name = "TAG,..", action = clap::ArgAction::Append)]
     keep_sum: Vec<String>,
 
-    /// Split multiallelics (-) or join biallelics (+), type: snps|indels|both|any [both].
+    #[arg(
+        help = "Split multiallelics (-) or join biallelics (+), type: snps|indels|both|any \
+        [both]"
+    )]
     #[arg(
         short = 'm',
         long = "multiallelics",
@@ -169,7 +174,9 @@ pub struct Args {
     )]
     multiallelics: Vec<String>,
 
-    /// Fill in the reference (0) or missing (.) allele when splitting multiallelics [0].
+    #[arg(
+        help = "Fill in the reference (0) or missing (.) allele when splitting multiallelics [0]"
+    )]
     #[arg(long = "multi-overlaps", value_name = "0|.", action = clap::ArgAction::Append)]
     multi_overlaps: Vec<String>,
 
@@ -205,7 +212,7 @@ pub struct Args {
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(short = 'O', long = "output-type", value_name = "u|b|v|z[0-9]", action = clap::ArgAction::Append)]
     output_type: Vec<String>,
 
@@ -217,7 +224,9 @@ pub struct Args {
     #[arg(short = 'R', long = "regions-file", value_name = "FILE")]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(long = "regions-overlap", value_name = "0|1|2", action = clap::ArgAction::Append)]
     regions_overlap: Vec<String>,
 
@@ -225,7 +234,7 @@ pub struct Args {
     #[arg(short = 's', long = "strict-filter")]
     strict_filter: bool,
 
-    /// Sort order: pos,lex [pos].
+    #[arg(help = "Sort order: pos,lex [pos]")]
     #[arg(short = 'S', long = "sort", value_name = "METHOD", action = clap::ArgAction::Append)]
     sort: Vec<String>,
 
@@ -242,11 +251,13 @@ pub struct Args {
     #[arg(short = 'T', long = "targets-file", value_name = "FILE")]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(long = "targets-overlap", value_name = "0|1|2", action = clap::ArgAction::Append)]
     targets_overlap: Vec<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -261,7 +272,7 @@ pub struct Args {
     )]
     verbosity: Vec<String>,
 
-    /// Buffer for sorting lines which changed position during realignment [1000].
+    #[arg(help = "Buffer for sorting lines which changed position during realignment [1000]")]
     #[arg(
         short = 'w',
         long = "site-win",
@@ -271,7 +282,7 @@ pub struct Args {
     )]
     site_win: Vec<String>,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",

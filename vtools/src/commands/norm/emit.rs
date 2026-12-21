@@ -17,6 +17,7 @@ use pasta::{
 
 use crate::{
     output,
+    pipeline::batch_capacity,
     workers::{self, ReportPanic},
 };
 
@@ -223,7 +224,7 @@ impl Emitter {
         // directly) when it cannot start any.
         let n = NonZero::new(threads).unwrap_or(NonZero::<usize>::MIN);
         let started = threads::start(n, |count| {
-            let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(count.get() * 2);
+            let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(batch_capacity(count.get()));
             let (done_tx, done_rx) = crossbeam_channel::unbounded::<Reply>();
             let workers = threads::spawn_all(count.get(), |_| {
                 let (jobs, done, header) = (job_rx.clone(), done_tx.clone(), Arc::clone(&header));
@@ -234,7 +235,7 @@ impl Emitter {
         let Ok((workers, job_tx, done_rx)) = started else {
             return Self { pool: None, failed };
         };
-        let threads = workers.len();
+        let max_in_flight = batch_capacity(workers.len());
         Self {
             pool: Some(Pool {
                 jobs: Some(job_tx),
@@ -242,11 +243,11 @@ impl Emitter {
                 workers,
                 batch: Vec::with_capacity(BATCH_RECORDS),
                 batch_bytes: 0,
-                max_batch_bytes: (IN_FLIGHT_BYTES / (threads * 2)).max(MIN_BATCH_BYTES),
+                max_batch_bytes: (IN_FLIGHT_BYTES / max_in_flight).max(MIN_BATCH_BYTES),
                 next_seq: 0,
                 next_write: 0,
                 in_flight: 0,
-                max_in_flight: threads * 2,
+                max_in_flight,
                 pending: BTreeMap::new(),
                 stopped: false,
                 spare: Vec::new(),

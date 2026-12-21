@@ -15,37 +15,36 @@ use crate::cram::{
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Integer {
-    External {
-        block_content_id: block::ContentId,
-    },
-    Golomb {
-        offset: i32,
-        m: i32,
-    },
-    Huffman {
-        alphabet: Vec<i32>,
-        bit_lens: Vec<u32>,
-    },
-    Beta {
-        offset: i32,
-        len: u32,
-    },
-    Subexp {
-        offset: i32,
-        k: i32,
-    },
-    GolombRice {
-        offset: i32,
-        log2_m: i32,
-    },
-    Gamma {
-        offset: i32,
-    },
+    External { block_content_id: block::ContentId },
+    Golomb { offset: i32, m: i32 },
+    Huffman(CanonicalHuffmanDecoder),
+    Beta { offset: i32, len: u32 },
+    Subexp { offset: i32, k: i32 },
+    GolombRice { offset: i32, log2_m: i32 },
+    Gamma { offset: i32 },
+}
+
+// Most flag words, feature counts and mapping qualities use one or two
+// ITF8 bytes. Leave longer values and short reads to the generic decoder.
+#[inline]
+fn read_external(src: &mut &[u8]) -> io::Result<i32> {
+    match **src {
+        [b0 @ 0..=127, ref rest @ ..] => {
+            *src = rest;
+            Ok(i32::from(b0))
+        }
+        [b0 @ 128..=191, b1, ref rest @ ..] => {
+            *src = rest;
+            Ok(i32::from(u16::from_be_bytes([b0 & 0x3f, b1])))
+        }
+        _ => read_itf8(src),
+    }
 }
 
 impl<'de> Decode<'de> for Integer {
     type Value = i32;
 
+    #[inline]
     fn decode(
         &self,
         core_data_reader: &mut BitReader<'de>,
@@ -55,23 +54,28 @@ impl<'de> Decode<'de> for Integer {
             Self::External { block_content_id } => {
                 let src = external_data_readers
                     .get_mut(block_content_id)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("missing external block: {block_content_id}"),
-                        )
-                    })?;
+                    .ok_or_else(|| missing_external(*block_content_id))?;
 
-                read_itf8(src)
+                read_external(src)
             }
-            Self::Huffman { alphabet, bit_lens } => {
-                if let [symbol] = alphabet[..] {
-                    Ok(symbol)
-                } else {
-                    let decoder = CanonicalHuffmanDecoder::new(alphabet, bit_lens)?;
-                    decoder.decode(core_data_reader)
-                }
-            }
+            Self::Huffman(decoder) => decoder.decode(core_data_reader),
+            _ => self.decode_core(core_data_reader),
+        }
+    }
+}
+
+#[cold]
+fn missing_external(id: block::ContentId) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("missing external block: {id}"),
+    )
+}
+
+impl Integer {
+    fn decode_core(&self, core_data_reader: &mut BitReader<'_>) -> io::Result<i32> {
+        match self {
+            Self::External { .. } | Self::Huffman(_) => unreachable!("handled in decode"),
             Self::Beta { offset, len } => decode_beta(core_data_reader, *offset, *len),
             Self::Subexp { offset, k } => decode_subexp(core_data_reader, *offset, *k),
             Self::Gamma { offset } => decode_gamma(core_data_reader, *offset),
@@ -185,8 +189,9 @@ impl Encode<'_> for Integer {
                 write_itf8(dst, value)
             }
             // A code of one symbol takes no bits, e.g., the length of a tag value of a fixed size.
-            Self::Huffman { alphabet, bit_lens } if bit_lens[..] == [0] => {
-                if alphabet[..] == [value] {
+            Self::Huffman(decoder) if decoder.bit_lens() == [0] => {
+                let alphabet = decoder.alphabet();
+                if alphabet == [value] {
                     Ok(())
                 } else {
                     Err(io::Error::new(
@@ -208,6 +213,21 @@ impl Encode<'_> for Integer {
 mod tests {
     use super::*;
     use crate::cram::container::compression_header::Encoding;
+
+    #[test]
+    fn external_integers_match_stream_reads_including_truncation() {
+        for b in 0..=u8::MAX {
+            let bytes = [b, 0x81, 0xcd, 0xfd, 0x4c, 0x26];
+            for n in 0..=bytes.len() {
+                let (mut actual, mut expected) = (&bytes[..n], &bytes[..n]);
+                assert_eq!(
+                    read_external(&mut actual).map_err(|e| e.kind()),
+                    read_itf8(&mut expected).map_err(|e| e.kind())
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn test_decode() -> io::Result<()> {
@@ -239,10 +259,7 @@ mod tests {
         )?;
         t(
             None,
-            &Encoding::new(Integer::Huffman {
-                alphabet: vec![0x4e],
-                bit_lens: vec![0],
-            }),
+            &Encoding::new(Integer::Huffman(CanonicalHuffmanDecoder::constant(0x4e))),
             0x4e,
         )?;
         t(None, &Encoding::new(Integer::Beta { offset: 1, len: 3 }), 3)?;
@@ -348,19 +365,14 @@ mod tests {
 
         t(
             &[0x01],
-            Integer::Huffman {
-                alphabet: Vec::new(),
-                bit_lens: Vec::new(),
-            },
+            Integer::Huffman(CanonicalHuffmanDecoder::new(Vec::new(), Vec::new()).unwrap()),
             io::ErrorKind::InvalidData,
         );
-        t(
-            &[0x01],
-            Integer::Huffman {
-                alphabet: vec![1, 2],
-                bit_lens: vec![1, 40],
-            },
-            io::ErrorKind::InvalidData,
+        assert_eq!(
+            CanonicalHuffmanDecoder::new(vec![1, 2], vec![1, 40])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
         );
 
         t(
@@ -450,10 +462,7 @@ mod tests {
             &[0x0d],
         )?;
 
-        let constant = Encoding::new(Integer::Huffman {
-            alphabet: vec![4],
-            bit_lens: vec![0],
-        });
+        let constant = Encoding::new(Integer::Huffman(CanonicalHuffmanDecoder::constant(4)));
         t(&constant, 4, &[], &[])?;
         assert!(matches!(
             t(&constant, 2, &[], &[]),

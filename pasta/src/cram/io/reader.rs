@@ -10,6 +10,7 @@ mod multithreaded_records;
 pub(crate) mod num;
 pub(crate) mod query;
 mod records;
+mod scan;
 
 use std::{
     io::{self, Read, Seek, SeekFrom},
@@ -60,6 +61,7 @@ pub struct Reader<R> {
     md_nm: MdNm,
     required_fields: Fields,
     required_tags: Tags,
+    fold_read_ahead: Option<usize>,
 }
 
 impl<R> Reader<R> {
@@ -226,6 +228,29 @@ where
         self.required_tags = tags;
     }
 
+    /// Limits the number of tasks read ahead of the active workers in
+    /// [whole-file](Self::fold_records) and [indexed](Self::fold_queries) folds.
+    ///
+    /// A task is one container for a whole-file scan or one slice for a query.
+    /// The limit includes completed tasks waiting to merge in file order.
+    /// Pass `Some(0)` for at most one task per worker, or `Some(n)` to allow
+    /// `n` more tasks in total, up to the default of four tasks per worker.
+    /// `None` restores the default. A smaller window can save memory when
+    /// each accumulator holds a large output buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pasta::cram;
+    ///
+    /// let mut reader = cram::io::Reader::new(&[][..]);
+    /// // With four workers, keep at most six containers in flight.
+    /// reader.set_fold_read_ahead(Some(2));
+    /// ```
+    pub fn set_fold_read_ahead(&mut self, extra: Option<usize>) {
+        self.fold_read_ahead = extra;
+    }
+
     /// Returns a CRAM header reader.
     ///
     /// # Examples
@@ -365,6 +390,67 @@ where
     /// ```
     pub fn records<'r, 'h: 'r>(&'r mut self, header: &'h sam::Header) -> Records<'r, 'h, R> {
         Records::new(self, header)
+    }
+
+    /// Calls `f` on each remaining record in file order, borrowing from one decoded slice at a time.
+    ///
+    /// The stream must be at the start of a container. Only the [required fields] and
+    /// [tags] are decoded. This avoids creating an owned [`sam::alignment::RecordBuf`] for
+    /// every record. Copy any values that need to outlive the callback.
+    ///
+    /// [required fields]: Self::set_required_fields
+    /// [tags]: Self::set_required_tags
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, decode, or callback error. The whole current container
+    /// has already been read when a callback fails. Its remaining records are skipped.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{fs::File, io};
+    /// use pasta::{cram::{self, io::reader::Fields}, sam::alignment::Record as _};
+    ///
+    /// let mut reader = cram::io::Reader::new(File::open("sample.cram")?);
+    /// let header = reader.read_header()?;
+    /// reader.set_required_fields(Fields::FLAGS);
+    /// let mut mapped = 0u64;
+    /// reader.for_each_record(&header, |record| {
+    ///     mapped += u64::from(!record.flags()?.is_unmapped());
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn for_each_record<F, E>(&mut self, header: &sam::Header, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&crate::cram::Record<'_>) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.for_each_record_while(header, |record| f(record).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_record`], stopping when `f` returns `Ok(false)`.
+    ///
+    /// The reader is then at the next container, even when the callback stopped
+    /// partway through a slice. Use [`Self::records`] to pause and resume per record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, decode, or callback error.
+    pub fn for_each_record_while<F, E>(&mut self, header: &sam::Header, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&crate::cram::Record<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        let decoder = scan::Decoder::new(self, header);
+        let mut container = Container::default();
+        while self.read_container(&mut container)? != 0 {
+            if !decoder.visit_records(&container, &mut f)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Returns an iterator over records starting from the current stream position that decodes

@@ -211,6 +211,9 @@ impl Record {
     /// Marks every INFO field for removal in one pass (what bcftools annotate `-x INFO` does),
     /// updating `rlen` when END or SVLEN was among them.
     pub fn remove_all_info(&mut self, header: &Header) {
+        if self.n_info == 0 {
+            return;
+        }
         let end = header.special_id(SpecialTag::End).map(|i| i as i32);
         let svlen = header.special_id(SpecialTag::Svlen).map(|i| i as i32);
         let mut rlen_tag = false;

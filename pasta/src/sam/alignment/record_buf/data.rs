@@ -2,7 +2,7 @@
 
 pub mod field;
 
-use std::{io, mem};
+use std::{io, mem, ops::ControlFlow};
 
 use self::field::Value;
 use crate::sam::alignment::record::data::field::Tag;
@@ -58,6 +58,56 @@ impl Data {
     /// ```
     pub fn clear(&mut self) {
         self.0.clear();
+    }
+
+    /// Reuse the previous record's fields in the order they appear in the input.
+    /// The callback consumes a matching field and returns `Continue(())`. On
+    /// mismatch it leaves the input untouched and returns `Break` with the next
+    /// tag, if available. Discard any failed field with the unused tail.
+    pub(crate) fn update_prefix<E>(
+        &mut self,
+        mut update: impl FnMut(Tag, &mut Value) -> Result<ControlFlow<Option<Tag>>, E>,
+    ) -> Result<(), E> {
+        let mut i = 0;
+        while let Some((tag, dst)) = self.0.get_mut(i) {
+            match update(*tag, dst) {
+                Ok(ControlFlow::Continue(())) => i += 1,
+                Ok(ControlFlow::Break(Some(t))) if self.align_field(i, t) => {}
+                result => {
+                    self.0.truncate(i);
+                    return result.map(|_| ());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Keep this search out of the loop for records with identical tag order.
+    #[inline(never)]
+    fn align_field(&mut self, i: usize, tag: Tag) -> bool {
+        // Bound the search and the number of entries moved by an insertion.
+        // Longer tails still use the normal decoder on a layout change.
+        const MAX_TAIL: usize = 32;
+        let (used, rest) = self.0.split_at_mut(i);
+        if rest.len() > MAX_TAIL {
+            return false;
+        }
+        if let Some(j) = rest.iter().position(|(t, _)| *t == tag) {
+            if j == 0 {
+                return false;
+            }
+            rest.swap(0, j);
+        } else {
+            // Let the normal insertion path handle a duplicate after it has
+            // parsed the entire value, including any errors in that value.
+            if used.iter().any(|(t, _)| *t == tag) {
+                return false;
+            }
+            // Create a slot without allocating a value. The retry fills it
+            // from the input, or truncates it on error.
+            self.0.insert(i, (tag, Value::UInt8(0)));
+        }
+        true
     }
 
     /// Returns a reference to the value of the given tag.

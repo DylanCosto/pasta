@@ -11,7 +11,7 @@ use crate::cram::{
             },
         },
     },
-    huffman,
+    huffman::CanonicalHuffmanDecoder,
     io::reader::{
         collections::read_array,
         num::{read_itf8, read_itf8_as},
@@ -24,10 +24,7 @@ pub fn read_byte_encoding(src: &mut &[u8]) -> io::Result<Encoding<Byte>> {
             let block_content_id = read_external_codec(src)?;
             Ok(Encoding::new(Byte::External { block_content_id }))
         }
-        Kind::Huffman => {
-            let (alphabet, bit_lens) = read_huffman_codec(src)?;
-            Ok(Encoding::new(Byte::Huffman { alphabet, bit_lens }))
-        }
+        Kind::Huffman => Ok(Encoding::new(Byte::Huffman(read_huffman_codec(src)?))),
         Kind::Beta => {
             let (offset, len) = read_beta_codec(src)?;
             Ok(Encoding::new(Byte::Beta { offset, len }))
@@ -49,10 +46,7 @@ pub fn read_integer_encoding(src: &mut &[u8]) -> io::Result<Encoding<Integer>> {
             let (offset, m) = read_golomb_codec(src)?;
             Ok(Encoding::new(Integer::Golomb { offset, m }))
         }
-        Kind::Huffman => {
-            let (alphabet, bit_lens) = read_huffman_codec(src)?;
-            Ok(Encoding::new(Integer::Huffman { alphabet, bit_lens }))
-        }
+        Kind::Huffman => Ok(Encoding::new(Integer::Huffman(read_huffman_codec(src)?))),
         Kind::Beta => {
             let (offset, len) = read_beta_codec(src)?;
             Ok(Encoding::new(Integer::Beta { offset, len }))
@@ -170,7 +164,7 @@ fn read_byte_array_stop_codec(src: &mut &[u8]) -> io::Result<(u8, block::Content
     Ok((*stop_byte, block_content_id))
 }
 
-fn read_huffman_codec(src: &mut &[u8]) -> io::Result<(Vec<i32>, Vec<u32>)> {
+fn read_huffman_codec(src: &mut &[u8]) -> io::Result<CanonicalHuffmanDecoder> {
     let mut args = read_array(src)?;
 
     let alphabet_size: usize = read_itf8_as(&mut args)?;
@@ -189,9 +183,7 @@ fn read_huffman_codec(src: &mut &[u8]) -> io::Result<(Vec<i32>, Vec<u32>)> {
         })
         .collect::<io::Result<Vec<_>>>()?;
 
-    huffman::validate(&alphabet, &bit_lens)?;
-
-    Ok((alphabet, bit_lens))
+    CanonicalHuffmanDecoder::new(alphabet, bit_lens)
 }
 
 fn read_beta_codec(src: &mut &[u8]) -> io::Result<(i32, u32)> {
@@ -310,9 +302,9 @@ mod tests {
             0,  // 0
         ];
 
-        let (alphabet, bit_lens) = read_huffman_codec(&mut &src[..])?;
-        assert_eq!(alphabet, [65]);
-        assert_eq!(bit_lens, [0]);
+        let decoder = read_huffman_codec(&mut &src[..])?;
+        assert_eq!(decoder.alphabet(), [65]);
+        assert_eq!(decoder.bit_lens(), [0]);
 
         let src = [
             4,  // args.len

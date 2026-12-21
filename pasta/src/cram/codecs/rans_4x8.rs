@@ -52,6 +52,23 @@ mod tests {
     }
 
     #[test]
+    fn order_one_contexts_across_the_lookup_threshold() -> io::Result<()> {
+        // Include context 255 and a tail in the last lane on either side
+        // of the switch from row indexes to direct lookups.
+        for n in [8191, 8192, 8193] {
+            for alphabet in [2, 256] {
+                let src: Vec<_> = (0..n)
+                    .map(|i| (255 - (i * 17 + i / 256) % alphabet) as u8)
+                    .collect();
+                let encoded = encode(Order::One, &src)?;
+                assert_eq!(decode(&encoded)?, src);
+                assert!(decode(&encoded[..encoded.len() - 1]).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_self() -> io::Result<()> {
         let src = b"noodles";
         let options = [Order::Zero, Order::One];

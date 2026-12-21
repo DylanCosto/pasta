@@ -5,7 +5,7 @@ use std::io;
 use crate::sam::alignment::record::data::field::value::{Array, array::Subtype};
 
 use crate::bam::record::codec::encoder::num::{
-    write_f32_le, write_i8, write_i16_le, write_i32_le, write_u8, write_u16_le, write_u32_le,
+    write_f32_le, write_i8, write_i16_le, write_i32_le, write_u16_le, write_u32_le,
 };
 
 use self::subtype::write_subtype;
@@ -22,11 +22,7 @@ pub fn write_array(dst: &mut Vec<u8>, array: &Array) -> io::Result<()> {
         }
         Array::UInt8(values) => {
             write_header(dst, Subtype::UInt8, values.len())?;
-
-            for result in values.iter() {
-                let n = result?;
-                write_u8(dst, n);
-            }
+            values.append_to(dst)?;
         }
         Array::Int16(values) => {
             write_header(dst, Subtype::Int16, values.len())?;

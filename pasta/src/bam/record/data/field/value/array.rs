@@ -34,15 +34,12 @@ fn decode_length(src: &mut &[u8]) -> io::Result<usize> {
 pub(crate) fn decode_raw_array<'a>(src: &mut &'a [u8], subtype: Subtype) -> io::Result<&'a [u8]> {
     let n = decode_length(src)?;
 
-    let len = match subtype {
-        Subtype::Int8 => n,
-        Subtype::UInt8 => n,
-        Subtype::Int16 => n * mem::size_of::<i16>(),
-        Subtype::UInt16 => n * mem::size_of::<u16>(),
-        Subtype::Int32 => n * mem::size_of::<i32>(),
-        Subtype::UInt32 => n * mem::size_of::<u32>(),
-        Subtype::Float => n * mem::size_of::<f32>(),
+    let width = match subtype {
+        Subtype::Int8 | Subtype::UInt8 => 1,
+        Subtype::Int16 | Subtype::UInt16 => mem::size_of::<u16>(),
+        Subtype::Int32 | Subtype::UInt32 | Subtype::Float => mem::size_of::<u32>(),
     };
+    let len = n.checked_mul(width).ok_or(io::ErrorKind::UnexpectedEof)?;
 
     src.split_off(..len)
         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))

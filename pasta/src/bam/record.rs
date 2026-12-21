@@ -184,7 +184,28 @@ impl Record {
         self.as_record_ref().data()
     }
 
-    fn as_record_ref(&self) -> RecordRef<'_> {
+    /// Decodes the record into `dst` as in [`RecordRef::decode_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on malformed data. A failed decode can partially
+    /// update `dst`.
+    pub fn decode_into(&self, dst: &mut sam::alignment::RecordBuf) -> io::Result<()> {
+        self.as_record_ref().decode_into(dst)
+    }
+
+    /// Appends one SAM line, including the newline, as in [`RecordRef::append_sam_record`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error and restores the buffer length if the record cannot
+    /// be formatted using `header`.
+    pub fn append_sam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> io::Result<()> {
+        self.as_record_ref().append_sam_record(header, dst)
+    }
+
+    /// Borrows the encoded record without copying its bytes.
+    pub fn as_record_ref(&self) -> RecordRef<'_> {
         // SAFETY: The inner buffer was validated to look record-like on read.
         RecordRef::new_unchecked(&self.0)
     }
@@ -325,18 +346,11 @@ impl sam::alignment::Record for Record {
     }
 
     fn alignment_span(&self) -> Option<io::Result<usize>> {
-        use sam::alignment::record::Cigar as _;
-
-        match self.cigar().alignment_span() {
-            Ok(0) => None,
-            Ok(span) => Some(Ok(span)),
-            Err(e) => Some(Err(e)),
-        }
+        self.as_record_ref().alignment_span()
     }
 
     fn cigar_ref(&self) -> sam::alignment::record::CigarRef<'_> {
-        let src = self.cigar().as_bytes();
-        sam::alignment::record::CigarRef::FourBytePacked(src)
+        self.as_record_ref().encoded_cigar()
     }
 
     fn mate_reference_sequence_id<'r, 'h: 'r>(
@@ -359,12 +373,7 @@ impl sam::alignment::Record for Record {
     }
 
     fn sequence_ref(&self) -> sam::alignment::record::SequenceRef<'_> {
-        use sam::alignment::record::sequence_ref::FourBitPacked;
-
-        let sequence = self.sequence();
-        let src = sequence.as_bytes();
-        let base_count = sequence.len();
-        sam::alignment::record::SequenceRef::FourBitPacked(FourBitPacked::new(src, base_count))
+        self.as_record_ref().encoded_sequence()
     }
 
     fn quality_scores(&self) -> Box<dyn sam::alignment::record::QualityScores + '_> {
@@ -372,8 +381,7 @@ impl sam::alignment::Record for Record {
     }
 
     fn quality_scores_ref(&self) -> sam::alignment::record::QualityScoresRef<'_> {
-        let src = self.quality_scores().as_bytes();
-        sam::alignment::record::QualityScoresRef::Raw(src)
+        self.as_record_ref().encoded_quality_scores()
     }
 
     fn data(&self) -> Box<dyn sam::alignment::record::Data<'_> + '_> {
@@ -381,14 +389,7 @@ impl sam::alignment::Record for Record {
     }
 
     fn data_ref(&self) -> sam::alignment::record::DataRef<'_> {
-        let data = self.data();
-
-        // Raw data is used as is unless it holds the CIGAR.
-        if data.holds_cigar() {
-            sam::alignment::record::DataRef::Data(Box::new(data))
-        } else {
-            sam::alignment::record::DataRef::TypedMapEncoded(data.as_bytes())
-        }
+        self.as_record_ref().encoded_data()
     }
 }
 

@@ -2,6 +2,8 @@ mod reference_sequence;
 
 use std::io::{self, Read};
 
+use indexmap::map::Entry;
+
 use crate::sam::header::ReferenceSequences;
 
 use self::reference_sequence::read_reference_sequence;
@@ -27,14 +29,17 @@ where
         let (name, reference_sequence) = read_reference_sequence(reader)?;
 
         // A duplicate name would shift the reference sequence IDs that follow it.
-        if reference_sequences.contains_key(&name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Duplicate entry \"{name}\" in target list"),
-            ));
+        match reference_sequences.entry(name) {
+            Entry::Vacant(e) => {
+                e.insert(reference_sequence);
+            }
+            Entry::Occupied(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Duplicate entry \"{}\" in target list", e.key()),
+                ));
+            }
         }
-
-        reference_sequences.insert(name, reference_sequence);
     }
 
     Ok(reference_sequences)

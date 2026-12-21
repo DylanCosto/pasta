@@ -257,11 +257,11 @@ struct General {
     #[arg(short = 'o', long = "output", value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(short = 'O', long = "output-type", action = clap::ArgAction::Append)]
     output_type: Vec<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -273,7 +273,9 @@ struct General {
     #[arg(short = 'R', long = "regions-file")]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(long = "regions-overlap", action = clap::ArgAction::Append)]
     regions_overlap: Vec<String>,
 
@@ -285,7 +287,9 @@ struct General {
     #[arg(short = 'T', long = "targets-file")]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(long = "targets-overlap", action = clap::ArgAction::Append)]
     targets_overlap: Vec<String>,
 
@@ -309,7 +313,7 @@ struct General {
     )]
     verbosity: Vec<String>,
 
-    /// Automatically index the output files [off].
+    #[arg(help = "Automatically index the output files [off]")]
     #[arg(
         short = 'W',
         long = "write-index",

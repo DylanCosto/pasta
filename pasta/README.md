@@ -22,6 +22,219 @@ Add [pasta-hts](https://crates.io/crates/pasta-hts) to `Cargo.toml` and import i
 pasta = { package = "pasta-hts", version = "0.10.0" }
 ```
 
+## Choosing a scan
+
+The APIs below are in the source checkout, pending release. Run the
+[scan example](examples/scan.rs) from the workspace root.
+
+```sh
+cargo run --release -p pasta-hts --example scan -- alignments long-reads.bam 8
+cargo run --release -p pasta-hts --example scan -- ml-sum long-reads.cram 8
+cargo run --release -p pasta-hts --example scan -- bam sample.bam
+cargo run --release -p pasta-hts --example scan -- bam long-reads.bam 4
+cargo run --release -p pasta-hts --example scan -- bam-indexed long-reads.bam 16
+cargo run --release -p pasta-hts --example scan -- cram sample.cram
+cargo run --release -p pasta-hts --example scan -- cram-fold sample.cram 4
+# This indexed mode checks every block.
+cargo run --release -p pasta-hts --example scan -- cram-indexed-checked long-reads.cram 4
+# Both commands below skip the CRCs of unused external blocks.
+cargo run --release -p pasta-hts --example scan -- cram-select long-reads.cram 4
+cargo run --release -p pasta-hts --example scan -- cram-indexed long-reads.cram 16
+cargo run --release -p pasta-hts --example scan -- sites cohort.vcf.gz
+cargo run --release -p pasta-hts --example scan -- gt cohort.bcf
+cargo run --release -p pasta-hts --example scan -- ac cohort.bcf
+cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
+```
+
+| To compute | Use | What the reader does |
+|---|---|---|
+| A parallel scan over SAM, BAM or CRAM | `util::alignment::io::ParallelReader` | Detects the format. Use `fold_flags` for FLAG and MAPQ or `fold_records` for borrowed alignments. |
+| A FLAG or MAPQ count on BAM | `bam::io::Reader::for_each_core` | Reads 32 fixed bytes per record. A long record can span many BGZF blocks without requiring a buffer for its payload. |
+| A read name, CIGAR, sequence or tag from BAM | `bam::io::Reader::for_each_record` | Borrows a `RecordRef` from the current block and reuses scratch space when a record crosses a block boundary. |
+| A BAM or CRAM array such as `ML:B:C` | BAM `record.data().get_raw_array(b"ML")` or CRAM `record.get_raw_array(b"ML")` | Borrows the subtype and element bytes. Check the subtype before using the bytes. Wider elements are little-endian and may be unaligned. |
+| A BAM filter that needs owned records for hits | Inspect `RecordRef` first, then call `decode_into(&mut dst)` on hits | Reuses a `sam::alignment::RecordBuf`. Variable fields on skipped rows are not fully decoded or validated. |
+| A whole indexed BAM on fast storage | `bam::io::fold_indexed_chunks` | Each worker reads independent record ranges. Uses BAI or CSI split points and includes unplaced records. |
+| Expensive per-record work on BAM | `bam::io::Reader::fold_records` | Copies batches of checked encoded records to workers, then merges results in order. |
+| A FLAG or MAPQ count on CRAM | `set_required_fields(Fields::FLAGS \| Fields::MAPPING_QUALITY)`, then `for_each_record` | Decodes the requested fields and their dependencies. Use `set_required_tags` for a tag subset. |
+| An indexed CRAM scan with all block checks | `fold_indexed_records` | Each worker reads complete containers from its own handle. Uses CRAI offsets and checks their coverage. |
+| Selected CRAM fields on a seekable file | `fold_selected_records` or `fold_indexed_selected_records` | Skip unneeded external payloads **and their checksums**. The second uses CRAI for independent reads. |
+| A summary per CRAM container | `fold_records` | Decodes containers on workers and merges the results in file order. Put ordered output in the merge callback. Use `for_each_slice` to work on borrowed batches serially. |
+| Site positions and alleles in VCF or BCF | `variant::io::Reader::for_each_record` with `Unpack::STR` | Stops parsing VCF after QUAL. BCF still reads and checks both blocks. |
+| Genotypes or a single FORMAT field | `Unpack::empty()` with `get_genotypes` or `format_column` | Parses complete rows. Reuse a `Vec<i32>` for widened GT values or borrow the encoded column, including its per-sample padding. |
+| Counts for each allele | `variant::utils::calc_ac` with `AcSource::Genotypes` | Counts the packed GT values and validates allele indexes. Reuse the count vector between records. |
+| A summary per VCF or BCF batch | `variant::io::Reader::fold_records` | Decodes independent batches against a fixed header and merges in file order. Use `for_each_record` if undeclared VCF fields should extend the header. |
+| A SAM count that only needs fields through TLEN | `sam::io::Reader::read_normalized_record_prefix` | Consumes SEQ, QUAL and the optional fields without copying or validating them. They are missing from the returned record. |
+| SAM input with parallel processing | `sam::io::Reader::fold_normalized_records` | Normalizes reference names in input order and processes independent batches. Use `fold_normalized_records_shared` to let idle workers help with BGZF. |
+| BAM output from CRAM | `cram::Record::append_bam_record` | Appends the size and encoded body to a reusable buffer. Use `fold_records_shared` to help with BGZF output compression while waiting for CRAM input. |
+| SAM output from BAM or CRAM | `append_sam_record` on a complete record | Appends a newline-terminated record to a reusable byte buffer. Configure the CRAM reference repository when needed. |
+
+From the repository root, run `python3 benchmarks/tune.py reads.bam`
+to compare worker settings on your own data. Pass `--help` for the ML
+task, sequential hint and index options.
+
+For the `alignments` example, start with
+`util::alignment::io::reader::Builder::build_parallel_from_path`. Use
+`build_parallel_from_reader` for a pipe or another owned stream. The worker
+count covers record processing and parallel BGZF decompression. Reading,
+staging and merging can use additional threads. Call `read_header` once, then
+fold into a fresh accumulator per batch. The merge callback runs on the caller
+in input order. Prefixes of failed batches can be lost, and read-ahead can
+advance the source beyond an error.
+
+For a whole file on Linux, try `util::io::open_sequential(path)?` with
+`build_parallel_from_reader`. The `alignments-seq` and `ml-sum-seq`
+example modes do this. Compare them with `alignments` and `ml-sum` on
+your own storage. The hint only requests sequential access on a new
+handle. It adds no threads and leaves checksum verification unchanged.
+For large files, `util::io::PrefetchedFile::open(path)?` also requests
+data a few MiB ahead of each read. Try the `alignments-prefetch` and
+`ml-sum-prefetch` example modes. The extra hints may increase CPU time.
+Use an ordinary handle for random queries. Outside Linux all three modes
+use ordinary file I/O.
+
+On SAM, `fold_flags` normalizes the placement fields and skips copying the
+sequence, quality scores and tags. For BAM it skips the body after checking the fixed
+fields and frame length. On CRAM it reads FLAG and MAPQ and checks all block
+CRCs without a reference. For other fields use `fold_records`. Inspect each
+`util::alignment::RecordRef` through `as_record()`, match its native variant
+to borrow an array, or use `decode_into(&header, &mut dst)` for a reusable
+owned copy. For reference-based CRAM configure the builder's reference
+repository before decoding sequence. `set_cram_projection` limits the fields
+and tags returned on CRAM. It has no effect on `fold_flags`.
+
+The `ml-sum` example sums the bytes of `ML:B:C` as a consistency check.
+It borrows contiguous arrays on BAM and CRAM, reads decimal values on
+SAM and skips records without the tag. The CRAM projection requests
+only that tag and its dependencies. Try it on the same alignments stored
+in several formats. A matching sum checks one column, so use a full
+record comparison to check a conversion.
+
+A VCF projection skips validation of the omitted columns. Use `Unpack::ALL`
+for a complete decode, particularly if overlap depends on INFO/END, SVLEN
+or FORMAT/LEN. A CRAM projection can leave other fields at their defaults.
+Request all the fields you intend to read or write before decoding.
+Unpacking a projected VCF record later leaves skipped fields empty.
+
+The `gt`, `ac` and `ac-fold` examples all count non-reference alleles on
+well-formed inputs. Use `gt` if you need individual calls, `ac` for aggregate
+counts, and `ac-fold` when decoding records in parallel pays off. The last
+argument to `ac-fold` specifies decoding workers. The example also assigns
+two workers to BGZF decompression. For custom parallel readers,
+`read_vcf_batch` and `read_bcf_batch` return batches ending at record boundaries.
+
+A record borrow lasts for the callback. Copy the values you retain, or use
+the owned iterator for whole records. To stop early, use `for_each_record_while`.
+BAM and variant scans resume at the next record. CRAM resumes at the next
+container, skipping the rest of the one already read.
+
+The `cram` and `cram-fold` examples count mapped records with MAPQ at
+least 30. They need neither a FASTA nor an index. A flags or mapping-quality
+scan uses compact rows for mate resolution when the file layout allows it.
+For small inputs try the serial callback first. For large inputs with many
+containers, try `cram-fold` with several workers.
+
+For scans that only need a few CRAM fields, choose `set_required_fields`
+and `set_required_tags` before scanning. Use `fold_records` to verify every
+block's CRC on a single input stream. On immutable files with a complete
+matching CRAI, `fold_indexed_records` also verifies all blocks and lets
+each worker read whole containers from a separate handle. The example
+mode is `cram-indexed-checked`. This can help when data is cached or the
+storage handles concurrent reads well. Compare it with `cram-fold` on
+your own files. Open the same file independently in each worker. Cloning
+a file handle can share its position.
+
+On immutable, seekable input, `fold_selected_records` can seek
+past unused external blocks. It still checks headers and the blocks it reads.
+Try `cram-select` for this path. `cram-indexed` also looks for a `.cram.crai`
+beside the input. Both modes skip checksums for the payloads they skip.
+`fold_indexed_selected_records` uses a complete matching CRAI and a fresh
+stream per worker. An 8 KiB `BufReader` limits unnecessary read-ahead. Gains
+depend on the file's block layout, caching and storage latency. To try
+smaller read-ahead on Linux, use `util::io::open_random_access` for each
+handle as in `cram-indexed-random`. This mode also skips checksums for
+unselected external blocks.
+
+If each CRAM fold result holds many MiB of output, use
+`reader.set_fold_read_ahead(Some(2))`. Four workers then allow at most
+six unmerged tasks, including completed results waiting for earlier ones.
+A task is a container for `fold_records` and a slice for `fold_queries`.
+`None` restores the default limit of four tasks per worker.
+
+For long BAM reads, use the optional worker count in the `bam` example
+to decompress BGZF in parallel. `for_each_core` still decompresses and
+checks the full stream. It validates the record framing and declared
+lengths before handing the callback a `bam::RecordCore`. This includes
+coordinates, flags, MAPQ, stored sequence length, mate coordinates and
+template length. It skips parsing the variable fields. Use
+`for_each_core_while` to stop at a record boundary, or `record.core()`
+to get the same view from a `RecordRef`.
+
+Set the number of BGZF workers separately from the number of
+`fold_records` workers. Start with `for_each_record` and the workers on
+BGZF. Splitting the workers can help if the callback does expensive work
+such as SAM formatting. Copying batches can slow down light predicates
+or a decode dominated by inflation. Compare `bam-decode` and `bam-decode-fold`
+on your own inputs with the [benchmark suite](../benchmarks/README.md).
+With `bgzf::io::MultithreadedReader`, try `fold_records_shared` to let
+idle batch workers decompress queued blocks. For a four-worker budget,
+two workers in the reader plus two in the fold can process batches and
+help with decompression. The fold still copies records into batches.
+Both BAM folds support `reader.set_fold_read_ahead(Some(2))` to allow
+just two batches beyond the active workers. This can reduce memory use
+when each batch produces a large buffer of SAM text. A single long record
+always fits in its batch, which can grow beyond the usual size.
+
+The `bam-indexed` example looks for `.bam.bai` and then `.bam.csi`.
+With either index, `bam::io::fold_indexed_chunks`
+can split the file on record boundaries and give each worker its own BGZF
+reader. The callback receives a BAM reader already at a record boundary.
+Scan to EOF inside each callback. It sees one chunk, and the caller merges
+the results in file order. Every record is included once. This path can
+use more memory for per-worker decoded records and may read extra bytes at
+chunk boundaries. Sparse indexes limit the available parallelism.
+
+For both whole-file indexed folds, use a matching index and independent
+streams from `File::open` on the same immutable file. `File::try_clone`
+shares a file position and is unsuitable.
+
+To share BGZF workers across streams, create one `bgzf::io::WorkerPool`.
+Pass it to `MultithreadedReader::with_worker_pool` and the writer builder's
+`set_worker_pool`. To reuse workers from an existing multithreaded reader,
+call `reader.worker_pool()`. This returns `None` before deferred startup
+and after finishing. Each stream keeps its own I/O thread and buffers.
+A caller or I/O thread waiting for a result can also process a queued
+block. Allow for those threads when setting a CPU budget.
+
+For a short BAM request, use a serial reader or
+`bgzf::io::MultithreadedReader::with_deferred_start` with a small block
+count. The ordinary multithreaded constructor starts the pool immediately
+and reads the first eight blocks on the caller. During longer scans,
+a thread waiting for the next block can help decompress a queued block.
+Deferred startup can avoid creating a pool for requests that end early.
+
+When a large BAI only serves queries, use `bam::bai::fs::read_packed`.
+It retains the bytes of the index and decodes chunk pairs on demand. Pass
+`&index` directly to `Reader::query`, `Reader::query_unmapped`,
+`bam::io::fold_queries` or `bam::io::fold_indexed_chunks`. Use the regular
+`bam::bai::fs::read` if you need the individual bins or a writer.
+
+For nearby indexed BAM queries, keep one reader open. After a seek, both
+BGZF readers can reuse the current block. To keep more blocks, call
+`reader.get_mut().set_seek_cache_capacity(8)` on a `bam::io::Reader`
+created with `Reader::new(file)`. The argument counts extra decoded blocks
+(up to 64 KiB of data each). For overlapping long reads, try 128 blocks
+(up to 8 MiB) when 8 blocks do not cover the repeated range. The cache
+fills on demand. Set it to zero for widely spaced requests.
+Use a stable input file and avoid moving the inner cursor between queries.
+
+Use `query.for_each_record` to borrow hits from one indexed BAM query.
+For a list of regions, `bam::io::fold_queries` runs independent searches
+and can share up to 8 MiB of decoded BGZF blocks for nearby regions. It
+merges them in request order. Overlapping regions count a hit in each
+matching region. For short requests, `bgzf::io::MultithreadedReader::with_deferred_start`
+lets the reader decode an initial number of blocks on the calling thread.
+The pool starts only when another block is needed.
+
 ## Performance
 
 Against noodles 0.119.0 (noodles-bam 0.98, -cram 0.102, -vcf 0.96, -bcf 0.94, -bgzf 0.52) on a

@@ -55,15 +55,12 @@ pub fn decode(mut src: &[u8], mut uncompressed_size: usize) -> io::Result<Vec<u8
         order_1::decode(&mut src, &mut dst, state_count)?;
     };
 
-    if let Some(ctx) = rle_context {
-        dst = rle::decode(&dst, &ctx)?;
+    match (rle_context, bit_pack_context) {
+        (Some(runs), Some(pack)) => bit_pack::decode_runs(&dst, &runs, &pack),
+        (Some(runs), None) => rle::decode(&dst, &runs),
+        (None, Some(pack)) => bit_pack::decode(&dst, &pack),
+        (None, None) => Ok(dst),
     }
-
-    if let Some(ctx) = bit_pack_context {
-        dst = bit_pack::decode(&dst, &ctx)?;
-    }
-
-    Ok(dst)
 }
 
 fn read_flags(src: &mut &[u8]) -> io::Result<Flags> {

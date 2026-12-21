@@ -17,7 +17,7 @@ pub(super) fn parse_array<'a>(src: &mut &'a [u8]) -> io::Result<Array<'a>> {
 
     match subtype {
         Subtype::Int8 => Ok(Array::Int8(Box::new(Values::new(buf)))),
-        Subtype::UInt8 => Ok(Array::UInt8(Box::new(Values::new(buf)))),
+        Subtype::UInt8 => Ok(Array::UInt8(Box::new(values::Bytes(Values::new(buf))))),
         Subtype::Int16 => Ok(Array::Int16(Box::new(Values::new(buf)))),
         Subtype::UInt16 => Ok(Array::UInt16(Box::new(Values::new(buf)))),
         Subtype::Int32 => Ok(Array::Int32(Box::new(Values::new(buf)))),

@@ -132,36 +132,28 @@ pub fn merge_chunks(chunks: &[Chunk]) -> Vec<Chunk> {
 /// assert_eq!(actual, expected);
 /// ```
 pub fn optimize_chunks(chunks: &[Chunk], min_offset: bgzf::VirtualPosition) -> Vec<Chunk> {
-    let mut chunks: Vec<_> = chunks
-        .iter()
-        .filter(|c| c.end() > min_offset)
-        .copied()
-        .collect();
+    collect_chunks(chunks.iter().copied(), min_offset)
+}
 
-    if chunks.is_empty() {
-        return chunks;
-    }
-
+// Filter before allocating an intermediate list, then compact the sorted
+// runs in place. Long-read bins can have thousands of chunks before the
+// first offset needed by a small query.
+pub(crate) fn collect_chunks(
+    chunks: impl Iterator<Item = Chunk>,
+    min_offset: bgzf::VirtualPosition,
+) -> Vec<Chunk> {
+    let mut chunks: Vec<_> = chunks.filter(|c| c.end() > min_offset).collect();
     chunks.sort_unstable_by_key(|c| c.start());
-
-    // At worst, no chunks are merged, and the resulting list will be the same size as the input.
-    let mut merged_chunks = Vec::with_capacity(chunks.len());
-
-    // `chunks` is guaranteed to be non-empty.
-    let mut current_chunk = chunks[0];
-
-    for next_chunk in chunks.iter().skip(1) {
-        if next_chunk.start() > current_chunk.end() {
-            merged_chunks.push(current_chunk);
-            current_chunk = *next_chunk;
-        } else if current_chunk.end() < next_chunk.end() {
-            current_chunk = Chunk::new(current_chunk.start(), next_chunk.end());
+    chunks.dedup_by(|next, current| {
+        if next.start() > current.end() {
+            return false;
         }
-    }
-
-    merged_chunks.push(current_chunk);
-
-    merged_chunks
+        if next.end() > current.end() {
+            *current = Chunk::new(current.start(), next.end());
+        }
+        true
+    });
+    chunks
 }
 
 fn calculate_max_position(min_shift: u8, depth: u8) -> Option<Position> {

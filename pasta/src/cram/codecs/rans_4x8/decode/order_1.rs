@@ -78,12 +78,6 @@ impl Tables {
 
         tables
     }
-
-    #[inline(always)]
-    fn decode_symbol(&self, prev_sym: u8, state: &mut u32) -> u8 {
-        let index = self.indices[usize::from(prev_sym)];
-        decode_symbol(&self.symbols[index], &self.frequencies[index], state)
-    }
 }
 
 pub fn decode(src: &mut &[u8], dst: &mut [u8]) -> io::Result<()> {
@@ -92,7 +86,35 @@ pub fn decode(src: &mut &[u8], dst: &mut [u8]) -> io::Result<()> {
     // ordered renormalization reads without overflowing on malformed tables.
     validate_frequencies(&rows)?;
     let tables = Tables::new(&rows);
+    // For short blocks the two extra lookups cost less than setting up
+    // all 256 row pointer pairs, especially for a sparse alphabet.
+    if dst.len() < 8 * 1024 {
+        return decode_with(src, dst, |prev, state| {
+            let i = tables.indices[usize::from(prev)];
+            decode_symbol(&tables.symbols[i], &tables.frequencies[i], state)
+        });
+    }
 
+    // Resolve each context to its two row pointers once. The hot loop
+    // can then use the previous byte directly without checking the row
+    // index and computing both table addresses for every symbol.
+    let contexts = tables
+        .indices
+        .map(|i| (&tables.symbols[i], &tables.frequencies[i]));
+    let next = |prev: u8, state: &mut u32| {
+        let (symbols, frequencies) = contexts[usize::from(prev)];
+        decode_symbol(symbols, frequencies, state)
+    };
+
+    decode_with(src, dst, next)
+}
+
+#[inline(always)]
+fn decode_with(
+    src: &mut &[u8],
+    dst: &mut [u8],
+    next: impl Fn(u8, &mut u32) -> u8,
+) -> io::Result<()> {
     let mut states = read_states(src)?;
     let mut prev_syms = [0; STATE_COUNT];
 
@@ -103,7 +125,7 @@ pub fn decode(src: &mut &[u8], dst: &mut [u8]) -> io::Result<()> {
         let dsts = [d0, d1, d2, d3];
 
         for (state, (prev_sym, d)) in states.iter_mut().zip(prev_syms.iter_mut().zip(dsts)) {
-            let sym = tables.decode_symbol(*prev_sym, state);
+            let sym = next(*prev_sym, state);
             *d = sym;
             *prev_sym = sym;
         }
@@ -116,7 +138,7 @@ pub fn decode(src: &mut &[u8], dst: &mut [u8]) -> io::Result<()> {
     let mut prev_sym = prev_syms[3];
 
     for d in chunk_4 {
-        let sym = tables.decode_symbol(prev_sym, &mut state);
+        let sym = next(prev_sym, &mut state);
         *d = sym;
         state = renormalize_state(state, src)?;
         prev_sym = sym;

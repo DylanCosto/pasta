@@ -1,8 +1,10 @@
 mod magic_number;
+mod packed;
 mod reference_sequences;
 
 use std::io::{self, Read};
 
+pub use self::packed::PackedIndex;
 use self::{magic_number::read_magic_number, reference_sequences::read_reference_sequences};
 use crate::bam::{bai::Index, io::reader::num::read_u64_le};
 

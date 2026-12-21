@@ -33,7 +33,7 @@ pub struct Args {
     /// Input VCF/BCF file [default: stdin].
     inputs: Vec<String>,
 
-    /// Display INT header lines [all].
+    #[arg(help = "Display INT header lines [all]")]
     #[arg(
         short = 'h',
         long = "headers",
@@ -42,7 +42,7 @@ pub struct Args {
     )]
     headers: Option<String>,
 
-    /// Display INT variant record lines [none].
+    #[arg(help = "Display INT variant record lines [none]")]
     #[arg(
         short = 'n',
         long = "records",
@@ -51,7 +51,7 @@ pub struct Args {
     )]
     records: Option<String>,
 
-    /// Display INT records starting with the #CHROM header line [none].
+    #[arg(help = "Display INT records starting with the #CHROM header line [none]")]
     #[arg(
         short = 's',
         long = "samples",

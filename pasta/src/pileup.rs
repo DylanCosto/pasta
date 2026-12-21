@@ -6,7 +6,7 @@
 //! reads and qualities at each position, adjusted qualities, and tags match samtools byte for
 //! byte.
 //!
-//! A [`Read`] wraps an encoded BAM record (for example, from [`pasta::bam::Record`]). Push reads
+//! A [`Read`] wraps an encoded BAM record (for example, from [`crate::bam::Record`]). Push reads
 //! in coordinate order into a [`Pileup`], and after each push, call [`Pileup::next_position`] until it
 //! returns `false`; each `true` prepares the [`Entry`]s at one position.
 

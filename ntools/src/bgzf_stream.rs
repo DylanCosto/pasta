@@ -17,11 +17,34 @@ impl<R> BgzfReader<R>
 where
     R: Read + Send + 'static,
 {
+    /// Give a batch of queries the same 8 MiB ceiling as fold_queries.
+    /// Overlapping long reads can span dozens of BGZF blocks. The cache
+    /// fills on demand. Keep a smaller window for just a pair of queries.
+    pub fn cache_nearby_blocks(&mut self, queries: usize) {
+        let blocks = match queries {
+            0 | 1 => 0,
+            2 | 3 => 8,
+            _ => 128,
+        };
+        match self {
+            Self::Single(r) => r.set_seek_cache_capacity(blocks),
+            Self::Multi(r) => r.set_seek_cache_capacity(blocks),
+        }
+    }
+
     /// Creates a reader using `threads` additional decompression workers (`0` is single-threaded).
     pub fn new(inner: R, threads: usize) -> Self {
         match NonZero::new(threads) {
             Some(n) => Self::Multi(bgzf::io::MultithreadedReader::with_worker_count(n, inner)),
             None => Self::Single(bgzf::io::Reader::new(inner)),
+        }
+    }
+
+    /// Returns the active workers without starting a deferred reader.
+    pub fn worker_pool(&self) -> Option<bgzf::io::WorkerPool> {
+        match self {
+            Self::Single(_) => None,
+            Self::Multi(reader) => reader.worker_pool(),
         }
     }
 }
@@ -125,6 +148,20 @@ where
                     .build_from_writer(inner),
             ),
         }
+    }
+
+    /// Use an existing BGZF pool for compression.
+    pub fn with_worker_pool(
+        inner: W,
+        level: CompressionLevel,
+        pool: &bgzf::io::WorkerPool,
+    ) -> Self {
+        Self::Multi(
+            bgzf::io::multithreaded_writer::Builder::default()
+                .set_compression_level(level)
+                .set_worker_pool(pool)
+                .build_from_writer(inner),
+        )
     }
 
     /// Flushes remaining blocks, writes the EOF marker, and returns the inner writer.

@@ -157,6 +157,16 @@ pub fn start<T>(
     }
 }
 
+// The requested count can exceed even the address space for the handles.
+// Report a shortfall before starting any threads so start can retry safely.
+fn worker_slots<T>(count: usize) -> Result<Vec<T>, Shortfall> {
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(count)
+        .map_err(|e| Shortfall::new(0, io::Error::other(e)))?;
+    Ok(slots)
+}
+
 /// Spawns `count` threads, the `i`th running `make(i)`.
 ///
 /// # Errors
@@ -171,7 +181,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let mut handles = Vec::with_capacity(count);
+    let mut handles = worker_slots(count)?;
     for i in 0..count {
         match thread::Builder::new().spawn(make(i)) {
             Ok(handle) => handles.push(handle),
@@ -229,7 +239,7 @@ pub fn start_idle_scoped<'scope, T: Send + 'scope>(
     n: NonZero<usize>,
 ) -> io::Result<Vec<ScopedIdle<'scope, T>>> {
     start(n, |count| {
-        let mut idle: Vec<ScopedIdle<'scope, T>> = Vec::with_capacity(count.get());
+        let mut idle: Vec<ScopedIdle<'scope, T>> = worker_slots(count.get())?;
         for started in 0..count.get() {
             let (job, jobs) = crossbeam_channel::bounded::<ScopedJob<'scope, T>>(1);
             match thread::Builder::new().spawn_scoped(scope, move || jobs.recv().ok().map(|f| f()))
@@ -311,8 +321,19 @@ where
     thread::Builder::new().spawn(f).map_err(failed)
 }
 
-/// A job for a [`Pool`].
-type Job = Box<dyn FnOnce() + Send + 'static>;
+/// Work a pool thread can run. A pipeline with a fixed set of jobs can
+/// send them by value instead of allocating one closure per block.
+pub(crate) trait Job: Send + 'static {
+    fn run(self);
+}
+
+type Task = Box<dyn FnOnce() + Send + 'static>;
+
+impl Job for Task {
+    fn run(self) {
+        self();
+    }
+}
 
 /// A fixed group of threads that run the jobs sent to them, each job on whichever thread is free
 /// first (see [`pool`]).
@@ -321,33 +342,110 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 /// which costs as much CPU time as the work itself when the jobs are as short as inflating one
 /// BGZF block.) Dropping the pool lets its threads finish the jobs already sent and end; it does
 /// not wait for them.
-#[derive(Debug)]
-pub struct Pool {
-    jobs: crossbeam_channel::Sender<Job>,
-    thread_count: usize,
+pub struct Pool(Workers<Task>);
+
+impl fmt::Debug for Pool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("thread_count", &self.current_num_threads())
+            .finish_non_exhaustive()
+    }
 }
 
-impl Pool {
+/// The BGZF reader and writer can send their jobs by value, while the
+/// public pool accepts arbitrary closures. Both use the same worker loop.
+pub(crate) struct Workers<J> {
+    jobs: crossbeam_channel::Sender<J>,
+    ready: ReadyJobs<J>,
+    thread_count: NonZero<usize>,
+}
+
+/// A receiver for jobs which have not yet started. Only lend it to a
+/// caller when all jobs can run there without waiting on that caller.
+#[derive(Debug)]
+pub(crate) struct ReadyJobs<J = Task>(crossbeam_channel::Receiver<J>);
+
+impl<J> Clone for ReadyJobs<J> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<J: Job> ReadyJobs<J> {
+    /// While waiting for an item, help with the queued jobs. Check
+    /// `input` first so neither an item nor cancellation waits behind
+    /// the backlog. A job must be able to finish without this receiver.
+    pub(crate) fn recv<T>(
+        &self,
+        input: &crossbeam_channel::Receiver<T>,
+    ) -> Result<T, crossbeam_channel::RecvError> {
+        loop {
+            crossbeam_channel::select_biased! {
+                recv(input) -> item => return item,
+                recv(self.0) -> job => match job {
+                    Ok(job) => run_job(job),
+                    Err(_) => return input.recv(),
+                }
+            }
+        }
+    }
+
+    /// Run at most one job, without waiting for one to arrive.
+    pub(crate) fn try_run(&self) -> bool {
+        let Ok(job) = self.0.try_recv() else {
+            return false;
+        };
+        run_job(job);
+        true
+    }
+}
+
+impl<J: Job> Workers<J> {
+    pub(crate) fn try_run(&self) -> bool {
+        self.ready.try_run()
+    }
+
+    pub(crate) fn ready_jobs(&self) -> ReadyJobs<J> {
+        self.ready.clone()
+    }
+
     /// The number of threads.
-    pub fn current_num_threads(&self) -> usize {
+    pub(crate) fn worker_count(&self) -> NonZero<usize> {
         self.thread_count
     }
 
     /// Runs `job` on a thread of the pool. A job that panics aborts the process, as on a rayon
     /// pool, so jobs catch their own panics.
-    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+    pub(crate) fn submit(&self, job: J) {
         self.jobs
-            .send(Box::new(job))
+            .send(job)
             .expect("the pool's threads wait for jobs while it exists");
     }
 }
 
+impl Pool {
+    /// The number of threads.
+    pub fn current_num_threads(&self) -> usize {
+        self.0.worker_count().get()
+    }
+
+    /// Runs `job` on a thread of the pool. A job that panics aborts the process, as on a rayon
+    /// pool, so jobs catch their own panics.
+    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.0.submit(Box::new(job));
+    }
+}
+
 /// Runs the jobs sent on `jobs` until the pool is dropped.
-fn run_jobs(jobs: crossbeam_channel::Receiver<Job>) {
+fn run_jobs(jobs: crossbeam_channel::Receiver<impl Job>) {
     while let Ok(job) = jobs.recv() {
-        if panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
-            process::abort();
-        }
+        run_job(job);
+    }
+}
+
+fn run_job(job: impl Job) {
+    if panic::catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
+        process::abort();
     }
 }
 
@@ -358,16 +456,33 @@ fn run_jobs(jobs: crossbeam_channel::Receiver<Job>) {
 ///
 /// [`failed`] when not even one thread starts.
 pub fn pool(n: NonZero<usize>) -> io::Result<Pool> {
+    job_pool(n, None).map(Pool)
+}
+
+/// The public closure pool is unbounded, because a closure may submit
+/// another job. Independent jobs can use a preallocated queue. Cap its
+/// initial size in case a large request has to be retried with fewer
+/// threads. Two extra slots account for the caller and I/O thread.
+pub(crate) fn job_pool<J: Job>(
+    n: NonZero<usize>,
+    per_worker: Option<usize>,
+) -> io::Result<Workers<J>> {
     start(n, |count| {
         // The threads of an attempt that falls short end when `jobs` is dropped on return.
-        let (jobs, rx) = crossbeam_channel::unbounded();
-        let handles = spawn_all(count.get(), |_| {
+        let (jobs, rx) = match per_worker {
+            Some(k) => crossbeam_channel::bounded(k.saturating_mul(count.get()).min(8192) + 2),
+            None => crossbeam_channel::unbounded(),
+        };
+        // A successful attempt started exactly this many workers. Dropping
+        // the handles detaches them until the last job sender is dropped.
+        let _handles = spawn_all(count.get(), |_| {
             let rx = rx.clone();
             move || run_jobs(rx)
         })?;
-        Ok(Pool {
+        Ok(Workers {
             jobs,
-            thread_count: handles.len(),
+            ready: ReadyJobs(rx),
+            thread_count: count,
         })
     })
 }
@@ -412,6 +527,21 @@ mod tests {
     }
 
     #[test]
+    fn impossible_counts_follow_the_normal_startup_policy() -> io::Result<()> {
+        let Err(error) = spawn_all(usize::MAX, |_| || ()) else {
+            panic!("an impossible handle allocation succeeded");
+        };
+        assert_eq!(error.started(), 0);
+        let pool = crate::bgzf::io::WorkerPool::new(NonZero::<usize>::MAX)?;
+        assert_eq!(pool.worker_count().get(), 1);
+        thread::scope(|scope| {
+            let idle = start_idle_scoped::<()>(scope, NonZero::<usize>::MAX)?;
+            assert_eq!(idle.len(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn idle_threads_run_their_jobs() {
         thread::scope(|scope| {
             let mut idle = start_idle_scoped(scope, NonZero::new(3).unwrap()).unwrap();
@@ -445,6 +575,28 @@ mod tests {
     }
 
     #[test]
+    fn caller_can_run_waiting_work_while_the_worker_is_busy() {
+        let pool = pool(NonZero::<usize>::MIN).unwrap();
+        let ready = pool.0.ready_jobs();
+        let (started, busy) = crossbeam_channel::bounded(0);
+        let (release, wait) = crossbeam_channel::bounded::<()>(0);
+        pool.spawn(move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        busy.recv().unwrap();
+        assert!(!ready.try_run());
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        pool.spawn(move || {
+            let _ = tx.send(thread::current().id());
+        });
+        assert!(ready.try_run());
+        assert_eq!(rx.try_recv().unwrap(), thread::current().id());
+        assert!(!ready.try_run());
+        drop(release);
+    }
+
+    #[test]
     fn pool_runs_jobs() {
         let pool = pool(NonZero::new(3).unwrap()).unwrap();
         assert_eq!(pool.current_num_threads(), 3);
@@ -457,5 +609,26 @@ mod tests {
         let mut results: Vec<i32> = rx.iter().collect();
         results.sort_unstable();
         assert_eq!(results, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ready_jobs_yield_to_input_and_cancellation() {
+        let (enqueue, jobs) = crossbeam_channel::unbounded::<Task>();
+        let ready = ReadyJobs(jobs);
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        tx.send(1).unwrap();
+        enqueue.send(Box::new(move || tx.send(2).unwrap())).unwrap();
+        // Prefer an existing item. When the input is empty, the queued
+        // job supplies the next one.
+        assert_eq!(ready.recv(&rx).unwrap(), 1);
+        assert_eq!(ready.0.len(), 1);
+        assert_eq!(ready.recv(&rx).unwrap(), 2);
+        enqueue.send(Box::new(|| {})).unwrap();
+        assert!(ready.recv(&rx).is_err());
+        assert!(ready.try_run());
+        drop(enqueue);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(3).unwrap();
+        assert_eq!(ready.recv(&rx).unwrap(), 3);
     }
 }

@@ -22,6 +22,9 @@ memchr = "2.3.3"
 [workspace.lints.rust]
 missing_docs = "warn"
 
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 # One codegen unit with fat LTO: hot loops inline across modules and crates regardless of how
 # code is split into units, which keeps timings stable across unrelated edits (and is 1-8%
 # faster than the default on most commands).

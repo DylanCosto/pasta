@@ -1,6 +1,7 @@
 //! `ntools view`: convert, filter, count, and query alignments (samtools view).
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs,
     io::{self, Write},
@@ -13,19 +14,19 @@ use anyhow::{Context, bail};
 use bstr::BString;
 use pasta::bam;
 use pasta::cram;
-use pasta::fasta;
 use pasta::sam::{
     self as sam,
-    alignment::{io::Write as _, record::Flags},
+    alignment::record::Flags,
     header::record::value::{Map, map::ReferenceSequence},
 };
 
 use crate::{
     alignment::{
         AlignmentReader, CramQueries, Queries, RawEncoder, ReadOptions, Rec, encode_cram_record,
+        nearby_regions, read_bam_query_index,
     },
     bam_raw,
-    bam_sam::{self, Names},
+    bgzf_stream::BgzfReader,
     depth::format_g,
     expr::Expression,
     filter::{self, Filter, ReadGroupFilter, ReadGroupPresence, Subsample, TagFilter},
@@ -34,7 +35,7 @@ use crate::{
     output::{self, AlignmentWriter, OutputFormat, WriteOptions},
     parallel_cram::{self, Source},
     program,
-    regions::{RegionSet, record_interval},
+    regions::{RegionSet, parse_query_region, record_interval},
     source::{self, Format},
 };
 
@@ -317,7 +318,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 
@@ -413,12 +414,59 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     let reference = reference(&args);
 
     let mut read_options = ReadOptions {
-        threads: args.threads,
+        // Reserve the workers for independent region scans. Starting an
+        // additional BGZF pool just for the header costs more than decoding it.
+        threads: if region_workers(&args).is_some() {
+            0
+        } else {
+            args.threads
+        },
         reference: reference.clone(),
     };
     args.input_format_options.configure(&mut read_options)?;
 
-    let (mut reader, path) = AlignmentReader::open(&input, &read_options)?;
+    // Short indexed requests often finish before a worker pool could
+    // start. Limit synchronous work by actual blocks, regardless of depth.
+    let initial_blocks = if args.regions.is_empty() { 0 } else { 8 };
+    // Detect the format before starting BGZF workers. Reserve the record
+    // workers now so compressed SAM shares the same budget as plain SAM.
+    // Report edit and output option errors in their original order.
+    let input = source::Input::open_alignment(&input)?;
+    let path = input.path.clone();
+    let output_edits = OutputEdits::new(&args);
+    let edits = Edits::new(&args);
+    let mut write_options = write_options(&args, format, reference);
+    let output = format.at_path(args.output.as_deref());
+    let split_workers = read_options.threads >= 4
+        && !args.count
+        && !args.header_only
+        && args.regions.is_empty()
+        && !args.fetch_pairs
+        && args.unselected_output.is_none()
+        && edits.is_none()
+        && matches!(output_edits, Ok(None));
+    let bam_formatters = if split_workers
+        && input.format == Format::Bam
+        && output == OutputFormat::Sam
+        && args.bed.is_none()
+    {
+        read_options.threads /= 2;
+        NonZeroUsize::new(args.threads - read_options.threads)
+    } else {
+        None
+    };
+    let sam_encoders = if split_workers
+        && input.format == Format::Sam
+        && output == OutputFormat::Bam
+        && let Ok(options) = &mut write_options
+    {
+        // A BED file on unindexed SAM is a filter on a whole-file scan.
+        reserve_sam_encoders(&mut read_options, options)
+    } else {
+        None
+    };
+    let mut reader =
+        AlignmentReader::from_input_with_initial_blocks(input, &read_options, initial_blocks)?;
     args.input_format_options.apply(&mut reader)?;
     let mut header = reader.read_header()?;
 
@@ -433,12 +481,13 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
 
     // Records are decoded with the input header (CRAM stores read groups as indexes into its
     // `@RG` lines); `header` becomes the output header, which `-r`/`-R` prune.
-    let input_header = header.clone();
+    // Counts and unmodified outputs can share even a large reference dictionary.
+    let input_header = header;
+    let mut header = Cow::Borrowed(&input_header);
     configure_filter(&mut filter, &args, &mut header)?;
     let filter = filter;
 
-    let output_edits = OutputEdits::new(&args)?;
-    let edits = Edits::new(&args);
+    let output_edits = output_edits?;
 
     if args.count {
         let (fields, tags) = count_fields(&filter, &traversal, edits.as_ref());
@@ -483,7 +532,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         (_, None) => None,
     };
 
-    let decoding = source.map_or(Decoding::Serial, |source| {
+    let mut decoding = source.map_or(Decoding::Serial, |source| {
         Decoding::Parallel(Workers {
             source,
             threads: args.threads,
@@ -511,10 +560,44 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     }
 
     if !args.no_pg {
-        program::add(&mut header)?;
+        program::add(header.to_mut())?;
     }
 
-    let write_options = write_options(&args, format, reference)?;
+    let mut write_options = write_options?;
+
+    // CRAM decoding and BGZF compression share the requested workers
+    // on a whole-file conversion. Most CPU time goes into deflate.
+    // For stored blocks the merger can write directly without a queue.
+    let mut share_cram = false;
+    if let Decoding::Parallel(workers) = &mut decoding
+        && matches!(workers.source, Source::All)
+        && matches!(&reader, AlignmentReader::Cram(..))
+        && format.at_path(args.output.as_deref()) == OutputFormat::Bam
+        && !args.header_only
+        && write_options.threads >= 4
+    {
+        let n = write_options.threads;
+        let level = write_options.level.get();
+        if level == 0 {
+            write_options.threads = 0;
+        } else {
+            // Decode at least two containers concurrently. A single
+            // large container can otherwise starve all compressors.
+            workers.threads = n.div_ceil(4).max(2);
+            write_options.threads = n - workers.threads;
+            share_cram = true;
+        }
+    }
+
+    // Send ordered SAM text straight to the sink when the input workers
+    // have already formatted it. BGZF output still needs compression.
+    if bam_formatters.is_some()
+        || (matches!(&reader, AlignmentReader::Cram(..))
+            && matches!(decoding, Decoding::Parallel(..))
+            && format.at_path(args.output.as_deref()) == OutputFormat::Sam)
+    {
+        write_options.threads = 0;
+    }
 
     // The `-U` output takes its own format and header policy, as samtools resolves them.
     let unselected = args
@@ -534,7 +617,28 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         }
     }
 
-    let mut writer = AlignmentWriter::create(args.output.as_deref(), &write_options, &header)?;
+    // Reuse the active input pool even if fewer workers could start.
+    // Deferred readers stay idle for short indexed requests.
+    let bgzf_pool = if let Some(pool) = reader.bgzf_pool() {
+        if write_options.threads != 0 {
+            write_options.threads = pool.worker_count().get();
+        }
+        Some(pool)
+    } else if sam_encoders.is_some() || share_cram {
+        let worker_count = NonZeroUsize::new(write_options.threads).unwrap();
+        let pool = pasta::bgzf::io::WorkerPool::new(worker_count)?;
+        write_options.threads = pool.worker_count().get();
+        Some(pool)
+    } else {
+        None
+    };
+
+    let mut writer = AlignmentWriter::create_with_bgzf_pool(
+        args.output.as_deref(),
+        &write_options,
+        &header,
+        bgzf_pool.as_ref(),
+    )?;
 
     if selected.writes_header {
         writer.write_header(&header)?;
@@ -547,7 +651,12 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
                 ..write_options.clone()
             };
 
-            let mut unselected_writer = AlignmentWriter::create(Some(dst), &options, &header)?;
+            let mut unselected_writer = AlignmentWriter::create_with_bgzf_pool(
+                Some(dst),
+                &options,
+                &header,
+                bgzf_pool.as_ref(),
+            )?;
 
             if kind.writes_header {
                 unselected_writer.write_header(&header)?;
@@ -564,21 +673,85 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     if !args.header_only {
         let parallel_kind = writer.preformatted_kind();
 
-        if let (
-            AlignmentReader::Cram(cram_reader, repository, ..),
+        if let (Some(workers), Some(pool), AlignmentReader::Sam(input, name, _)) =
+            (sam_encoders, bgzf_pool.as_ref(), &mut reader)
+        {
+            counts = write_sam_as_bam_in_parallel(
+                input,
+                &input_header,
+                &header,
+                &filter,
+                pool,
+                workers,
+                &mut writer,
+            )
+            .with_context(|| name.clone())?;
+        } else if let Some(workers) = bam_formatters
+            && let AlignmentReader::Bam(bam) = reader
+        {
+            let BgzfReader::Multi(input) = bam.into_inner() else {
+                unreachable!("a split worker budget always includes BGZF workers")
+            };
+            counts = write_bam_as_sam_in_parallel(
+                input,
+                &input_header,
+                &header,
+                &filter,
+                workers,
+                &mut writer,
+            )?;
+        } else if let (
+            AlignmentReader::Cram(cram_reader, ..),
             Decoding::Parallel(workers),
             Some(kind),
         ) = (&mut reader, decoding, parallel_kind)
         {
             write_cram_in_parallel(
                 cram_reader,
-                repository,
                 &input_header,
                 &filter,
                 workers,
                 kind,
+                bgzf_pool.as_ref(),
                 &mut writer,
             )?;
+        } else if let AlignmentReader::Bam(bam) = &mut reader
+            && parallel_kind.is_some()
+            && matches!(traversal, Traversal::All)
+            && output_edits.is_none()
+            && edits.is_none()
+            && args.unselected_output.is_none()
+            && filter.fixed_fields_only()
+        {
+            bam.for_each_record(|record| {
+                counts.processed += 1;
+                if filter.matches_flags(record.flags())
+                    && filter.matches_mapq(record.mapping_quality().map(u8::from))
+                {
+                    counts.accepted += 1;
+                    writer.write_bam_ref(&header, record)?;
+                }
+                Ok::<_, io::Error>(())
+            })?;
+        } else if args.threads == 0
+            && format.is_sam()
+            && matches!(traversal, Traversal::All)
+            && output_edits.is_none()
+            && edits.is_none()
+            && args.unselected_output.is_none()
+            && filter.fixed_fields_only()
+            && let AlignmentReader::Cram(cram_reader, ..) = &mut reader
+        {
+            let unfiltered = filter.required_fields().0.is_empty();
+            let mut scratch = bam::Record::default();
+            cram_reader.for_each_record(&input_header, |record| {
+                counts.processed += 1;
+                if unfiltered || passes_cram_fixed(&filter, &input_header, record, &mut scratch)? {
+                    counts.accepted += 1;
+                    writer.write_cram_as_sam(&input_header, record)?;
+                }
+                Ok::<_, io::Error>(())
+            })?;
         } else {
             let mut sink = Sink {
                 selector: Selector::new(&filter, edits),
@@ -632,6 +805,121 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Read and normalize SAM in file order, then apply filters and encode
+/// accepted records on workers. Only the caller writes to the BGZF stream.
+fn write_sam_as_bam_in_parallel<R: io::BufRead + Send>(
+    reader: &mut sam::io::Reader<R>,
+    input_header: &sam::Header,
+    output_header: &sam::Header,
+    filter: &Filter,
+    pool: &pasta::bgzf::io::WorkerPool,
+    workers: NonZeroUsize,
+    writer: &mut AlignmentWriter,
+) -> io::Result<Counts> {
+    use sam::alignment::io::Write as _;
+
+    #[derive(Default)]
+    struct Batch {
+        output: Option<bam::io::Writer<Vec<u8>>>,
+        counts: Counts,
+    }
+    let mut counts = Counts::default();
+    let (recycle, free) = crossbeam_channel::bounded(workers.get().min(32) + 2);
+    reader.fold_normalized_records_shared(
+        input_header,
+        workers,
+        pool,
+        |batch: &mut Batch, record| {
+            batch.counts.processed += 1;
+            if filter.matches(&Rec::Sam(record), input_header)? {
+                batch.counts.accepted += 1;
+                let out = batch.output.get_or_insert_with(|| {
+                    free.try_recv()
+                        .unwrap_or_else(|_| bam::io::Writer::from(Vec::new()))
+                });
+                out.write_alignment_record(output_header, record)?;
+            }
+            Ok(())
+        },
+        |batch| {
+            counts.processed += batch.counts.processed;
+            counts.accepted += batch.counts.accepted;
+            if let Some(mut out) = batch.output {
+                writer.write_bam_records(out.get_ref())?;
+                if out.get_ref().capacity() <= 1024 * 1024 {
+                    out.get_mut().clear();
+                    let _ = recycle.try_send(out);
+                }
+            }
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    Ok(counts)
+}
+
+/// Filter and format BAM batches on the same workers. Merge text and
+/// counters in input order without another copy of the encoded records.
+fn write_bam_as_sam_in_parallel<R: io::Read + Send + 'static>(
+    input: pasta::bgzf::io::MultithreadedReader<R>,
+    input_header: &sam::Header,
+    output_header: &sam::Header,
+    filter: &Filter,
+    workers: NonZeroUsize,
+    writer: &mut AlignmentWriter,
+) -> io::Result<Counts> {
+    #[derive(Default)]
+    struct Batch {
+        counts: Counts,
+        text: Vec<u8>,
+    }
+
+    // Most 512 KiB encoded batches fit in twice that space as SAM.
+    // Allow for a record crossing the boundary but release outlier buffers.
+    const CAPACITY: usize = 2 * (512 + 64) * 1024;
+    let (recycle, free) = crossbeam_channel::bounded(workers.get() * 2 + 1);
+    let mut counts = Counts::default();
+    let fixed = filter.fixed_fields_only();
+    // A slow output or a particularly long read can leave several
+    // batches of text waiting to merge. Keep only a small reserve.
+    let mut reader = bam::io::Reader::from(input);
+    reader.set_fold_read_ahead(Some(workers.get().div_ceil(2).max(2)));
+    reader.fold_records_shared(
+        workers,
+        |batch: &mut Batch, record| {
+            batch.counts.processed += 1;
+            let selected = if fixed {
+                filter.matches_flags(record.flags())
+                    && filter.matches_mapq(record.mapping_quality().map(u8::from))
+            } else {
+                filter.matches(&Rec::BamRef(record), input_header)?
+            };
+            if selected {
+                batch.counts.accepted += 1;
+                if batch.text.capacity() == 0 {
+                    batch.text = free
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(CAPACITY));
+                }
+                record.append_sam_record(output_header, &mut batch.text)?;
+            }
+            Ok(())
+        },
+        |mut batch| {
+            counts.processed += batch.counts.processed;
+            counts.accepted += batch.counts.accepted;
+            if !batch.text.is_empty() {
+                writer.write_sam_text(&mut batch.text)?;
+                if batch.text.capacity() <= 2 * CAPACITY {
+                    batch.text.clear();
+                    let _ = recycle.try_send(batch.text);
+                }
+            }
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    Ok(counts)
+}
+
 /// The numbers of records the filters saw and accepted (`--save-counts`).
 #[derive(Clone, Copy, Debug, Default)]
 struct Counts {
@@ -667,12 +955,12 @@ fn write_counts(dst: &Path, counts: Counts) -> anyhow::Result<()> {
 fn configure_filter(
     filter: &mut Filter,
     args: &Args,
-    header: &mut sam::Header,
+    header: &mut Cow<'_, sam::Header>,
 ) -> anyhow::Result<()> {
     filter.read_group_ids = ReadGroupFilter::from_args(&args.read_groups, &args.read_group_files)?;
 
     if let Some(read_groups) = &filter.read_group_ids {
-        read_groups.retain_header_lines(header);
+        read_groups.retain_header_lines(header.to_mut());
     }
 
     filter.read_group_presence = if args.exclude_no_read_group {
@@ -716,7 +1004,7 @@ fn configure_filter(
 /// The subsample (`-s`, `--subsample`, `--subsample-seed`). As samtools does, its fraction and
 /// seed are recorded in a `@CO` header line; an `auto` seed is the FNV-1a hash of the header
 /// text, before the line (and the `@PG` line) is added.
-fn subsample(args: &Args, header: &mut sam::Header) -> anyhow::Result<Option<Subsample>> {
+fn subsample(args: &Args, header: &mut Cow<'_, sam::Header>) -> anyhow::Result<Option<Subsample>> {
     let (mut seed, mut fraction) = (SubsampleSeed::Auto, 0.0);
 
     // Later options win, as in samtools.
@@ -767,7 +1055,7 @@ fn subsample(args: &Args, header: &mut sam::Header) -> anyhow::Result<Option<Sub
         }
     };
 
-    header.add_comment(format!(
+    header.to_mut().add_comment(format!(
         "Sub-sampled fraction={} seed={seed}",
         format_g(fraction, 6)
     ));
@@ -935,6 +1223,24 @@ fn add_fai_reference_sequences(header: &mut sam::Header, path: &Path) -> anyhow:
     }
 
     Ok(())
+}
+
+/// Reserve workers for SAM filtering and BAM encoding. The remaining
+/// workers serve both BGZF input and output, with help from idle encoders.
+fn reserve_sam_encoders(
+    input: &mut ReadOptions,
+    output: &mut WriteOptions,
+) -> Option<NonZeroUsize> {
+    let n = output.threads;
+    let encoders = match output.level.get() {
+        0 if n >= 4 => n - n.div_ceil(4),
+        1 if n >= 8 => n / 3,
+        2..=6 if n >= 12 => n / 4,
+        _ => 0,
+    };
+    output.threads -= encoders;
+    input.threads = output.threads;
+    NonZeroUsize::new(encoders)
 }
 
 /// The output options, with the compression level from `-u`, `-1`, or `--output-fmt-option`.
@@ -1336,6 +1642,22 @@ fn count_fields(
     (fields, tags)
 }
 
+/// A short list has too little work to distribute by query. Merged intervals
+/// need deduplication, and `*` needs the unmapped tail of the file.
+fn region_workers(args: &Args) -> Option<NonZeroUsize> {
+    if args.count
+        && args.threads > 1
+        && args.regions.len() >= 4
+        && !args.merge_regions
+        && !args.remove_backward_ops
+        && !args.regions.iter().any(|r| r == UNMAPPED_REGION)
+    {
+        NonZeroUsize::new(args.threads)
+    } else {
+        None
+    }
+}
+
 fn count(
     reader: &mut AlignmentReader,
     path: Option<&Path>,
@@ -1348,7 +1670,127 @@ fn count(
     let mut n = 0u64;
     let mut processed = 0u64;
 
-    if let (AlignmentReader::Cram(cram_reader, repository, ..), Decoding::Parallel(workers)) =
+    if let Some(workers) = region_workers(args)
+        && let Traversal::Regions(regions) = traversal
+        && let Some(path) = path
+        && let AlignmentReader::Bam(bam) = &mut *reader
+        && let BgzfReader::Single(bgzf) = bam.get_mut()
+    {
+        let index = read_bam_query_index(path, args.index.as_deref())?;
+        let regions = regions
+            .iter()
+            .map(|s| parse_query_region(header, s))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let filter = selector.filter;
+        let mut total = Counts::default();
+        // This is the last use of the input. Each worker seeks from the
+        // start and buffers its own reads from the underlying stream.
+        bam::io::fold_queries(
+            bgzf.get_mut().get_mut(),
+            header,
+            &index,
+            &regions,
+            workers,
+            |counts: &mut Counts, _, record| {
+                counts.processed += 1;
+                if filter.matches(&Rec::Bam(record), header)? {
+                    counts.accepted += 1;
+                }
+                Ok(())
+            },
+            |_, counts| {
+                total.processed += counts.processed;
+                total.accepted += counts.accepted;
+                Ok::<_, io::Error>(())
+            },
+        )?;
+        return Ok(total);
+    }
+
+    // Normalize placements as in a full SAM scan. The filter only inspects
+    // the prefix, and can reject a read before parsing its mapping quality.
+    if let AlignmentReader::Sam(input, name, _) = &mut *reader
+        && matches!(traversal, Traversal::All)
+        && selector.edits.is_none()
+        && selector.filter.fixed_fields_only()
+    {
+        let mut record = sam::Record::default();
+        for i in 1_u64.. {
+            let size = input
+                .read_normalized_record_prefix(header, &mut record)
+                .with_context(|| format!("{name}: reading SAM record {i}"))?;
+            if size == 0 {
+                break;
+            }
+            processed += 1;
+            if selector.filter.matches(&Rec::Sam(&record), header)? {
+                n += 1;
+            }
+        }
+        return Ok(Counts {
+            processed,
+            accepted: n,
+        });
+    }
+
+    // A sequential count only needs the fixed fields, even for a record
+    // spanning many blocks. Indexed queries also need the CIGAR to check
+    // overlap. Keep repeated hits for unmerged regions.
+    let indexed = match (traversal, path) {
+        (Traversal::Regions(regions), Some(path))
+            if !regions.iter().any(|r| r == UNMAPPED_REGION) =>
+        {
+            Some((regions, path))
+        }
+        _ => None,
+    };
+    if let AlignmentReader::Bam(bam) = &mut *reader
+        && selector.edits.is_none()
+        && selector.filter.fixed_fields_only()
+        && (matches!(traversal, Traversal::All) || indexed.is_some())
+    {
+        let filter = selector.filter;
+        let mut visit = |record: bam::RecordCore<'_>| {
+            processed += 1;
+            if filter.matches_flags(record.flags())
+                && filter.matches_mapq(record.mapping_quality().map(u8::from))
+            {
+                n += 1;
+            }
+            Ok::<_, io::Error>(())
+        };
+        if let Some((regions, path)) = indexed {
+            let index = read_bam_query_index(path, args.index.as_deref())?;
+            // A scattered query list gets no benefit from retaining up
+            // to 8 MiB of decoded data. Look ahead by one region, leaving
+            // its parse errors in the original order.
+            let mut pending = regions
+                .iter()
+                .map(|s| parse_query_region(header, s))
+                .peekable();
+            let mut caching = false;
+            while let Some(region) = pending.next() {
+                let region = region?;
+                if !caching
+                    && let Some(Ok(next)) = pending.peek()
+                    && nearby_regions(&region, next)
+                {
+                    bam.get_mut().cache_nearby_blocks(regions.len());
+                    caching = true;
+                }
+                bam.query(header, &index, &region)?
+                    .for_each_record(|r| visit(r.core()))?;
+            }
+        } else {
+            bam.for_each_core(visit)?;
+        }
+        return Ok(Counts {
+            processed,
+            accepted: n,
+        });
+    }
+
+    if let (AlignmentReader::Cram(cram_reader, ..), Decoding::Parallel(workers)) =
         (&mut *reader, decoding)
     {
         let filter = selector.filter;
@@ -1356,7 +1798,6 @@ fn count(
         parallel_cram::decode(
             cram_reader,
             header,
-            repository,
             workers.source,
             workers.threads,
             |count: &mut u64, record| {
@@ -1515,6 +1956,24 @@ fn parse_tags(raw: &str) -> anyhow::Result<Vec<[u8; 2]>> {
     Ok(tags)
 }
 
+/// Check FLAG and MAPQ on a full CRAM record. The output formatter checks
+/// selected records. Keep the old validation on rejected records too, so
+/// a filter cannot silently hide a record that failed to convert before.
+fn passes_cram_fixed(
+    filter: &Filter,
+    header: &sam::Header,
+    record: &cram::Record<'_>,
+    scratch: &mut bam::Record,
+) -> io::Result<bool> {
+    let view = Rec::Dyn(record);
+    if filter.matches_flags(view.flags()?) && filter.matches_mapq(view.mapping_quality()?) {
+        Ok(true)
+    } else {
+        encode_cram_record(header, record, scratch)?;
+        Ok(false)
+    }
+}
+
 /// SAM text for the records of one CRAM container that pass the filter, and a buffer for
 /// encoding records.
 #[derive(Default)]
@@ -1523,74 +1982,111 @@ struct SamChunk {
     record: bam::Record,
 }
 
-/// `block_size`-prefixed BAM records for one CRAM container that pass the filter, and a buffer
-/// for encoding records.
-#[derive(Default)]
-struct BamChunk {
-    records: Vec<u8>,
-    record: bam::Record,
+impl SamChunk {
+    fn start_line(&mut self, spares: &crossbeam_channel::Receiver<Vec<u8>>) {
+        if self.text.capacity() == 0 {
+            self.text = spares.try_recv().unwrap_or_default();
+        }
+    }
 }
 
 /// Decodes CRAM records on worker threads, formatting them there as SAM or BAM.
 fn write_cram_in_parallel<R>(
     reader: &mut cram::io::Reader<R>,
-    repository: &fasta::Repository,
     header: &sam::Header,
     filter: &Filter,
     workers: Workers<'_, '_>,
     kind: OutputFormat,
+    pool: Option<&pasta::bgzf::io::WorkerPool>,
     writer: &mut AlignmentWriter,
 ) -> anyhow::Result<()>
 where
     R: io::Read + io::Seek + Send,
 {
-    // Records are encoded as BAM on the workers, so SAM output uses the raw BAM formatter.
+    // Do not retain unusually large container buffers for the rest of the file.
+    const MAX_SPARE_CAPACITY: usize = 16 << 20;
+
     match kind {
         OutputFormat::Sam | OutputFormat::SamGz => {
-            let names = Names::new(header);
+            let unfiltered = filter.required_fields().0.is_empty();
+            let fixed = filter.fixed_fields_only();
+            // A single result can contain many MiB of text. Keep only two
+            // extra tasks in flight and recycle emptied buffers without waiting.
+            reader.set_fold_read_ahead(Some(2));
+            let (return_tx, spare_rx) = crossbeam_channel::bounded(workers.threads.clamp(1, 16));
 
             parallel_cram::decode(
                 reader,
                 header,
-                repository,
                 workers.source,
                 workers.threads,
                 |chunk: &mut SamChunk, record| {
+                    if fixed {
+                        if unfiltered
+                            || passes_cram_fixed(filter, header, record, &mut chunk.record)?
+                        {
+                            chunk.start_line(&spare_rx);
+                            record.append_sam_record(header, &mut chunk.text)?;
+                        }
+                        return Ok(());
+                    }
                     encode_cram_record(header, record, &mut chunk.record)?;
 
-                    if filter.matches(&Rec::Bam(&chunk.record), header)?
-                        && !bam_sam::format_record(&names, chunk.record.as_ref(), &mut chunk.text)
-                    {
-                        let mut writer = sam::io::Writer::new(&mut chunk.text);
-                        writer.write_alignment_record(header, &chunk.record)?;
+                    if filter.matches(&Rec::Bam(&chunk.record), header)? {
+                        chunk.start_line(&spare_rx);
+                        chunk.record.append_sam_record(header, &mut chunk.text)?;
                     }
 
                     Ok(())
                 },
-                |chunk| Ok(writer.write_sam_text(chunk.text)?),
+                |chunk| {
+                    let mut text = chunk.text;
+                    writer.write_sam_text(&mut text)?;
+                    if (1..=MAX_SPARE_CAPACITY).contains(&text.capacity()) {
+                        text.clear();
+                        let _ = return_tx.try_send(text);
+                    }
+                    Ok(())
+                },
             )
         }
-        OutputFormat::Bam => parallel_cram::decode(
-            reader,
-            header,
-            repository,
-            workers.source,
-            workers.threads,
-            |chunk: &mut BamChunk, record| {
-                encode_cram_record(header, record, &mut chunk.record)?;
+        OutputFormat::Bam => {
+            // A single container can contain many MiB of BAM records.
+            reader.set_fold_read_ahead(Some(2));
+            let (return_tx, spare_rx) = crossbeam_channel::bounded(workers.threads.clamp(1, 16));
 
-                if filter.matches(&Rec::Bam(&chunk.record), header)? {
-                    let raw = chunk.record.as_ref();
-                    let block_size = u32::try_from(raw.len())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                    chunk.records.extend(block_size.to_le_bytes());
-                    chunk.records.extend_from_slice(raw);
+            let fold = |chunk: &mut Vec<u8>, record: &cram::Record<'_>| -> io::Result<()> {
+                if chunk.capacity() == 0 {
+                    *chunk = spare_rx.try_recv().unwrap_or_default();
                 }
 
+                let start = chunk.len();
+                record.append_bam_record(header, chunk)?;
+                // Filter the record directly in its final buffer, excluding block_size.
+                let view = bam::RecordRef::new(&chunk[start + 4..])
+                    .expect("a validated BAM record includes the fixed fields");
+                if !filter.matches(&Rec::BamRef(&view), header)? {
+                    chunk.truncate(start);
+                }
                 Ok(())
-            },
-            |chunk| Ok(writer.write_bam_records(&chunk.records)?),
-        ),
+            };
+
+            let merge = |mut chunk: Vec<u8>| -> anyhow::Result<()> {
+                writer.write_bam_records(&chunk)?;
+                if (1..=MAX_SPARE_CAPACITY).contains(&chunk.capacity()) {
+                    chunk.clear();
+                    let _ = return_tx.try_send(chunk);
+                }
+                Ok(())
+            };
+
+            if let (Source::All, Some(pool)) = (workers.source, pool) {
+                let n = NonZeroUsize::new(workers.threads).expect("a worker handles CRAM input");
+                reader.fold_records_shared(header, n, pool, fold, merge)
+            } else {
+                parallel_cram::decode(reader, header, workers.source, workers.threads, fold, merge)
+            }
+        }
         OutputFormat::Cram => bail!("CRAM-to-CRAM output is written serially"),
     }
 }
@@ -1728,6 +2224,43 @@ mod output_kind_tests {
             format,
             writes_header: true,
         }
+    }
+
+    #[test]
+    fn compressed_sam_reserves_encoders_before_starting_bgzf() -> anyhow::Result<()> {
+        use super::{AlignmentReader, ReadOptions, reserve_sam_encoders, write_options};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("in.sam.gz");
+        let mut text = pasta::bgzf::io::Writer::new(std::fs::File::create(&src)?);
+        text.write_all(b"@HD\tVN:1.6\n")?;
+        text.finish()?;
+
+        for (threads, level, reserved) in [(4, 0, 3), (4, 1, 0), (8, 1, 2), (12, 6, 3)] {
+            let cli = Cli::try_parse_from([
+                "view",
+                "-@",
+                &threads.to_string(),
+                "--output-fmt-option",
+                &format!("level={level}"),
+                "in.sam.gz",
+            ])?;
+            let mut input = ReadOptions {
+                threads,
+                reference: None,
+            };
+            let mut output = write_options(&cli.args, OutputFormat::Bam, None)?;
+            let encoders = reserve_sam_encoders(&mut input, &mut output);
+            assert_eq!(encoders.map_or(0, usize::from), reserved);
+            assert_eq!(input.threads + reserved, threads);
+            assert_eq!(input.threads, output.threads);
+
+            let (reader, _) = AlignmentReader::open(src.to_str().unwrap(), &input)?;
+            let pool = reader.bgzf_pool().expect("reader retains its BGZF pool");
+            assert!(pool.worker_count().get() <= output.threads);
+        }
+        Ok(())
     }
 
     #[test]

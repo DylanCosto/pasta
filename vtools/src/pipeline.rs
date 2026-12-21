@@ -1,15 +1,13 @@
-//! Parallel conversion: VCF lines are parsed and BCF records decoded on worker threads, then
-//! formatted or encoded there, and written in order.
+//! Workers parse VCF or decode BCF, apply record-local filters and encode the selected
+//! records or selected query columns. The main thread writes results in input order.
 //!
 //! Workers parse against a snapshot of the header. A line that needs a header change (an
 //! undefined contig or tag) stops its batch there; the main thread parses the rest of that
-//! batch itself, updating the header and reporting what HTSlib reports, and later batches get
-//! the new header. Messages from workers are captured and printed in input order, so stderr
-//! matches a serial run.
+//! batch and the remaining input itself, updating the header and reporting errors. Messages
+//! from workers are captured and printed in input order, so stderr matches a serial run.
 
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::IntoValues},
-    io,
     num::NonZero,
     panic,
     sync::Arc,
@@ -19,21 +17,29 @@ use crossbeam_channel::{Receiver, Sender};
 use pasta::{
     util::threads,
     variant::{
-        Header, Record, bcf,
+        Header, Record, Unpack, bcf,
         io::{Compression, InputFormat, RecordSpan, Writer},
         log::{self, Message},
-        synced::{SyncedError, SyncedReader},
+        synced::{StreamFilter, SyncedError, SyncedReader},
         vcf::{self, ParseError},
     },
 };
 
 use crate::{
     commands::view::ViewError,
+    convert::SiteFormat,
+    filter::{FilterLogic, SiteFilter},
     workers::{self, ReportPanic},
 };
 
 /// Bytes of input per batch.
-const BATCH_BYTES: usize = 1 << 20;
+pub(crate) const BATCH_BYTES: usize = 1 << 20;
+
+// Both queues must accommodate the full in-flight window. Bound the
+// initial allocation even when the worker request cannot be satisfied.
+pub(crate) fn batch_capacity(workers: usize) -> usize {
+    workers.saturating_mul(2).min(8192)
+}
 
 enum Input {
     /// Whole lines, each ending with `\n` except perhaps the last of the file.
@@ -42,27 +48,75 @@ enum Input {
     Bcf(Vec<u8>),
 }
 
-/// What workers turn records into.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The caller owns the writer, and each worker gets a copy of this encoding.
+#[derive(Clone)]
 enum Encoding {
-    /// VCF text.
     Vcf,
-    /// BCF records.
     Bcf,
+    Query(SiteFormat),
 }
 
 impl Encoding {
-    fn of(writer: &Writer) -> Self {
-        if writer.output_type().is_vcf() {
-            Self::Vcf
-        } else {
-            Self::Bcf
+    fn max_unpack(&self) -> Unpack {
+        match self {
+            Self::Vcf | Self::Bcf => Unpack::empty(),
+            Self::Query(format) => format.max_unpack,
+        }
+    }
+}
+
+type WriteQuery<'a> = dyn FnMut(&[u8]) -> anyhow::Result<()> + 'a;
+
+enum Output<'a> {
+    View(&'a mut Writer),
+    Query {
+        format: SiteFormat,
+        write: &'a mut WriteQuery<'a>,
+    },
+}
+
+impl Output<'_> {
+    fn encoding(&self) -> Encoding {
+        match self {
+            Self::View(writer) if writer.output_type().is_vcf() => Encoding::Vcf,
+            Self::View(_) => Encoding::Bcf,
+            Self::Query { format, .. } => Encoding::Query(format.clone()),
+        }
+    }
+
+    fn write_spans(
+        &mut self,
+        header: &Header,
+        data: &[u8],
+        spans: &[RecordSpan],
+    ) -> Result<(), ViewError> {
+        match self {
+            Self::View(writer) => writer
+                .write_spans(header, data, spans)
+                .map_err(ViewError::Write),
+            Self::Query { write, .. } => write(data).map_err(ViewError::Fatal),
+        }
+    }
+
+    fn write_record(
+        &mut self,
+        header: &Header,
+        rec: &mut Record,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), ViewError> {
+        match self {
+            Self::View(writer) => writer.write_record(header, rec).map_err(ViewError::Write),
+            Self::Query { format, write } => {
+                scratch.clear();
+                format.append(header, rec, scratch);
+                write(scratch).map_err(ViewError::Fatal)
+            }
         }
     }
 }
 
 /// The input and output formats of a run.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 struct Formats {
     input: InputFormat,
     /// What happens to a `\r` ending the last line (see [`next_line`]).
@@ -70,9 +124,18 @@ struct Formats {
     output: Encoding,
 }
 
+#[derive(Default)]
+struct Buffers {
+    input: Vec<u8>,
+    data: Vec<u8>,
+    spans: Vec<RecordSpan>,
+}
+
 struct Job {
     seq: u64,
     input: Input,
+    data: Vec<u8>,
+    spans: Vec<RecordSpan>,
     header: Arc<Header>,
 }
 
@@ -84,8 +147,8 @@ enum StopKind {
     Parse,
     /// The BCF record is malformed.
     Bcf,
-    /// The record could not be written.
-    Write,
+    /// Rerun the record after ordered lookahead to report a filter or writer error.
+    Retry,
 }
 
 /// What a worker sends back.
@@ -100,10 +163,10 @@ struct Done {
     input: Input,
     data: Vec<u8>,
     spans: Vec<RecordSpan>,
-    /// Messages of records, by record index within the batch.
-    messages: Vec<(usize, Vec<Message>)>,
-    /// Where the batch stopped, by record index (and byte offset into the input).
-    stop: Option<(usize, usize, StopKind)>,
+    /// Messages in input order, including records dropped by a filter.
+    messages: Vec<Message>,
+    /// The input byte offset and reason for stopping.
+    stop: Option<(usize, StopKind)>,
 }
 
 /// Records not yet written: the trailing ones at the same position. HTSlib's synced reader
@@ -120,33 +183,58 @@ impl Holdback {
     fn push(
         &mut self,
         reader: &SyncedReader,
-        writer: &mut Writer,
+        writer: &mut Output<'_>,
         data: &[u8],
-        spans: &[RecordSpan],
+        spans: &mut [RecordSpan],
     ) -> Result<(), ViewError> {
-        if spans.is_empty() {
+        let Some(last) = spans.last() else {
             return Ok(());
+        };
+        let same = |s: &RecordSpan| s.pos == last.pos;
+        // Only the last group has to survive this call. Find it in the
+        // new batch alone, even if it spans many consecutive batches.
+        let mut split = spans.len();
+        let mut bytes = data.len();
+        while split > 0 && same(&spans[split - 1]) {
+            split -= 1;
+            bytes -= spans[split].len as usize;
         }
-        self.data.extend_from_slice(data);
-        self.spans.extend_from_slice(spans);
-        let last = *self.spans.last().expect("records were added");
-        let mut k = self.spans.len();
-        while k > 0 && self.spans[k - 1].rid == last.rid && self.spans[k - 1].pos == last.pos {
-            k -= 1;
+        if let Some(old) = self.spans.last()
+            && (split > 0 || !same(old))
+        {
+            self.flush(reader, writer)?;
         }
-        if k == 0 {
-            return Ok(());
+        if split > 0 {
+            write_spans(reader, writer, &data[..bytes], &mut spans[..split])?;
         }
-        let bytes: usize = self.spans[..k].iter().map(|s| s.len as usize).sum();
-        write_spans(reader, writer, &self.data[..bytes], &self.spans[..k])?;
-        self.data.drain(..bytes);
-        self.spans.drain(..k);
+        self.data.extend_from_slice(&data[bytes..]);
+        let start = self.spans.len();
+        self.spans.extend_from_slice(&spans[split..]);
+        // SyncedReaders::fill_buffer releases one record on a contig
+        // change. If the numeric positions still agree it then reads
+        // another record before releasing the next. This matters when
+        // the stream ends in an error between two groups of duplicates.
+        let mut ready = 0;
+        for item in &self.spans[start..] {
+            if item.rid != self.spans[ready].rid {
+                ready += 1;
+            }
+        }
+        if ready != 0 {
+            let len = self.spans[..ready]
+                .iter()
+                .map(|s| s.len as usize)
+                .sum::<usize>();
+            write_spans(reader, writer, &self.data[..len], &mut self.spans[..ready])?;
+            self.data.drain(..len);
+            self.spans.drain(..ready);
+        }
         Ok(())
     }
 
     /// Writes everything held (at the end of the input).
-    fn flush(&mut self, reader: &SyncedReader, writer: &mut Writer) -> Result<(), ViewError> {
-        write_spans(reader, writer, &self.data, &self.spans)?;
+    fn flush(&mut self, reader: &SyncedReader, writer: &mut Output<'_>) -> Result<(), ViewError> {
+        write_spans(reader, writer, &self.data, &mut self.spans)?;
         self.data.clear();
         self.spans.clear();
         Ok(())
@@ -163,35 +251,123 @@ pub enum Streamed {
     NoThreads,
 }
 
-/// Streams every record of `reader` to `writer` (bcftools view with no filtering), using
-/// `threads` workers (fewer when the system cannot start that many).
+/// FILTER labels are tested before synced-reader lookahead. Expressions are
+/// tested after it, so even a record they reject can release the previous group.
+struct Selection {
+    stream: StreamFilter,
+    test: Option<(SiteFilter, FilterLogic)>,
+}
+
+impl Selection {
+    fn passes(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<bool> {
+        let Some((filter, logic)) = &mut self.test else {
+            return Ok(true);
+        };
+        Ok(filter.test(header, rec)? == (*logic == FilterLogic::Include))
+    }
+}
+
+/// Streams records using `threads` workers. The caller has ruled out subsetting,
+/// nonsequential inputs, and expressions with nonlocal state.
 pub fn stream(
     reader: &mut SyncedReader,
     writer: &mut Writer,
     threads: usize,
+    stream_filter: StreamFilter,
+    expression: Option<(&str, FilterLogic)>,
+    filter: &mut Option<(SiteFilter, FilterLogic)>,
+) -> Result<Streamed, ViewError> {
+    stream_to(
+        reader,
+        &mut Output::View(writer),
+        threads,
+        stream_filter,
+        expression,
+        filter,
+    )
+}
+
+/// Print fixed site columns with the same ordered lookahead and serial
+/// fallback on undefined contigs or tags as view.
+pub(crate) fn stream_query(
+    reader: &mut SyncedReader,
+    threads: usize,
+    format: SiteFormat,
+    mut write: impl FnMut(&[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<Streamed> {
+    let filter = reader.stream_filter().expect("the input is a plain stream");
+    let mut output = Output::Query {
+        format,
+        write: &mut write,
+    };
+    let result = stream_to(reader, &mut output, threads, filter, None, &mut None);
+    result.map_err(|error| match error {
+        ViewError::Synced(e) => anyhow::anyhow!("Error: {e}"),
+        ViewError::Write(e) => anyhow::Error::new(e),
+        ViewError::Fatal(e) => e,
+    })
+}
+
+fn stream_to(
+    reader: &mut SyncedReader,
+    writer: &mut Output<'_>,
+    threads: usize,
+    stream_filter: StreamFilter,
+    expression: Option<(&str, FilterLogic)>,
+    filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
     let formats = Formats {
         input: reader.reader_mut().format(),
         last_line_cr: LastLineCr::of(reader.reader_mut().compression()),
-        output: Encoding::of(writer),
+        output: writer.encoding(),
     };
     // Fewer workers when the system cannot start `threads`.
     let n = NonZero::new(threads).unwrap_or(NonZero::<usize>::MIN);
     let started = threads::start(n, |count| {
-        let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(count.get() * 2);
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<Reply>(count.get() * 2);
+        let capacity = batch_capacity(count.get());
+        let (job_tx, job_rx) = crossbeam_channel::bounded::<Job>(capacity);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<Reply>(capacity);
+        let mut failed = false;
         let workers = threads::spawn_all(count.get(), |_| {
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
-            move || worker(&job_rx, &done_tx, formats)
+            // Compile only the numeric, file-independent expressions admitted by view.
+            // Each worker owns its token buffers and the header IDs stay fixed.
+            let test = expression.and_then(|(expr, logic)| {
+                let (result, _) = log::capture(|| SiteFilter::init(reader.header(), expr));
+                match result {
+                    Ok(filter) => Some((filter, logic)),
+                    Err(_) => {
+                        failed = true;
+                        None
+                    }
+                }
+            });
+            let selection = Selection {
+                stream: stream_filter.clone(),
+                test,
+            };
+            let formats = formats.clone();
+            move || worker(&job_rx, &done_tx, formats, selection)
         })?;
-        Ok((workers, job_tx, done_rx))
+        Ok((workers, job_tx, done_rx, failed))
     });
-    let Ok((workers, job_tx, done_rx)) = started else {
+    let Ok((workers, job_tx, done_rx, failed)) = started else {
         return Ok(Streamed::NoThreads);
     };
-    let threads = workers.len();
-    let result = drive(reader, writer, formats, &job_tx, &done_rx, threads);
+    let capacity = batch_capacity(workers.len());
+    let result = if failed {
+        Ok(Streamed::NoThreads)
+    } else {
+        let selection = Selection {
+            stream: stream_filter,
+            test: filter.take(),
+        };
+        drive(
+            reader, writer, formats, &job_tx, &done_rx, capacity, selection,
+        )
+        .map(|()| Streamed::Done)
+    };
     // After an error, a worker stops at its next result instead of working through the queue.
     drop(job_tx);
     drop(done_rx);
@@ -200,38 +376,38 @@ pub fn stream(
             panic::resume_unwind(panic);
         }
     }
-    result.map(|()| Streamed::Done)
+    result
 }
 
 fn drive(
     reader: &mut SyncedReader,
-    writer: &mut Writer,
+    writer: &mut Output<'_>,
     formats: Formats,
     job_tx: &Sender<Job>,
     done_rx: &Receiver<Reply>,
-    threads: usize,
+    capacity: usize,
+    selection: Selection,
 ) -> Result<(), ViewError> {
     let snapshot = Arc::new(reader.header().clone());
-    let mut carry: Vec<u8> = Vec::new();
     let mut batches = InFlight::default();
     let mut eof = false;
-    let mut recycled: Vec<Vec<u8>> = Vec::new();
+    let mut recycled: Vec<Buffers> = Vec::new();
     let mut held = Holdback::default();
     // A failed read ends the input: the whole records before it are still written, in order,
     // and the error is reported after them, as a serial run does.
     let mut read_failed = false;
     loop {
-        while !eof && batches.len() < threads * 2 {
-            let mut buf = recycled.pop().unwrap_or_default();
-            buf.clear();
+        while !eof && batches.len() < capacity {
+            let Buffers {
+                input: mut buf,
+                data,
+                spans,
+            } = recycled.pop().unwrap_or_default();
             let input = match formats.input {
                 InputFormat::Vcf => {
-                    match read_vcf_batch(reader, &mut carry, &mut buf) {
+                    match reader.reader_mut().read_vcf_batch(&mut buf, BATCH_BYTES) {
                         Ok(more) => eof = !more,
                         Err(_) => {
-                            // The line being read when the block failed is lost.
-                            buf.truncate(memchr::memrchr(b'\n', &buf).map_or(0, |i| i + 1));
-                            carry.clear();
                             read_failed = true;
                             eof = true;
                         }
@@ -261,6 +437,8 @@ fn drive(
                 .send(Job {
                     seq: batches.next_seq(),
                     input,
+                    data,
+                    spans,
                     header: Arc::clone(&snapshot),
                 })
                 .map_err(|_| workers_stopped())?;
@@ -290,10 +468,9 @@ fn drive(
                 format: formats.input,
                 last_line_cr: formats.last_line_cr,
                 line: Vec::new(),
-                partial: std::mem::take(&mut carry),
                 read_failed,
             };
-            return serial_tail(reader, writer, std::mem::take(&mut held), source);
+            return serial_tail(reader, writer, held, source, selection);
         }
     }
 }
@@ -380,32 +557,6 @@ fn workers_stopped() -> ViewError {
     ViewError::Fatal(anyhow::anyhow!("worker threads stopped"))
 }
 
-/// Reads about [`BATCH_BYTES`] of whole lines into `out`; returns `false` at the end of input.
-pub(crate) fn read_vcf_batch(
-    reader: &mut SyncedReader,
-    carry: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) -> io::Result<bool> {
-    out.append(carry);
-    let r = reader.reader_mut();
-    loop {
-        let buf = r.fill_buf()?;
-        if buf.is_empty() {
-            return Ok(false);
-        }
-        let n = buf.len();
-        out.extend_from_slice(buf);
-        r.consume(n);
-        if out.len() >= BATCH_BYTES
-            && let Some(last) = memchr::memrchr(b'\n', out)
-        {
-            carry.extend_from_slice(&out[last + 1..]);
-            out.truncate(last + 1);
-            return Ok(true);
-        }
-    }
-}
-
 /// What `hts_getline` does with a `\r` ending a last line without a newline (a `\r` before
 /// a newline is always stripped).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -453,19 +604,24 @@ pub(crate) fn next_line<'a>(
     Some(line)
 }
 
-fn worker(job_rx: &Receiver<Job>, done_tx: &Sender<Reply>, formats: Formats) {
+fn worker(
+    job_rx: &Receiver<Job>,
+    done_tx: &Sender<Reply>,
+    formats: Formats,
+    mut selection: Selection,
+) {
     let _guard = ReportPanic::new(done_tx, || Reply::Panicked);
     let mut rec = Record::new();
+    rec.set_max_unpack(formats.output.max_unpack());
     let mut line = Vec::new();
     while let Ok(job) = job_rx.recv() {
         let (Input::Vcf(input) | Input::Bcf(input)) = &job.input;
         workers::panic_if_marked(input);
         let header = &*job.header;
-        let mut data = Vec::with_capacity(BATCH_BYTES * 2);
-        let mut spans = Vec::new();
+        let mut data = job.data;
+        let mut spans = job.spans;
         let mut messages = Vec::new();
         let mut stop = None;
-        let mut index = 0usize;
         let mut pos = 0usize;
         loop {
             let start = pos;
@@ -478,7 +634,9 @@ fn worker(job_rx: &Receiver<Job>, done_tx: &Sender<Reply>, formats: Formats) {
                     line.extend_from_slice(l);
                     let (result, msgs) =
                         log::capture(|| match vcf::parse_shared(header, &mut line, &mut rec) {
-                            Ok(()) => emit(header, &mut rec, &mut data, formats.output),
+                            Ok(()) => {
+                                emit(header, &mut rec, &mut data, &formats.output, &mut selection)
+                            }
                             Err(ParseError::HeaderUpdateNeeded) => Err(StopKind::HeaderUpdate),
                             Err(_) => Err(StopKind::Parse),
                         });
@@ -498,7 +656,7 @@ fn worker(job_rx: &Receiver<Job>, done_tx: &Sender<Reply>, formats: Formats) {
                         if bcf::check_record(Some(header), &mut rec).is_err() {
                             return Err(StopKind::Bcf);
                         }
-                        emit(header, &mut rec, &mut data, formats.output)
+                        emit(header, &mut rec, &mut data, &formats.output, &mut selection)
                     });
                     pos += before - slice.len();
                     (result, msgs)
@@ -507,20 +665,19 @@ fn worker(job_rx: &Receiver<Job>, done_tx: &Sender<Reply>, formats: Formats) {
             let (result, msgs) = outcome;
             match result {
                 Ok(span) => {
-                    if !msgs.is_empty() {
-                        messages.push((index, msgs));
+                    messages.extend(msgs);
+                    if let Some(span) = span {
+                        spans.push(span);
                     }
-                    spans.push(span);
                 }
                 Err(kind) => {
-                    if kind != StopKind::HeaderUpdate && !msgs.is_empty() {
-                        messages.push((index, msgs));
+                    if matches!(kind, StopKind::Parse | StopKind::Bcf) {
+                        messages.extend(msgs);
                     }
-                    stop = Some((index, start, kind));
+                    stop = Some((start, kind));
                     break;
                 }
             }
-            index += 1;
         }
         let done = Done {
             seq: job.seq,
@@ -541,76 +698,96 @@ fn emit(
     header: &Header,
     rec: &mut Record,
     data: &mut Vec<u8>,
-    encoding: Encoding,
-) -> Result<RecordSpan, StopKind> {
-    if bcf::check_sample_count(header, rec).is_err() {
-        return Err(StopKind::Write);
+    encoding: &Encoding,
+    selection: &mut Selection,
+) -> Result<Option<RecordSpan>, StopKind> {
+    if !selection.stream.matches(rec) {
+        return Ok(None);
+    }
+    if !selection.passes(header, rec).map_err(|_| StopKind::Retry)? {
+        // A position marker for lookahead only. Never send it to the index.
+        return Ok(Some(RecordSpan {
+            len: 0,
+            rid: rec.rid(),
+            pos: rec.pos(),
+            rlen: rec.rlen(),
+        }));
+    }
+    if !matches!(encoding, Encoding::Query(_)) && bcf::check_sample_count(header, rec).is_err() {
+        return Err(StopKind::Retry);
     }
     let before = data.len();
     let ok = match encoding {
         Encoding::Vcf => vcf::format_record(header, rec, data).is_ok(),
         Encoding::Bcf => bcf::encode_record(header, rec, data).is_ok(),
+        Encoding::Query(format) => {
+            format.append(header, rec, data);
+            true
+        }
     };
-    if !ok {
+    if !ok || data.len() - before > u32::MAX as usize {
         data.truncate(before);
-        return Err(StopKind::Write);
+        return Err(StopKind::Retry);
     }
-    Ok(RecordSpan {
+    Ok(Some(RecordSpan {
         len: (data.len() - before) as u32,
         rid: rec.rid(),
         pos: rec.pos(),
         rlen: rec.rlen(),
-    })
+    }))
 }
 
 /// Writes a finished batch up to where it stopped. Returns the batch input and the offset to
 /// continue from serially when it stopped on a record the main thread must handle.
 fn finish_batch(
     reader: &mut SyncedReader,
-    writer: &mut Writer,
+    writer: &mut Output<'_>,
     done: Done,
-    recycled: &mut Vec<Vec<u8>>,
+    recycled: &mut Vec<Buffers>,
     held: &mut Holdback,
 ) -> Result<Option<(Vec<u8>, usize)>, ViewError> {
     let Done {
         input,
         data,
-        spans,
+        mut spans,
         messages,
         stop,
         ..
     } = done;
-    // Messages of the records before the stop (and of a malformed stopping record), in input
-    // order; data is written up to the stop.
-    let mut msgs = messages.into_iter().peekable();
-    let mut offset = 0usize;
-    for (i, span) in spans.iter().enumerate() {
-        while let Some((_, m)) = msgs.next_if(|(j, _)| *j == i) {
-            log::replay(m);
-        }
-        offset += span.len as usize;
+    if !messages.is_empty() {
+        log::replay(messages);
     }
-    held.push(reader, writer, &data[..offset], &spans)?;
+    held.push(reader, writer, &data, &mut spans)?;
     let input_buf = match input {
         Input::Vcf(b) | Input::Bcf(b) => b,
     };
-    let Some((_, start, kind)) = stop else {
-        recycled.push(input_buf);
+    let Some((start, kind)) = stop else {
+        // At most two batches per worker are in flight. Avoid pinning
+        // exceptionally large records or expanded output for the run.
+        if input_buf.capacity() <= 2 * BATCH_BYTES
+            && data.capacity() <= 4 * BATCH_BYTES
+            && spans.capacity() <= 1 << 16
+        {
+            let mut buffers = Buffers {
+                input: input_buf,
+                data,
+                spans,
+            };
+            buffers.input.clear();
+            buffers.data.clear();
+            buffers.spans.clear();
+            recycled.push(buffers);
+        }
         return Ok(None);
     };
     match kind {
-        StopKind::Parse | StopKind::Bcf => {
-            for (_, m) in msgs {
-                log::replay(m);
-            }
-            Err(ViewError::Synced(if kind == StopKind::Parse {
-                reader.vcf_parse_error()
-            } else {
-                SyncedError::BcfRead
-            }))
-        }
+        StopKind::Parse | StopKind::Bcf => Err(ViewError::Synced(if kind == StopKind::Parse {
+            reader.vcf_parse_error()
+        } else {
+            SyncedError::BcfRead
+        })),
         // The stopping record is processed again serially, with its messages.
-        StopKind::Write | StopKind::HeaderUpdate => Ok(Some((input_buf, start))),
+        StopKind::Retry | StopKind::HeaderUpdate => Ok(Some((input_buf, start))),
     }
 }
 
@@ -636,8 +813,6 @@ struct TailSource {
     format: InputFormat,
     last_line_cr: LastLineCr,
     line: Vec<u8>,
-    /// The start of the next line, read before switching to serial processing.
-    partial: Vec<u8>,
     /// The batch reader hit a read error: it is reported after the chunks.
     read_failed: bool,
 }
@@ -697,15 +872,7 @@ impl TailSource {
                     .reader_mut()
                     .read_line(&mut self.line)
                     .map_err(|_| ViewError::Synced(SyncedError::BcfRead))?;
-                if !self.partial.is_empty() {
-                    let mut full = std::mem::take(&mut self.partial);
-                    if !got && self.last_line_cr == LastLineCr::Strip && full.last() == Some(&b'\r')
-                    {
-                        full.pop();
-                    }
-                    full.extend_from_slice(&self.line);
-                    self.line = full;
-                } else if !got {
+                if !got {
                     return Ok(false);
                 }
                 if vcf::parse(reader.header_mut(), &mut self.line, rec).is_err() {
@@ -731,11 +898,17 @@ impl TailSource {
 /// written only after the next record at a different position has been read.
 fn serial_tail(
     reader: &mut SyncedReader,
-    writer: &mut Writer,
+    writer: &mut Output<'_>,
     held: Holdback,
     mut source: TailSource,
+    mut selection: Selection,
 ) -> Result<(), ViewError> {
     let mut buffer: VecDeque<Entry> = VecDeque::new();
+    // An undeclared contig or tag may force a serial tail from the
+    // first line. Reuse the record released by the previous write.
+    let mut spare: Option<Box<Record>> = None;
+    let max_unpack = writer.encoding().max_unpack();
+    let mut scratch = Vec::new();
     let mut off = 0usize;
     for span in held.spans {
         let len = span.len as usize;
@@ -744,14 +917,21 @@ fn serial_tail(
     }
     let mut eof = false;
     loop {
+        // As in fill_buffer, entry checks only POS. After appending
+        // a record we check both the contig and POS.
         let full = buffer.len() > 1
-            && buffer.front().map(Entry::position) != buffer.back().map(Entry::position);
+            && buffer.front().map(|e| e.position().1) != buffer.back().map(|e| e.position().1);
         if !full {
             while !eof {
-                let mut rec = Box::new(Record::new());
+                let mut rec = spare.take().unwrap_or_default();
+                rec.set_max_unpack(max_unpack);
                 if !source.next(reader, &mut rec)? {
                     eof = true;
                     break;
+                }
+                if !selection.stream.matches(&mut rec) {
+                    spare = Some(rec);
+                    continue;
                 }
                 buffer.push_back(Entry::Parsed(rec));
                 if buffer.front().map(Entry::position) != buffer.back().map(Entry::position) {
@@ -763,23 +943,40 @@ fn serial_tail(
             return Ok(());
         };
         match entry {
-            Entry::Encoded(data, span) => write_spans(reader, writer, &data, &[span])?,
-            Entry::Parsed(mut rec) => writer
-                .write_record(reader.header(), &mut rec)
-                .map_err(ViewError::Write)?,
+            Entry::Encoded(data, span) => {
+                if span.len > 0 {
+                    writer.write_spans(reader.header(), &data, &[span])?;
+                }
+            }
+            Entry::Parsed(mut rec) => {
+                if selection.passes(reader.header(), &mut rec)? {
+                    writer.write_record(reader.header(), &mut rec, &mut scratch)?;
+                }
+                spare = Some(rec);
+            }
         }
     }
 }
 
 fn write_spans(
     reader: &SyncedReader,
-    writer: &mut Writer,
+    writer: &mut Output<'_>,
     data: &[u8],
-    spans: &[RecordSpan],
+    spans: &mut [RecordSpan],
 ) -> Result<(), ViewError> {
-    writer
-        .write_spans(reader.header(), data, spans)
-        .map_err(ViewError::Write)
+    // Compact away the lookahead markers in the prefix being retired. Its
+    // remaining spans refer to consecutive records in data.
+    let mut kept = spans.len();
+    if let Some(first) = spans.iter().position(|s| s.len == 0) {
+        kept = first;
+        for i in first + 1..spans.len() {
+            if spans[i].len > 0 {
+                spans[kept] = spans[i];
+                kept += 1;
+            }
+        }
+    }
+    writer.write_spans(reader.header(), data, &spans[..kept])
 }
 
 #[cfg(test)]
@@ -801,6 +998,12 @@ mod tests {
             messages: Vec::new(),
             stop: None,
         }
+    }
+
+    #[test]
+    fn queue_sizes_are_bounded_before_worker_startup() {
+        assert_eq!(batch_capacity(4), 8);
+        assert_eq!(batch_capacity(usize::MAX), 8192);
     }
 
     #[test]
@@ -901,6 +1104,101 @@ mod tests {
         Ok(())
     }
 
+    const FILTER_VCF: &str = "##fileformat=VCFv4.3\n##contig=<ID=1>\n\
+        ##FILTER=<ID=q10,Description=\"low quality\">\n\
+        ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"depth\">\n\
+        ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"depth\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n\
+        1\t1\ta\tA\tG\t.\tPASS\tDP=1\tDP\t.\t45\n\
+        1\t1\tb\tC\tG\t30\tPASS\tDP=34\tDP\t2\t40\n\
+        1\t1\tc\tA\tT\t30\tq10\tDP=34\tDP\t42\t40\n\
+        1\t2\td\tA\tG\t4\t.\tDP=4\tDP\t.\t.\n\
+        1\t3\te\tT\tG\t25\tPASS\tDP=2\tDP\t43\t44\n\
+        1\t4\tf\tC\tG\t70\tq10\tDP=70\tDP\t70\t.\n";
+
+    #[test]
+    fn numeric_and_filter_selection_run_on_workers() -> anyhow::Result<()> {
+        let dir = raw_input::TestDir::new("numeric-workers");
+        let input = dir.join("marker.vcf");
+        fs::write(
+            &input,
+            FILTER_VCF.replace("\ta\t", &format!("\t{}\t", workers::PANIC_MARKER)),
+        )?;
+        let out = dir.join("out");
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            run_view(
+                &input,
+                &out,
+                &["-f", "PASS", "-i", "FMT/DP>40", "--threads", "2"],
+            )
+        }));
+        assert!(result.is_err(), "the numeric filter should reach a worker");
+        // Regexes and sample subsets still run through the ordinary view path.
+        run_view(&input, &out, &["-i", "ID~\"marker\"", "--threads", "2"])?;
+        run_view(
+            &input,
+            &out,
+            &["-s", "A", "-i", "FMT/DP>40", "--threads", "2"],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_parallel_stream_matches_serial_with_missing_and_duplicate_sites()
+    -> anyhow::Result<()> {
+        let dir = raw_input::TestDir::new("filtered-stream");
+        let vcf = dir.join("in.vcf");
+        let bcf = dir.join("in.bcf");
+        let serial = dir.join("serial");
+        let threaded = dir.join("threaded");
+        fs::write(&vcf, FILTER_VCF)?;
+        run_view(&vcf, &bcf, &["-Ob"])?;
+        for input in [&vcf, &bcf] {
+            for opts in [
+                &["-f", "PASS", "-i", "FMT/DP>40"][..],
+                &["-f", ".,q10", "-e", "QUAL>50"],
+                &["-i", "INFO/DP>=2 && FMT/DP>40"],
+                &["-f", "PASS", "-e", "FMT/DP!=40"],
+                &["-i", "QUAL>1000"],
+                &["-f", "q10"],
+                &["-f", "absent"],
+            ] {
+                for output in ["-Ov", "-Ou"] {
+                    let mut args = vec![output];
+                    args.extend_from_slice(opts);
+                    run_view(input, &serial, &args)?;
+                    args.extend(["--threads", "3"]);
+                    run_view(input, &threaded, &args)?;
+                    assert_eq!(
+                        fs::read(&serial)?,
+                        fs::read(&threaded)?,
+                        "{input:?} {args:?}"
+                    );
+                }
+            }
+        }
+        // Check the actual contents of an indexed interval after dropping same-position records.
+        run_view(
+            &vcf,
+            &bcf,
+            &[
+                "-Ob",
+                "-W",
+                "-f",
+                "PASS",
+                "-i",
+                "FMT/DP>40",
+                "--threads",
+                "2",
+            ],
+        )?;
+        run_view(&bcf, &threaded, &["-H", "-r", "1:1-3"])?;
+        let lines = fs::read_to_string(&threaded)?;
+        let ids: Vec<_> = lines.lines().map(|line| line.split('\t').nth(2)).collect();
+        assert_eq!(ids, [Some("a"), Some("e")]);
+        Ok(())
+    }
+
     #[test]
     fn threads_finish_after_a_late_header_update() -> anyhow::Result<()> {
         // About 1.2 MB of lines, so two batches, with the only undefined INFO tag near the end
@@ -930,6 +1228,14 @@ mod tests {
             assert!(
                 fs::read(&serial)? == fs::read(&threaded)?,
                 "--threads {threads}"
+            );
+            let mut args = vec!["-f", "PASS", "-i", "INFO/DP>21999"];
+            view_into(&input, &serial, &args)?;
+            args.extend(["--threads", threads]);
+            view_into(&input, &threaded, &args)?;
+            assert!(
+                fs::read(&serial)? == fs::read(&threaded)?,
+                "filtered --threads {threads}"
             );
             // BCF output fails at the record, as bcf_write does.
             let out = dir.join(format!("t{threads}.bcf"));

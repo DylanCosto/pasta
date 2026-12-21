@@ -75,11 +75,14 @@ pub struct Args {
     #[arg(long = "rf", alias = "incl-flags", value_parser = flags::parse)]
     require_flags: Option<Flags>,
 
-    /// Exclude reads with any of these flags [UNMAP,SECONDARY,QCFAIL,DUP].
+    #[arg(help = "Exclude reads with any of these flags [UNMAP,SECONDARY,QCFAIL,DUP]")]
     #[arg(long = "ff", alias = "excl-flags", value_parser = flags::parse)]
     exclude_flags: Option<Flags>,
 
-    /// Maximum reads piled up from one start position, per input [1000000]; 0 for no limit.
+    #[arg(
+        help = "Maximum reads piled up from one start position, per input [1000000]; 0 for no \
+        limit"
+    )]
     #[arg(
         short = 'd',
         long = "depth",
@@ -129,7 +132,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 

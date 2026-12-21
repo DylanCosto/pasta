@@ -346,6 +346,54 @@ mod tests {
     }
 
     #[test]
+    fn long_owned_scores_and_byte_arrays_round_trip() -> io::Result<()> {
+        use sam::alignment::{record::data::field::Tag, record_buf::data::field::Value};
+
+        let header = sam::Header::default();
+        let tag = Tag::BASE_MODIFICATION_PROBABILITIES;
+        let values: Vec<_> = (0..=255u8).cycle().take(4097).collect();
+        let scores: Vec<_> = (0..=93u8).cycle().take(100_003).collect();
+        let mut record = RecordBuf::builder()
+            .set_sequence(Sequence::from(vec![b'A'; scores.len()]))
+            .set_quality_scores(scores.into())
+            .set_data([(tag, Value::from(values.clone()))].into_iter().collect())
+            .build();
+
+        let mut writer = Writer::new(Vec::new());
+        writer.write_alignment_record(&header, &record)?;
+        writer.try_finish()?;
+
+        let mut reader = Reader::new(writer.get_ref().get_ref().as_slice());
+        let mut actual = RecordBuf::default();
+        reader.read_record_buf(&header, &mut actual)?;
+        assert_eq!(actual, record);
+
+        let mut text = sam::io::Writer::new(Vec::new());
+        text.write_alignment_record(&header, &record)?;
+        let fields: Vec<_> = text
+            .get_ref()
+            .trim_ascii_end()
+            .split(|&b| b == b'\t')
+            .collect();
+        let expected: Vec<_> = record.quality_scores().iter().map(|q| b'!' + q).collect();
+        assert_eq!(fields[10], expected);
+        let mut ml = String::from("ML:B:C");
+        for n in values {
+            use std::fmt::Write as _;
+            write!(&mut ml, ",{n}").unwrap();
+        }
+        assert_eq!(fields[11], ml.as_bytes());
+
+        record.quality_scores_mut().as_mut()[99_999] = 94;
+        let mut writer = Writer::from(Vec::new());
+        let e = writer.write_alignment_record(&header, &record).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(writer.get_ref().is_empty());
+        assert!(text.write_alignment_record(&header, &record).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_write_alignment_record_with_data() -> io::Result<()> {
         use sam::alignment::{record::data::field::Tag, record_buf::data::field::Value};
 

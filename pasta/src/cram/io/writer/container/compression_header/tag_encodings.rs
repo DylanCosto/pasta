@@ -13,6 +13,7 @@ use crate::{
                 preservation_map::tag_sets::Key,
             },
         },
+        huffman::CanonicalHuffmanDecoder,
         io::writer::{Record, collections::write_array, num::write_itf8},
     },
     sam::alignment::record::data::field::Type,
@@ -100,10 +101,7 @@ fn build_tag_encoding(
 
     if let Some(len) = len {
         return Encoding::new(ByteArray::ByteArrayLength {
-            len_encoding: Encoding::new(Integer::Huffman {
-                alphabet: vec![len],
-                bit_lens: vec![0],
-            }),
+            len_encoding: Encoding::new(Integer::Huffman(CanonicalHuffmanDecoder::constant(len))),
             value_encoding: Encoding::new(Byte::External { block_content_id }),
         });
     }
@@ -175,10 +173,7 @@ mod tests {
         assert_eq!(
             get(nm, Type::Int16),
             &Encoding::new(ByteArray::ByteArrayLength {
-                len_encoding: Encoding::new(Integer::Huffman {
-                    alphabet: vec![2],
-                    bit_lens: vec![0],
-                }),
+                len_encoding: Encoding::new(Integer::Huffman(CanonicalHuffmanDecoder::constant(2))),
                 value_encoding: Encoding::new(Byte::External {
                     block_content_id: id
                 }),

@@ -52,7 +52,7 @@ pub struct Args {
     /// Input BCF or bgzipped VCF (`-` for stdin, which needs -o).
     inputs: Vec<String>,
 
-    /// Generate a CSI index [default].
+    #[arg(help = "Generate a CSI index [default]")]
     #[arg(short = 'c', long = "csi")]
     csi: bool,
 
@@ -64,7 +64,7 @@ pub struct Args {
     #[arg(short = 'f', long = "force")]
     force: bool,
 
-    /// Minimal interval size for CSI indexes is 2^INT [14].
+    #[arg(help = "Minimal interval size for CSI indexes is 2^INT [14]")]
     #[arg(
         short = 'm',
         long = "min-shift",

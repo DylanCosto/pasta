@@ -79,6 +79,10 @@ where
         self.0.len()
     }
 
+    fn as_slice(&self) -> Option<&[N]> {
+        Some(self.0)
+    }
+
     fn iter(&self) -> Box<dyn Iterator<Item = io::Result<N>> + '_> {
         Box::new(self.0.iter().copied().map(Ok))
     }

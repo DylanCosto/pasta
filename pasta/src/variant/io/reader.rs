@@ -1,6 +1,9 @@
 //! Opening VCF and BCF inputs with HTSlib's format detection, reading headers and records, and
 //! iterating over indexed regions.
 
+mod batch;
+mod fold;
+
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
@@ -12,7 +15,7 @@ use std::{
 use crate::bgzf::{self, VirtualPosition, io::writer::BGZF_EOF};
 use crate::util::inputs::Opened;
 use crate::variant::{
-    Header, HeaderError, Record, bcf,
+    Header, HeaderError, Record, Unpack, bcf,
     index::{IndexFormat, QueryPlan, locate, split_idx_name, tabix::Tabix},
     log,
     vcf::{self, ParseError},
@@ -684,25 +687,39 @@ impl Reader {
     ///
     /// Returns an I/O error.
     pub fn read_line(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
+        self.read_line_into(out, false)
+    }
+
+    fn read_line_into(&mut self, out: &mut Vec<u8>, sites_only: bool) -> io::Result<bool> {
         out.clear();
         let mut found_newline = false;
+        let mut skip = false;
         loop {
             let buf = self.stream.fill_buf()?;
             if buf.is_empty() {
                 break;
             }
-            match memchr::memchr(b'\n', buf) {
-                Some(i) => {
-                    out.extend_from_slice(&buf[..i]);
-                    self.stream.consume(i + 1);
-                    found_newline = true;
-                    break;
+            let end = memchr::memchr(b'\n', buf);
+            let n = end.unwrap_or(buf.len());
+            if !skip {
+                // A wide cohort row can span many blocks. A STR projection
+                // stops at QUAL, so keep its closing tab but avoid copying
+                // all the samples into scratch space only to discard them.
+                let mut prefix = n;
+                if sites_only
+                    && n >= 1024
+                    && out.is_empty()
+                    && let Some(tab) = memchr::memchr_iter(b'\t', &buf[..n]).nth(5)
+                {
+                    prefix = tab + 1;
+                    skip = true;
                 }
-                None => {
-                    let n = buf.len();
-                    out.extend_from_slice(buf);
-                    self.stream.consume(n);
-                }
+                out.extend_from_slice(&buf[..prefix]);
+            }
+            self.stream.consume(n + usize::from(end.is_some()));
+            if end.is_some() {
+                found_newline = true;
+                break;
             }
         }
         if !found_newline && out.is_empty() {
@@ -720,6 +737,7 @@ impl Reader {
 
     /// Reads and parses the next record (HTSlib's `bcf_read`), returning `false` at the end.
     /// VCF lines with undefined tags extend the header, as HTSlib does.
+    /// `line` is scratch space. A VCF projection can omit the unparsed tail.
     ///
     /// # Errors
     ///
@@ -732,7 +750,7 @@ impl Reader {
     ) -> Result<bool, ReadError> {
         match self.format {
             InputFormat::Vcf => {
-                if !self.read_line(line)? {
+                if !self.read_line_into(line, rec.max_unpack == Unpack::STR)? {
                     return Ok(false);
                 }
                 if let Err(e) = vcf::parse(header, line, rec) {
@@ -746,6 +764,80 @@ impl Reader {
                 Ok(bcf::ReadOutcome::Eof) => Ok(false),
                 Err(e) => Err(ReadError::Bcf(e)),
             },
+        }
+    }
+
+    /// Visits records in file order, reusing one line buffer and one record.
+    ///
+    /// `fields` determines which fields [`Record::unpack`] decodes before each
+    /// callback. For VCF it also sets [`Record::set_max_unpack`]. For example,
+    /// [`Unpack::STR`] stops parsing VCF after QUAL. Later columns are neither
+    /// validated nor available. Request [`Unpack::ALL`] for complete records,
+    /// including interval lengths that depend on INFO or FORMAT. An empty mask
+    /// parses the whole record but leaves unpacking to the callback.
+    ///
+    /// The callback sees the current header, including any definitions added
+    /// while reading VCF. Copy any values that must survive the callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, parse, or callback error.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use pasta::variant::{Unpack, io::{ReadError, Reader}};
+    ///
+    /// let mut reader = Reader::open("cohort.vcf.gz", 0)?;
+    /// let mut header = reader.read_header()?;
+    /// let mut biallelic = 0u64;
+    /// reader.for_each_record(&mut header, Unpack::STR, |_, record| {
+    ///     biallelic += u64::from(record.allele_count() == 2);
+    ///     Ok::<_, ReadError>(())
+    /// })?;
+    /// # Ok::<_, ReadError>(())
+    /// ```
+    pub fn for_each_record<F, E>(
+        &mut self,
+        header: &mut Header,
+        fields: Unpack,
+        mut f: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(&Header, &mut Record) -> Result<(), E>,
+        E: From<ReadError>,
+    {
+        self.for_each_record_while(header, fields, |h, r| f(h, r).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_record`], stopping after the first record for which
+    /// `f` returns `Ok(false)`. The next read starts at the following record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read, parse, or callback error.
+    pub fn for_each_record_while<F, E>(
+        &mut self,
+        header: &mut Header,
+        fields: Unpack,
+        mut f: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(&Header, &mut Record) -> Result<bool, E>,
+        E: From<ReadError>,
+    {
+        let mut line = Vec::new();
+        let mut record = Record::new();
+        loop {
+            // The callback may have changed or replaced the record.
+            record.set_max_unpack(fields);
+            if !self.read_record(header, &mut line, &mut record)? {
+                return Ok(());
+            }
+            record.unpack(fields);
+            if !f(header, &mut record)? {
+                return Ok(());
+            }
         }
     }
 
@@ -788,56 +880,6 @@ impl Reader {
     /// Returns an error for a truncated record.
     pub fn read_bcf_raw(&mut self, rec: &mut Record) -> io::Result<bool> {
         Ok(bcf::read_record_raw(&mut self.stream, rec)? == bcf::ReadOutcome::Record)
-    }
-
-    /// Reads up to `max` bytes of whole BCF records into `out` (each 32-byte prefix and blocks),
-    /// for decoding elsewhere; returns the number of records.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a truncated record or a failed read; `out` then holds the whole
-    /// records read before it.
-    pub fn read_bcf_batch(
-        &mut self,
-        out: &mut Vec<u8>,
-        max_records: usize,
-        max_bytes: usize,
-    ) -> io::Result<usize> {
-        let mut n = 0;
-        while n < max_records && out.len() < max_bytes {
-            let mut head = [0u8; 8];
-            let got = read_up_to(&mut self.stream, &mut head)?;
-            if got == 0 {
-                break;
-            }
-            if got != 8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated BCF record",
-                ));
-            }
-            let l_shared = u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) as usize;
-            let l_indiv = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes")) as usize;
-            let start = out.len();
-            out.extend_from_slice(&head);
-            out.resize(start + 8 + l_shared + l_indiv, 0);
-            match read_up_to(&mut self.stream, &mut out[start + 8..]) {
-                Ok(got) if got == l_shared + l_indiv => {}
-                Ok(_) => {
-                    out.truncate(start);
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated BCF record",
-                    ));
-                }
-                Err(e) => {
-                    out.truncate(start);
-                    return Err(e);
-                }
-            }
-            n += 1;
-        }
-        Ok(n)
     }
 
     /// Returns the BGZF virtual offset of the next byte (HTSlib's `bgzf_tell`), or 0 for
@@ -1086,6 +1128,41 @@ mod tests {
     use crate::variant::io::{OutputType, WriteOptions, Writer};
 
     #[test]
+    fn wide_projection_consumes_the_whole_line_through_eof() -> std::io::Result<()> {
+        let head = b"##fileformat=VCFv4.2\n##contig=<ID=1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let wide = format!("1\t42\t.\tA\tC\t18\tPASS\t{}", "x".repeat(175_000));
+        let odd = format!("1\t44\t.\t{}\tC\t60", "A".repeat(2000));
+        let body = format!("{wide}\r\n1\t43\t.\tG\tT\t9\t.\t.\n{odd}\n{wide}");
+        let mut data = head.to_vec();
+        data.extend_from_slice(body.as_bytes());
+        let mut writer = crate::bgzf::io::Writer::new(Vec::new());
+        writer.write_all(&data)?;
+        let compressed = writer.finish()?;
+        for bytes in [&data, &compressed] {
+            let path = std::env::temp_dir().join(format!("site-rows-{}.vcf", std::process::id()));
+            let mut f = std::fs::File::create_new(&path)?;
+            f.write_all(bytes)?;
+            drop(f);
+            let mut reader = Reader::open(path.to_str().unwrap(), 0).unwrap();
+            let mut h = reader.read_header().unwrap();
+            let mut rec = Record::new();
+            rec.set_max_unpack(Unpack::STR);
+            let mut line = Vec::new();
+            for (pos, len, q) in [(41, 1, 18.0), (42, 1, 9.0), (43, 2000, 60.0), (41, 1, 18.0)] {
+                assert!(reader.read_record(&mut h, &mut line, &mut rec).unwrap());
+                assert_eq!((rec.pos(), rec.rlen(), rec.qual()), (pos, len, Some(q)));
+                if pos == 41 {
+                    assert!(line.len() < 1024);
+                }
+            }
+            assert!(!reader.read_record(&mut h, &mut line, &mut rec).unwrap());
+            drop(reader);
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn eof_watched_reports_a_stream_without_the_eof_marker() {
         let mut w = crate::bgzf::io::Writer::new(Vec::new());
         w.write_all(b"chr1\t1\t2\n").expect("write");
@@ -1162,11 +1239,15 @@ mod tests {
         let read = || -> Result<Vec<i64>, ReadError> {
             let mut reader = Reader::open(&path, 0)?;
             let mut header = reader.read_header()?;
-            let (mut line, mut rec) = (Vec::new(), Record::new());
             let mut positions = Vec::new();
-            while reader.read_record(&mut header, &mut line, &mut rec)? {
+            reader.for_each_record_while(&mut header, Unpack::STR, |_, rec| {
                 positions.push(rec.pos() + 1);
-            }
+                Ok::<_, ReadError>(positions.len() < 2)
+            })?;
+            reader.for_each_record(&mut header, Unpack::STR, |_, rec| {
+                positions.push(rec.pos() + 1);
+                Ok::<_, ReadError>(())
+            })?;
             Ok(positions)
         };
         let positions = read();
@@ -1187,6 +1268,38 @@ mod tests {
             let same = positions_through_pipe(data).map(|got| got == want);
             assert!(matches!(same, Ok(true)), "{output_type:?}: {same:?}");
         }
+    }
+
+    #[test]
+    fn projected_scan_skips_late_columns_and_preserves_the_next_record() -> Result<(), ReadError> {
+        let (rx, mut tx) = io::pipe()?;
+        tx.write_all(
+            b"##fileformat=VCFv4.3\n##contig=<ID=chr1>\n\
+            ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts\n\
+            chr1\t1\t.\tC\tG\t.\tPASS\t.\tGT\t0/1\n\
+            chr1\t2\t.\tA\tT\t.\tPASS\t.\tGT\t1/1\n\
+            chr1\t3\t.\tA\tG\t.\tPASS\t.\tGT\t1/0\n",
+        )?;
+        drop(tx);
+        let mut reader = Reader::open(&format!("/dev/fd/{}", rx.as_raw_fd()), 0)?;
+        let mut header = reader.read_header()?;
+        let err = reader.for_each_record(&mut header, Unpack::STR, |_, rec| {
+            assert_eq!(rec.pos(), 0);
+            assert_eq!(rec.alleles().collect::<Vec<_>>(), [b"C", b"G"]);
+            assert_eq!(rec.sample_count(), 0);
+            Err(ReadError::Io(io::Error::other("stop")))
+        });
+        assert!(matches!(err, Err(ReadError::Io(e)) if e.to_string()=="stop"));
+        let mut seen = Vec::new();
+        reader.for_each_record(&mut header, Unpack::ALL, |h, rec| {
+            let mut words = Vec::new();
+            rec.get_genotypes(h, &mut words).expect("GT");
+            seen.push((rec.pos(), words));
+            Ok::<_, ReadError>(())
+        })?;
+        assert_eq!(seen, [(1, vec![4, 4]), (2, vec![4, 2])]);
+        Ok(())
     }
 
     #[test]

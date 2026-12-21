@@ -9,13 +9,12 @@ use std::{
 
 use anyhow::Context;
 use pasta::bam;
-use pasta::bgzf::io::writer::CompressionLevel;
+use pasta::bgzf::io::{WorkerPool, writer::CompressionLevel};
 use pasta::cram;
 use pasta::sam::{self as sam, alignment::io::Write as _};
 
 use crate::{
     alignment::{Rec, header_repository, reference_repository},
-    bam_sam::{self, Names},
     bgzf_stream::BgzfWriter,
     parallel_sam::ParallelSamWriter,
     runs::write_raw_record,
@@ -65,6 +64,14 @@ impl OutputFormat {
         ]
         .into_iter()
         .find_map(|(name, format)| extension.eq_ignore_ascii_case(name).then_some(format))
+    }
+
+    /// An explicit `-O sam` still respects a `.sam.gz` output extension.
+    pub fn at_path(self, dst: Option<&Path>) -> Self {
+        match self {
+            Self::Sam if dst.and_then(Self::from_path) == Some(Self::SamGz) => Self::SamGz,
+            format => format,
+        }
     }
 
     /// Whether the output is SAM text, compressed or not.
@@ -210,7 +217,17 @@ impl AlignmentWriter {
         options: &WriteOptions,
         header: &sam::Header,
     ) -> anyhow::Result<Self> {
-        let (writer, created) = FormatWriter::create(dst, options, header)?;
+        Self::create_with_bgzf_pool(dst, options, header, None)
+    }
+
+    /// Like [`Self::create`], sharing a compatible pool for BGZF output.
+    pub fn create_with_bgzf_pool(
+        dst: Option<&Path>,
+        options: &WriteOptions,
+        header: &sam::Header,
+        pool: Option<&WorkerPool>,
+    ) -> anyhow::Result<Self> {
+        let (writer, created) = FormatWriter::create(dst, options, header, pool)?;
         Ok(Self { writer, created })
     }
 
@@ -249,8 +266,38 @@ impl AlignmentWriter {
         self.writer.preformatted_kind()
     }
 
+    /// Write a checked, borrowed BAM record without taking ownership of its bytes.
+    pub fn write_bam_ref(
+        &mut self,
+        header: &sam::Header,
+        record: &bam::RecordRef<'_>,
+    ) -> io::Result<()> {
+        self.writer.write_bam(header, record)?;
+        self.keep();
+        Ok(())
+    }
+
+    /// Writes one fully decoded CRAM record on the serial SAM output path.
+    pub fn write_cram_as_sam(
+        &mut self,
+        header: &sam::Header,
+        record: &cram::Record<'_>,
+    ) -> io::Result<()> {
+        let FormatWriter::Sam { writer, line, .. } = &mut self.writer else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected serial SAM output",
+            ));
+        };
+        line.clear();
+        record.append_sam_record(header, line)?;
+        writer.get_mut().write_all(line)?;
+        self.keep();
+        Ok(())
+    }
+
     /// See [`FormatWriter::write_sam_text`].
-    pub fn write_sam_text(&mut self, text: Vec<u8>) -> io::Result<()> {
+    pub fn write_sam_text(&mut self, text: &mut Vec<u8>) -> io::Result<()> {
         self.writer.write_sam_text(text)?;
         self.keep();
         Ok(())
@@ -280,8 +327,6 @@ impl AlignmentWriter {
 enum FormatWriter {
     Sam {
         writer: sam::io::Writer<BufWriter<SamSink>>,
-        /// For formatting BAM records directly; see [`bam_sam`].
-        names: Names,
         line: Vec<u8>,
     },
     /// SAM formatted on worker threads. Records that are not raw BAM are encoded first.
@@ -592,15 +637,9 @@ impl FormatWriter {
         dst: Option<&Path>,
         options: &WriteOptions,
         header: &sam::Header,
+        pool: Option<&WorkerPool>,
     ) -> anyhow::Result<(Self, Option<Box<CreatedFile>>)> {
-        let format = match options.format {
-            OutputFormat::Sam
-                if dst.and_then(OutputFormat::from_path) == Some(OutputFormat::SamGz) =>
-            {
-                OutputFormat::SamGz
-            }
-            format => format,
-        };
+        let format = options.format.at_path(dst);
 
         let dst = dst.map(|path| split_index_path(path).0);
 
@@ -615,6 +654,11 @@ impl FormatWriter {
             _ => (raw_stdout()?, None),
         };
 
+        let bgzf_writer = |sink| match pool.filter(|p| p.worker_count().get() == options.threads) {
+            Some(pool) => BgzfWriter::with_worker_pool(sink, options.level, pool),
+            None => BgzfWriter::new(sink, options.level, options.threads),
+        };
+
         let writer = match format {
             OutputFormat::Sam if options.threads > 0 => Self::ParallelSam {
                 writer: ParallelSamWriter::new(sink, header, options.threads),
@@ -623,9 +667,7 @@ impl FormatWriter {
             OutputFormat::Sam | OutputFormat::SamGz => {
                 // BGZF SAM is formatted on this thread and compressed on the `threads` workers.
                 let sink = match format {
-                    OutputFormat::SamGz => {
-                        SamSink::Bgzf(BgzfWriter::new(sink, options.level, options.threads))
-                    }
+                    OutputFormat::SamGz => SamSink::Bgzf(bgzf_writer(sink)),
                     _ => SamSink::Plain(sink),
                 };
 
@@ -634,15 +676,10 @@ impl FormatWriter {
                         SAM_BUFFER_CAPACITY,
                         sink,
                     )),
-                    names: Names::new(header),
                     line: Vec::new(),
                 }
             }
-            OutputFormat::Bam => Self::Bam(bam::io::Writer::from(BgzfWriter::new(
-                sink,
-                options.level,
-                options.threads,
-            ))),
+            OutputFormat::Bam => Self::Bam(bam::io::Writer::from(bgzf_writer(sink))),
             OutputFormat::Cram => {
                 let (repository, reference) = match &options.reference {
                     Some(path) => (
@@ -727,39 +764,36 @@ impl FormatWriter {
         }
     }
 
+    /// Accepts both records borrowed from a BGZF block and owned records.
+    fn write_bam(&mut self, header: &sam::Header, record: &bam::RecordRef<'_>) -> io::Result<()> {
+        match self {
+            Self::Bam(w) => write_raw_record(w.get_mut(), record.as_ref()),
+            Self::ParallelSam { writer, .. } => writer.push(record.as_ref()),
+            Self::Sam { writer, line } => {
+                line.clear();
+                record.append_sam_record(header, line)?;
+                writer.get_mut().write_all(line)
+            }
+            Self::Cram(..) => self.write(header, &Rec::Dyn(record)),
+        }
+    }
+
     /// Writes a record. BAM records going to BAM output are forwarded without re-encoding, so
     /// `header` must have the same reference sequences as the header the record was read with.
     fn write(&mut self, header: &sam::Header, record: &Rec<'_>) -> io::Result<()> {
         match (self, record) {
-            (Self::Bam(w), Rec::Bam(r)) => write_raw_record(w.get_mut(), r.as_ref()),
-            (Self::ParallelSam { writer, .. }, Rec::Bam(r)) => writer.push(r.as_ref()),
+            (Self::Cram(w, reference), Rec::Bam(r)) => {
+                reference.warn_if_unavailable(header, record.as_dyn())?;
+                w.write_bam_record(header, r)
+            }
+            (w, Rec::Bam(r)) => w.write_bam(header, &r.as_record_ref()),
             (Self::ParallelSam { writer, encoder }, _) => {
                 encoder.get_mut().clear();
                 encoder.write_alignment_record(header, record.as_dyn())?;
                 writer.push(&encoder.get_ref()[size_of::<u32>()..])
             }
-            (
-                Self::Sam {
-                    writer,
-                    names,
-                    line,
-                },
-                Rec::Bam(r),
-            ) => {
-                line.clear();
-
-                if bam_sam::format_record(names, r.as_ref(), line) {
-                    writer.get_mut().write_all(line)
-                } else {
-                    writer.write_alignment_record(header, record.as_dyn())
-                }
-            }
             (Self::Sam { writer, .. }, _) => writer.write_alignment_record(header, record.as_dyn()),
             (Self::Bam(w), _) => w.write_alignment_record(header, record.as_dyn()),
-            (Self::Cram(w, reference), Rec::Bam(r)) => {
-                reference.warn_if_unavailable(header, record.as_dyn())?;
-                w.write_bam_record(header, r)
-            }
             (Self::Cram(w, reference), _) => {
                 reference.warn_if_unavailable(header, record.as_dyn())?;
                 w.write_alignment_record(header, record.as_dyn())
@@ -790,11 +824,12 @@ impl FormatWriter {
         }
     }
 
-    /// Writes SAM record lines formatted elsewhere. Only valid for SAM output.
-    fn write_sam_text(&mut self, text: Vec<u8>) -> io::Result<()> {
+    /// Writes SAM lines formatted elsewhere. Only valid for SAM output.
+    /// The caller can reuse the capacity unless the writer takes ownership.
+    fn write_sam_text(&mut self, text: &mut Vec<u8>) -> io::Result<()> {
         match self {
-            Self::Sam { writer, .. } => writer.get_mut().write_all(&text),
-            Self::ParallelSam { writer, .. } => writer.write_text(text),
+            Self::Sam { writer, .. } => writer.get_mut().write_all(text),
+            Self::ParallelSam { writer, .. } => writer.write_text(std::mem::take(text)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "SAM text written to non-SAM output",
@@ -878,6 +913,15 @@ mod tests {
             split_index_path(Path::new("out.bam")),
             (PathBuf::from("out.bam"), None)
         );
+    }
+
+    #[test]
+    fn sam_respects_a_compressed_extension() {
+        let dst = Some(Path::new("out.sam.gz##idx##out.csi"));
+        assert_eq!(OutputFormat::Sam.at_path(dst), OutputFormat::SamGz);
+        assert_eq!(OutputFormat::Sam.at_path(None), OutputFormat::Sam);
+        assert_eq!(OutputFormat::SamGz.at_path(None), OutputFormat::SamGz);
+        assert_eq!(OutputFormat::Bam.at_path(dst), OutputFormat::Bam);
     }
 
     #[test]

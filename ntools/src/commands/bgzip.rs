@@ -33,7 +33,7 @@ use crate::{
     output,
 };
 
-/// Arguments, parsed as HTSlib's `bgzip` parses them (see [`parse`]).
+// Arguments, parsed as HTSlib's `bgzip` parses them (see [`parse`]).
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Options and files, as for `bgzip`.
@@ -284,11 +284,8 @@ impl Bgzip {
             }
         }
 
-        let workers = if o.threads > 1 {
-            usize::try_from(o.threads).unwrap_or(1)
-        } else {
-            0
-        };
+        let requested = getopt::worker_count(usize::try_from(o.threads).unwrap_or(0));
+        let workers = if requested > 1 { requested } else { 0 };
 
         Ok(Self {
             o,

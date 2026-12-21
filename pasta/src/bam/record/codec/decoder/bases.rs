@@ -1,8 +1,7 @@
 //! Decoding 4-bit BAM bases to their characters, 32 bases at a time with SSSE3 (x86-64, when
 //! the CPU has it) or NEON (aarch64), and a byte at a time through a table for the rest.
 
-/// SAM's bases by their 4-bit BAM codes (HTSlib's `seq_nt16_str`).
-const BASES: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
+use crate::bam::record::codec::bases::BASES;
 
 /// The two characters of each byte of two 4-bit bases, the first from the high nibble.
 static PAIRS: [[u8; 2]; 256] = {

@@ -1,6 +1,7 @@
 //! BAM reader.
 
 mod builder;
+mod fold;
 pub mod header;
 pub(crate) mod num;
 pub(crate) mod query;
@@ -11,7 +12,7 @@ mod records;
 
 use std::{
     ffi::CStr,
-    io::{self, Read},
+    io::{self, BufRead, Read},
 };
 
 use crate::bgzf;
@@ -27,7 +28,7 @@ pub use self::{
     records::Records,
 };
 use self::{record::read_record, record_buf::read_record_buf};
-use crate::bam::Record;
+use crate::bam::{Record, RecordRef};
 
 /// A BAM reader.
 ///
@@ -58,7 +59,7 @@ use crate::bam::Record;
 ///
 /// [`Reader::new`] wraps the input stream with a default BGZF decoder. This can be swapped for a
 /// custom decoder, e.g., [`flate2::read::MultiGzDecoder`],
-/// [`pasta::bgzf::io::MultithreadedReader`], etc., using [`Reader::from`].
+/// [`crate::bgzf::io::MultithreadedReader`], etc., using [`Reader::from`].
 ///
 /// [`flate2::read::MultiGzDecoder`]: https://docs.rs/flate2/latest/flate2/read/struct.MultiGzDecoder.html
 ///
@@ -86,6 +87,7 @@ use crate::bam::Record;
 pub struct Reader<R> {
     inner: R,
     buf: Vec<u8>,
+    fold_read_ahead: Option<usize>,
 }
 
 impl<R> Reader<R> {
@@ -323,6 +325,106 @@ where
     }
 }
 
+impl<R: BufRead> Reader<R> {
+    /// Visits the fixed fields of each remaining record in file order.
+    ///
+    /// Start at a record boundary, for example after [`Self::read_header`].
+    /// Only 32 bytes are needed even for a long read spanning many BGZF blocks.
+    /// The reader consumes the entire record and checks its fixed fields before
+    /// calling `f`. It does not parse the read name, CIGAR, bases, scores or tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error. After a callback error,
+    /// reading can resume at the next record.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{fs::File, io};
+    /// use pasta::bam;
+    /// let mut reader = bam::io::Reader::new(File::open("reads.bam")?);
+    /// reader.read_header()?;
+    /// let mut bases = 0u64;
+    /// reader.for_each_core(|core| {
+    ///     if !core.flags().is_unmapped() {
+    ///         bases += core.sequence_len() as u64;
+    ///     }
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    pub fn for_each_core<F, E>(&mut self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(crate::bam::RecordCore<'_>) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.for_each_core_while(|c| f(c).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_core`], stopping after the first `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error. The next record remains
+    /// available after a callback error or an early stop.
+    pub fn for_each_core_while<F, E>(&mut self, f: F) -> Result<(), E>
+    where
+        F: FnMut(crate::bam::RecordCore<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        record::for_each_core_while(&mut self.inner, f)
+    }
+
+    /// Visits the remaining BAM records in file order, borrowing from the input buffer.
+    ///
+    /// Start at a record boundary, e.g., after [`Self::read_header`]. Records that
+    /// cross buffers share one reusable scratch buffer. The same fixed fields and
+    /// lengths are checked as for [`Self::read_record`]. Accessing fields such as
+    /// flags or mapping quality does not decode the sequence, CIGAR, or tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error. After a callback error, the reader
+    /// is at the following record.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{fs::File, io};
+    /// use pasta::bam;
+    /// let mut reader = bam::io::Reader::new(File::open("sample.bam")?);
+    /// reader.read_header()?;
+    /// let mut mapped = 0u64;
+    /// reader.for_each_record(|record| {
+    ///     mapped += u64::from(!record.flags().is_unmapped());
+    ///     Ok::<_, io::Error>(())
+    /// })?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn for_each_record<F, E>(&mut self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&RecordRef<'_>) -> Result<(), E>,
+        E: From<io::Error>,
+    {
+        self.for_each_record_while(|record| f(record).map(|()| true))
+    }
+
+    /// Like [`Self::for_each_record`], stopping after the first record for which
+    /// `f` returns `Ok(false)`. The next read starts at the following record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first read or callback error.
+    pub fn for_each_record_while<F, E>(&mut self, f: F) -> Result<(), E>
+    where
+        F: FnMut(&RecordRef<'_>) -> Result<bool, E>,
+        E: From<io::Error>,
+    {
+        record::for_each_record_while(&mut self.inner, f)
+    }
+}
+
 impl<R> Reader<bgzf::io::Reader<R>>
 where
     R: Read,
@@ -455,6 +557,7 @@ impl<R> From<R> for Reader<R> {
         Self {
             inner,
             buf: Vec::new(),
+            fold_read_ahead: None,
         }
     }
 }

@@ -135,7 +135,9 @@ where
         let tags = self.get_ref().required_tags().clone();
         let compression_header = self.container.compression_header()?;
 
-        let mut records = Vec::with_capacity(self.container.header().record_count());
+        // Reserve as each decoded slice arrives. The container's declared
+        // count is untrusted until the final slice has been visited.
+        let mut records = Vec::new();
 
         for result in self.container.slices() {
             let slice = result?;

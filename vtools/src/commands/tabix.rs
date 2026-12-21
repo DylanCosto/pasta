@@ -59,19 +59,19 @@ pub struct Args {
     #[arg(short = 'a')]
     all: bool,
 
-    /// Preset: gff, bed, sam, or vcf [gff].
+    #[arg(help = "Preset: gff, bed, sam, or vcf [gff]")]
     #[arg(short = 'p', value_name = "STR", allow_hyphen_values = true)]
     preset: Option<String>,
 
-    /// Column of sequence names [1].
+    #[arg(help = "Column of sequence names [1]")]
     #[arg(short = 's', value_name = "INT", allow_hyphen_values = true)]
     seq_col: Option<String>,
 
-    /// Column of region starts [4].
+    #[arg(help = "Column of region starts [4]")]
     #[arg(short = 'b', value_name = "INT", allow_hyphen_values = true)]
     begin_col: Option<String>,
 
-    /// Column of region ends [5].
+    #[arg(help = "Column of region ends [5]")]
     #[arg(short = 'e', value_name = "INT", allow_hyphen_values = true)]
     end_col: Option<String>,
 
@@ -83,7 +83,7 @@ pub struct Args {
     #[arg(short = 'c', value_name = "CHAR", allow_hyphen_values = true)]
     meta_char: Option<String>,
 
-    /// Minimal interval size 1<<INT; 0 for a TBI index [0].
+    #[arg(help = "Minimal interval size 1<<INT; 0 for a TBI index [0]")]
     #[arg(short = 'm', value_name = "INT", allow_hyphen_values = true)]
     min_shift: Option<String>,
 }

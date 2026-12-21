@@ -122,6 +122,23 @@ impl Inputs {
         }
     }
 
+    /// A single input for parallel batches before the first call to `next_record_boxed`.
+    pub(super) fn batch_input(&mut self) -> Option<&mut SyncedReader> {
+        let [lane] = self.lanes.as_mut_slice() else {
+            return None;
+        };
+        // For very wide VCF rows, let the streaming reader discard
+        // the tail after QUAL instead of copying thousands of samples
+        // into worker buffers. BGZF decompression is still parallel.
+        if lane.vcf
+            && self.max_unpack == Unpack::STR
+            && lane.reader.header().samples().len() >= 2048
+        {
+            return None;
+        }
+        lane.reader.is_plain_stream().then_some(&mut lane.reader)
+    }
+
     /// Returns the first input's header.
     pub fn header(&self) -> &Header {
         self.lanes[0].reader.header()
@@ -158,7 +175,6 @@ impl Inputs {
     /// Returns an error for unparsable or unreadable records of any input.
     pub fn next_record_boxed(&mut self, rec: &mut Box<Record>) -> Result<bool, SyncedError> {
         if self.lanes.len() == 1 {
-            rec.set_max_unpack(self.max_unpack);
             return self.lanes[0].reader.next_record_boxed(rec);
         }
         self.next_record(rec)
@@ -172,10 +188,6 @@ impl Inputs {
     /// Returns an error for unparsable or unreadable records of any input.
     pub fn next_record(&mut self, rec: &mut Record) -> Result<bool, SyncedError> {
         if self.lanes.len() == 1 {
-            // The reader keeps the record given in exchange, which must parse no more of
-            // the next line than its own records do (an INFO/END outside `max_unpack` does
-            // not extend the record into a region).
-            rec.set_max_unpack(self.max_unpack);
             return self.lanes[0].reader.next_record(rec);
         }
         loop {
@@ -252,7 +264,6 @@ impl Inputs {
         }
         while !self.lanes[i].done {
             let mut rec = self.spare.pop().unwrap_or_default();
-            rec.set_max_unpack(self.max_unpack);
             if !self.lanes[i].reader.next_record(&mut rec)? {
                 self.spare.push(rec);
                 self.lanes[i].done = true;

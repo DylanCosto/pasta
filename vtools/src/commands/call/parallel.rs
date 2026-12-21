@@ -241,7 +241,6 @@ fn drive(
     done_rx: &Receiver<Reply>,
     threads: usize,
 ) -> anyhow::Result<()> {
-    let mut carry: Vec<u8> = Vec::new();
     let mut pending: BTreeMap<u64, Done> = BTreeMap::new();
     let mut carried = CarriedI16::default();
     let (mut next_seq, mut next_write, mut in_flight) = (0u64, 0u64, 0usize);
@@ -253,7 +252,7 @@ fn drive(
             let mut read_failed = false;
             let input = match format {
                 InputFormat::Vcf => {
-                    match read_vcf_batch(reader, &mut carry, &mut buf) {
+                    match reader.reader_mut().read_vcf_batch(&mut buf, BATCH_BYTES) {
                         Ok(more) => eof = !more,
                         Err(_) => {
                             eof = true;
@@ -894,44 +893,6 @@ fn emit(ctx: &Ctx<'_>, rec: &mut Record, data: &mut Vec<u8>) -> anyhow::Result<R
         pos: rec.pos(),
         rlen: rec.rlen(),
     })
-}
-
-/// Reads about [`BATCH_BYTES`] of whole lines into `out`; returns `false` at the end of input.
-///
-/// # Errors
-///
-/// Returns a read error, with `out` holding the whole lines read before it (the serial
-/// reader cannot read the line the error cuts).
-fn read_vcf_batch(
-    reader: &mut SyncedReader,
-    carry: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) -> io::Result<bool> {
-    out.append(carry);
-    let r = reader.reader_mut();
-    loop {
-        let buf = match r.fill_buf() {
-            Ok(buf) => buf,
-            Err(e) => {
-                let whole = memchr::memrchr(b'\n', out).map_or(0, |i| i + 1);
-                out.truncate(whole);
-                return Err(e);
-            }
-        };
-        if buf.is_empty() {
-            return Ok(false);
-        }
-        let n = buf.len();
-        out.extend_from_slice(buf);
-        r.consume(n);
-        if out.len() >= BATCH_BYTES
-            && let Some(last) = memchr::memrchr(b'\n', out)
-        {
-            carry.extend_from_slice(&out[last + 1..]);
-            out.truncate(last + 1);
-            return Ok(true);
-        }
-    }
 }
 
 #[cfg(test)]

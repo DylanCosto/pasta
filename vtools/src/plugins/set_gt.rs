@@ -91,7 +91,7 @@ struct Args {
     /// Genotypes to set.
     #[arg(short = 'n', long = "new-gt", allow_hyphen_values = true)]
     new_gt: Vec<String>,
-    /// Random seed to use with -t r [0].
+    #[arg(help = "Random seed to use with -t r [0]")]
     #[arg(short = 's', long = "seed", allow_hyphen_values = true)]
     seed: Vec<String>,
     /// Genotypes to change.

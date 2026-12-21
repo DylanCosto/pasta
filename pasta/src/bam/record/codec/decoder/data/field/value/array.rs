@@ -40,87 +40,58 @@ impl fmt::Display for DecodeError {
     }
 }
 
-pub(super) fn get_array(src: &mut &[u8]) -> Result<Value, DecodeError> {
+pub(super) fn get_array(
+    src: &mut &[u8],
+    previous: Option<&mut Value>,
+) -> Result<Value, DecodeError> {
     let subtype = read_subtype(src).map_err(DecodeError::InvalidSubtype)?;
 
     let len =
         read_u32_le(src).and_then(|n| usize::try_from(n).map_err(DecodeError::InvalidLength))?;
 
+    macro_rules! read {
+        ($kind:ident, $ty:ty) => {{
+            let dst = match previous {
+                Some(Value::Array(Array::$kind(buf))) => Some(buf),
+                _ => None,
+            };
+            Array::$kind(values(src, len, dst, <$ty>::from_le_bytes)?)
+        }};
+    }
     let array = match subtype {
-        Subtype::Int8 => Array::Int8((0..len).map(|_| read_i8(src)).collect::<Result<_, _>>()?),
-        Subtype::UInt8 => Array::UInt8((0..len).map(|_| read_u8(src)).collect::<Result<_, _>>()?),
-        Subtype::Int16 => Array::Int16(
-            (0..len)
-                .map(|_| read_i16_le(src))
-                .collect::<Result<_, _>>()?,
-        ),
-
-        Subtype::UInt16 => Array::UInt16(
-            (0..len)
-                .map(|_| read_u16_le(src))
-                .collect::<Result<_, _>>()?,
-        ),
-
-        Subtype::Int32 => Array::Int32(
-            (0..len)
-                .map(|_| read_i32_le(src))
-                .collect::<Result<_, _>>()?,
-        ),
-
-        Subtype::UInt32 => Array::UInt32(
-            (0..len)
-                .map(|_| read_u32_le(src))
-                .collect::<Result<_, _>>()?,
-        ),
-
-        Subtype::Float => Array::Float(
-            (0..len)
-                .map(|_| read_f32_le(src))
-                .collect::<Result<_, _>>()?,
-        ),
+        Subtype::Int8 => read!(Int8, i8),
+        Subtype::UInt8 => read!(UInt8, u8),
+        Subtype::Int16 => read!(Int16, i16),
+        Subtype::UInt16 => read!(UInt16, u16),
+        Subtype::Int32 => read!(Int32, i32),
+        Subtype::UInt32 => read!(UInt32, u32),
+        Subtype::Float => read!(Float, f32),
     };
-
     Ok(Value::Array(array))
 }
 
-fn read_i8(src: &mut &[u8]) -> Result<i8, DecodeError> {
-    let (n, rest) = src.split_first().ok_or(DecodeError::UnexpectedEof)?;
-    *src = rest;
-    Ok(*n as i8)
-}
-
-fn read_u8(src: &mut &[u8]) -> Result<u8, DecodeError> {
-    let (n, rest) = src.split_first().ok_or(DecodeError::UnexpectedEof)?;
-    *src = rest;
-    Ok(*n)
-}
-
-fn read_i16_le(src: &mut &[u8]) -> Result<i16, DecodeError> {
-    let (buf, rest) = src.split_first_chunk().ok_or(DecodeError::UnexpectedEof)?;
-    *src = rest;
-    Ok(i16::from_le_bytes(*buf))
-}
-
-fn read_u16_le(src: &mut &[u8]) -> Result<u16, DecodeError> {
-    let (buf, rest) = src.split_first_chunk().ok_or(DecodeError::UnexpectedEof)?;
-    *src = rest;
-    Ok(u16::from_le_bytes(*buf))
-}
-
-fn read_i32_le(src: &mut &[u8]) -> Result<i32, DecodeError> {
-    let (buf, rest) = src.split_first_chunk().ok_or(DecodeError::UnexpectedEof)?;
-    *src = rest;
-    Ok(i32::from_le_bytes(*buf))
+// Check the entire array before allocating. On truncation consume all
+// complete elements, leaving the partial element as the scalar reader did.
+fn values<T, const N: usize>(
+    src: &mut &[u8],
+    len: usize,
+    dst: Option<&mut Vec<T>>,
+    decode: impl FnMut([u8; N]) -> T,
+) -> Result<Vec<T>, DecodeError> {
+    let (items, tail) = src.as_chunks::<N>();
+    let Some(values) = items.get(..len) else {
+        *src = tail;
+        return Err(DecodeError::UnexpectedEof);
+    };
+    *src = &src[len * N..];
+    let mut dst = dst.map(std::mem::take).unwrap_or_default();
+    dst.clear();
+    dst.extend(values.iter().copied().map(decode));
+    Ok(dst)
 }
 
 fn read_u32_le(src: &mut &[u8]) -> Result<u32, DecodeError> {
     let (buf, rest) = src.split_first_chunk().ok_or(DecodeError::UnexpectedEof)?;
     *src = rest;
     Ok(u32::from_le_bytes(*buf))
-}
-
-fn read_f32_le(src: &mut &[u8]) -> Result<f32, DecodeError> {
-    let (buf, rest) = src.split_first_chunk().ok_or(DecodeError::UnexpectedEof)?;
-    *src = rest;
-    Ok(f32::from_le_bytes(*buf))
 }

@@ -166,32 +166,33 @@ impl Filter {
         })
     }
 
+    /// Whether the decision depends only on FLAG and MAPQ (or neither).
+    pub fn fixed_fields_only(&self) -> bool {
+        (Fields::FLAGS | Fields::MAPPING_QUALITY).contains(self.required_fields().0)
+    }
+
+    /// Whether the flags alone pass all four flag tests.
+    #[inline]
+    pub fn matches_flags(&self, flags: Flags) -> bool {
+        flags.contains(self.require)
+            && !flags.intersects(self.exclude)
+            && self.exclude_all.is_none_or(|all| !flags.contains(all))
+            && self.require_any.is_none_or(|any| flags.intersects(any))
+    }
+
+    #[inline]
+    pub fn matches_mapq(&self, mapq: Option<u8>) -> bool {
+        mapq.unwrap_or(MISSING_MAPPING_QUALITY) >= self.min_mapping_quality
+    }
+
     /// Returns whether a record passes every filter but the expression.
     pub fn matches_fields(&self, record: &Rec<'_>, header: &sam::Header) -> io::Result<bool> {
-        let flags = record.flags()?;
-
-        if !flags.contains(self.require) || flags.intersects(self.exclude) {
+        if !self.matches_flags(record.flags()?) {
             return Ok(false);
         }
 
-        if let Some(all) = self.exclude_all
-            && flags.contains(all)
-        {
+        if self.min_mapping_quality > 0 && !self.matches_mapq(record.mapping_quality()?) {
             return Ok(false);
-        }
-
-        if let Some(any) = self.require_any
-            && !flags.intersects(any)
-        {
-            return Ok(false);
-        }
-
-        if self.min_mapping_quality > 0 {
-            let mapq = record.mapping_quality()?.unwrap_or(MISSING_MAPPING_QUALITY);
-
-            if mapq < self.min_mapping_quality {
-                return Ok(false);
-            }
         }
 
         if self.min_query_length > 0 && query_length(record)? < self.min_query_length {
@@ -274,8 +275,8 @@ fn with_raw<T>(
     header: &sam::Header,
     f: impl FnOnce(&[u8]) -> io::Result<T>,
 ) -> io::Result<T> {
-    if let Rec::Bam(record) = record {
-        return f(record.as_ref());
+    if let Some(raw) = record.bam_bytes() {
+        return f(raw);
     }
 
     ENCODER.with_borrow_mut(|encoder| f(record.encode_raw(header, encoder)?))
@@ -288,9 +289,9 @@ fn query_length(record: &Rec<'_>) -> io::Result<i64> {
 
     const HARD_CLIP: u32 = 5;
 
-    if let Rec::Bam(record) = record {
+    if let Some(raw) = record.bam_bytes() {
         let mut ops = Vec::new();
-        bam_raw::Record::new(record.as_ref())?.read_cigar(&mut ops)?;
+        bam_raw::Record::new(raw)?.read_cigar(&mut ops)?;
 
         return Ok(ops
             .iter()

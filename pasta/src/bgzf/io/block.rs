@@ -1,4 +1,7 @@
 mod data;
+mod history;
+
+pub(crate) use self::history::History;
 
 use self::data::Data;
 use crate::bgzf::{VirtualPosition, virtual_position};
@@ -20,6 +23,19 @@ pub struct Block {
 impl Block {
     pub fn set_position(&mut self, position: u64) {
         self.pos = position;
+    }
+
+    /// Reposition within the current, successfully decoded block. The caller
+    /// ensures the underlying stream is still positioned after this block.
+    pub(super) fn seek_within(&mut self, pos: VirtualPosition) -> bool {
+        let (compressed, uncompressed) = pos.into();
+        let offset = usize::from(uncompressed);
+        if self.pos == compressed && self.data.len() != 0 && offset <= self.data.len() {
+            self.data.set_position(offset);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn size(&self) -> u64 {

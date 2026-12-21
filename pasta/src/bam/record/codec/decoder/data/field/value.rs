@@ -3,7 +3,6 @@ mod array;
 use std::{error, fmt, string};
 
 use crate::sam::alignment::{record::data::field::Type, record_buf::data::field::Value};
-use bstr::BString;
 use memchr::memchr;
 
 use self::array::get_array;
@@ -42,6 +41,23 @@ impl fmt::Display for DecodeError {
     }
 }
 
+#[inline]
+pub(super) fn read_into(src: &mut &[u8], ty: Type, dst: &mut Value) -> Result<(), DecodeError> {
+    match (ty, dst) {
+        (Type::String, Value::String(s)) | (Type::Hex, Value::Hex(s)) => {
+            let bytes = read_string(src)?;
+            s.clear();
+            s.extend_from_slice(bytes);
+        }
+        (Type::Array, dst) => {
+            *dst = get_array(src, Some(dst)).map_err(DecodeError::InvalidArray)?
+        }
+        (_, dst) => *dst = read_value(src, ty)?,
+    }
+    Ok(())
+}
+
+#[inline]
 pub fn read_value(src: &mut &[u8], ty: Type) -> Result<Value, DecodeError> {
     match ty {
         Type::Character => read_u8(src).map(Value::Character),
@@ -53,9 +69,9 @@ pub fn read_value(src: &mut &[u8], ty: Type) -> Result<Value, DecodeError> {
         Type::UInt32 => read_u32_le(src).map(Value::UInt32),
         Type::Float => read_f32_le(src).map(Value::Float),
         Type::Double => read_f64_le(src).map(Value::Double),
-        Type::String => read_string(src).map(Value::String),
-        Type::Hex => read_string(src).map(Value::Hex),
-        Type::Array => get_array(src).map_err(DecodeError::InvalidArray),
+        Type::String => read_string(src).map(|s| Value::String(s.into())),
+        Type::Hex => read_string(src).map(|s| Value::Hex(s.into())),
+        Type::Array => get_array(src, None).map_err(DecodeError::InvalidArray),
     }
 }
 
@@ -89,13 +105,13 @@ fn read_f64_le(src: &mut &[u8]) -> Result<f64, DecodeError> {
     Ok(f64::from_le_bytes(*buf))
 }
 
-fn read_string(src: &mut &[u8]) -> Result<BString, DecodeError> {
+fn read_string<'a>(src: &mut &'a [u8]) -> Result<&'a [u8], DecodeError> {
     const NUL: u8 = 0x00;
 
     let i = memchr(NUL, src).ok_or(DecodeError::StringNotNulTerminated)?;
     let (buf, rest) = src.split_at(i);
     *src = &rest[1..];
-    Ok(buf.into())
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -103,6 +119,22 @@ mod tests {
     use crate::sam::alignment::record_buf::data::field::value::Array;
 
     use super::*;
+
+    #[test]
+    fn arrays_consume_complete_elements_and_preserve_the_remainder() {
+        let mut src = &b"s\x02\0\0\0\x34\x12\xfe\xfftail"[..];
+        let got = read_value(&mut src, Type::Array).unwrap();
+        assert_eq!(got, Value::Array(Array::Int16(vec![0x1234, -2])));
+        assert_eq!(src, b"tail");
+
+        // Even a bogus count should only use the available complete items.
+        let mut src = &b"I\xff\xff\xff\xff\x01\x02\x03\x04\x05\x06"[..];
+        assert!(matches!(
+            read_value(&mut src, Type::Array),
+            Err(DecodeError::InvalidArray(array::DecodeError::UnexpectedEof))
+        ));
+        assert_eq!(src, b"\x05\x06");
+    }
 
     #[test]
     fn test_read_value() -> Result<(), Box<dyn std::error::Error>> {

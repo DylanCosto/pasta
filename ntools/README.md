@@ -84,6 +84,37 @@ samtools mostly uses its threads for, ntools also formats SAM text, decodes CRAM
 (region queries a slice per task, so even one region uses every thread), encodes them, sorts,
 and fixes mates in parallel.
 
+An `-@` request greater than both 1024 and the available CPU count falls
+back to one worker before any command sizes its queues. Negative counts
+continue to mean zero additional workers.
+
+When reading BAM or BGZF-compressed SAM, `view` shares the active BGZF
+worker pool with BAM and compressed SAM outputs. This includes
+the output for rejected records (`-U`). Each stream has its own I/O thread,
+so the process can use more than `N` threads.
+
+For a whole BAM file or standard input converted to plain SAM with
+`-@ 4` or higher, `view` gives half the workers to decompression and the
+rest to filtering and formatting. Idle formatters can also decompress
+blocks. Results and `--save-counts` totals are merged in input order.
+Region and BED queries, record edits and a separate rejected output keep
+their usual paths.
+
+For SAM input, `view -c` with only FLAG and MAPQ filters normalizes
+placement fields, then skips copying the sequence, scores and optional
+fields. A count can therefore succeed even if an omitted tag is invalid.
+Use a conversion when those fields also need to be parsed.
+
+On eligible whole-file SAM or CRAM to BAM conversions, `view` can divide
+the workers between record encoding and BGZF compression. With CRAM
+input, `-@ 4` or higher and compressed output, a quarter of the workers
+decode containers, rounded up with a minimum of two.
+With SAM input, the split depends on the compression level and number
+of workers. With BGZF-compressed SAM input, decompression and compression
+share the workers remaining after this split. A worker waiting for more
+records can also process a BGZF block.
+The output remains in input order.
+
 A typical duplicate-marking pipeline is unchanged apart from the program name:
 
 ```sh

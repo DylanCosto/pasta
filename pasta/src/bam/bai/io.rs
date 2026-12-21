@@ -1,6 +1,6 @@
 //! BAI I/O.
 
-mod reader;
+pub(super) mod reader;
 mod writer;
 
 pub use self::{reader::Reader, writer::Writer};

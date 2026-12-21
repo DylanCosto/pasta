@@ -33,6 +33,15 @@ pub use self::{
     sequence_ref::SequenceRef,
 };
 
+/// QNAME characters, including the missing-name marker. The caller
+/// checks the encoded length and whether `*` is allowed in context.
+#[inline]
+pub(crate) fn valid_name_bytes(name: &[u8]) -> bool {
+    // Accumulate all comparisons so longer names vectorize.
+    name.iter()
+        .fold(true, |ok, &c| ok & c.is_ascii_graphic() & (c != b'@'))
+}
+
 /// An alignment record.
 pub trait Record {
     /// Returns the name.
@@ -227,6 +236,20 @@ fn get_reference_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_name_characters_are_checked_through_the_last_byte() {
+        for len in [1, 15, 16, 31, 32, 33, 127, 254] {
+            let mut name = vec![b'a'; len];
+            for i in 0..len {
+                for c in [0, b' ', b'!', b'@', b'~', 127, 255] {
+                    name[i] = c;
+                    assert_eq!(valid_name_bytes(&name), c.is_ascii_graphic() && c != b'@');
+                }
+                name[i] = b'a';
+            }
+        }
+    }
 
     #[test]
     fn test_alignment_end() -> Result<(), Box<dyn std::error::Error>> {

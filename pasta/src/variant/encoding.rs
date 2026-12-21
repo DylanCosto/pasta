@@ -193,15 +193,13 @@ pub fn enc_inttype(x: i64) -> BcfType {
 /// Appends a single typed integer (HTSlib's `bcf_enc_int1`).
 #[inline]
 pub fn enc_int1(s: &mut Vec<u8>, x: i32) {
-    if x == INT32_VECTOR_END {
-        s.push((1 << 4) | BcfType::Int8 as u8);
-        s.push(INT8_VECTOR_END as u8);
+    const ONE_INT8: u8 = (1 << 4) | BcfType::Int8 as u8;
+    if (MIN_INT8..=MAX_INT8).contains(&x) {
+        s.extend_from_slice(&[ONE_INT8, x as u8]);
+    } else if x == INT32_VECTOR_END {
+        s.extend_from_slice(&[ONE_INT8, INT8_VECTOR_END as u8]);
     } else if x == INT32_MISSING {
-        s.push((1 << 4) | BcfType::Int8 as u8);
-        s.push(INT8_MISSING as u8);
-    } else if (MIN_INT8..=MAX_INT8).contains(&x) {
-        s.push((1 << 4) | BcfType::Int8 as u8);
-        s.push(x as u8);
+        s.extend_from_slice(&[ONE_INT8, INT8_MISSING as u8]);
     } else if (MIN_INT16..=MAX_INT16).contains(&x) {
         s.push((1 << 4) | BcfType::Int16 as u8);
         s.extend_from_slice(&(x as i16).to_le_bytes());
@@ -280,8 +278,12 @@ pub fn push_floats(s: &mut Vec<u8>, a: &[f32]) {
 /// Appends a typed character vector (HTSlib's `bcf_enc_vchar`).
 #[inline]
 pub fn enc_vchar(s: &mut Vec<u8>, a: &[u8]) {
-    enc_size(s, a.len(), BcfType::Char as u8);
-    s.extend_from_slice(a);
+    if let [c] = *a {
+        s.extend_from_slice(&[0x10 | BcfType::Char as u8, c]);
+    } else {
+        enc_size(s, a.len(), BcfType::Char as u8);
+        s.extend_from_slice(a);
+    }
 }
 
 /// Decodes one integer of raw type `ty` at `p[0..]` (HTSlib's `bcf_dec_int1`), returning the
@@ -372,6 +374,27 @@ mod tests {
             enc_size(&mut s, n, BcfType::Char as u8);
             let (got, ty, used) = dec_size(&s);
             assert_eq!((got as usize, ty, used), (n, 7, s.len()), "size {n}");
+        }
+    }
+
+    #[test]
+    fn single_int_keeps_sentinels_and_width_boundaries() {
+        let mut packed = Vec::new();
+        for (x, ty, value) in [
+            (INT32_MISSING, 1, i32::from(INT8_MISSING)),
+            (INT32_VECTOR_END, 1, i32::from(INT8_VECTOR_END)),
+            (MIN_INT8, 1, MIN_INT8),
+            (MAX_INT8, 1, MAX_INT8),
+            (MIN_INT8 - 1, 2, MIN_INT8 - 1),
+            (MAX_INT8 + 1, 2, MAX_INT8 + 1),
+            (MIN_INT16 - 1, 3, MIN_INT16 - 1),
+            (MAX_INT16 + 1, 3, MAX_INT16 + 1),
+        ] {
+            let start = packed.len();
+            enc_int1(&mut packed, x);
+            let field = &packed[start..];
+            assert_eq!(field[0], 0x10 | ty);
+            assert_eq!(dec_typed_int1_safe(field), Some((value, field.len())));
         }
     }
 

@@ -14,16 +14,23 @@ use std::{
 
 use crossbeam_channel::Receiver;
 
-use super::{Container, Fields, MdNm, Reader, Tags, query::parallel::IN_FLIGHT_PER_WORKER};
+use super::{Container, Fields, MdNm, Reader, Tags, container::RecordCount};
 use crate::bgzf::io::worker;
 use crate::cram;
 use crate::fasta;
 use crate::sam::{self as sam, alignment::RecordBuf};
+use crate::util::ordered::IN_FLIGHT_PER_WORKER;
 use crate::util::threads;
 
 /// A slice's records or why they could not be read or decoded, or the panic of the job that
 /// decoded them.
-type Decoded = thread::Result<io::Result<Vec<RecordBuf>>>;
+type Decoded = thread::Result<io::Result<DecodedSlice>>;
+
+struct DecodedSlice {
+    records: Vec<RecordBuf>,
+    container_records: usize,
+    last: bool,
+}
 
 /// What decoding a slice takes besides the slice, shared by the jobs.
 struct Decoder {
@@ -54,6 +61,8 @@ pub struct MultithreadedRecords<'r, R> {
     in_flight: VecDeque<Receiver<Decoded>>,
     /// The container whose slices are being sent, and the index of the next one to send.
     container: Option<(Arc<Container>, usize)>,
+    /// Check totals in delivery order, independently of the producer's read-ahead.
+    count: RecordCount,
     records: vec::IntoIter<RecordBuf>,
     /// Whether no more containers are read: the stream ended, or reading or decoding failed.
     is_done: bool,
@@ -85,6 +94,7 @@ where
             max_in_flight,
             in_flight: VecDeque::with_capacity(max_in_flight),
             container: None,
+            count: RecordCount::default(),
             records: Vec::new().into_iter(),
             is_done: false,
         }
@@ -158,7 +168,14 @@ where
                 Err(_) => Err(io::Error::other("CRAM decoding job ended without a result")),
             };
 
-            match result {
+            match result.and_then(|slice| {
+                self.count
+                    .add(slice.records.len(), slice.container_records)?;
+                if slice.last {
+                    self.count.finish(slice.container_records)?;
+                }
+                Ok(slice.records)
+            }) {
                 Ok(records) => self.records = records.into_iter(),
                 Err(e) => {
                     self.stop();
@@ -235,7 +252,7 @@ impl Drop for Workers {
 
 impl Decoder {
     /// Decodes the `i`th slice of `container` as the reader would.
-    fn decode(&self, container: &Container, i: usize) -> io::Result<Vec<RecordBuf>> {
+    fn decode(&self, container: &Container, i: usize) -> io::Result<DecodedSlice> {
         let compression_header = container.compression_header()?;
         let slice = container.slice(i)?;
         let (core_data_src, external_data_srcs) =
@@ -261,7 +278,11 @@ impl Decoder {
             worker::panic_if_marked(record.name().unwrap_or_default());
         }
 
-        Ok(records)
+        Ok(DecodedSlice {
+            records,
+            container_records: container.header().record_count(),
+            last: i + 1 == container.slice_count(),
+        })
     }
 }
 

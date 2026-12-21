@@ -8,7 +8,7 @@ pub use self::{builder::Builder, compression_level::CompressionLevel};
 
 use std::io::{self, Write};
 
-pub(crate) use self::frame::write_frame;
+pub(crate) use self::frame::encode_frame;
 use crate::bgzf::{BGZF_HEADER_SIZE, BGZF_MAX_ISIZE, VirtualPosition, gz};
 
 // The max DEFLATE overhead for 65536 bytes of data at compression level 0.
@@ -151,14 +151,13 @@ where
     }
 
     fn flush_block(&mut self) -> io::Result<()> {
-        use crate::bgzf::deflate;
-
-        let compressed_data = &mut self.compression_buf;
-        let crc32 = deflate::encode(&self.staging_buf, self.compression_level, compressed_data)?;
-
+        let block_size = encode_frame(
+            &self.staging_buf,
+            self.compression_level,
+            &mut self.compression_buf,
+        )?;
         let inner = self.inner.as_mut().unwrap();
-        let uncompressed_size = self.staging_buf.len();
-        let block_size = write_frame(inner, compressed_data, crc32, uncompressed_size)?;
+        inner.write_all(&self.compression_buf[..block_size])?;
 
         self.position += block_size as u64;
 

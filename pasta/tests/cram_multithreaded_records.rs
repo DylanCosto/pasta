@@ -84,6 +84,9 @@ fn test_samtools_records_match_single_threaded() -> Result<(), Box<dyn Error>> {
         for workers in WORKER_COUNTS {
             let actual = read(&src, &repository, Some(workers))?;
             assert_eq!(actual, expected, "{name} {workers} workers");
+            let (actual, error) = folded(&src, &repository, workers)?;
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(actual, expected, "{name} {workers} fold workers");
         }
     }
 
@@ -100,6 +103,153 @@ fn test_samtools_records_match_single_threaded() -> Result<(), Box<dyn Error>> {
 
     assert_eq!(most_slices, 4);
 
+    let mut reader = cram_reader(&src, &repository);
+    let header = reader.read_header()?;
+    let mut slices = Vec::new();
+    reader.for_each_slice(&header, |records| {
+        slices.push(records.len());
+        Ok::<_, io::Error>(())
+    })?;
+    assert_eq!(slices.iter().sum::<usize>(), 72);
+    assert_eq!(&slices[..4], &[7; 4]);
+
+    let mut reader = cram_reader(&src, &repository);
+    reader.read_header()?;
+    let mut visits = 0;
+    reader.for_each_slice_while(&header, |_| {
+        visits += 1;
+        Ok::<_, io::Error>(false)
+    })?;
+    assert_eq!(visits, 1);
+    let mut next = cram::io::reader::Container::default();
+    reader.read_container(&mut next)?;
+    assert_eq!(next.header().record_counter(), 28);
+
+    Ok(())
+}
+
+#[test]
+fn seekable_folds_match_checked_records_and_container_boundaries() -> io::Result<()> {
+    use cram::io::reader::{Fields, Tags};
+    use io::{BufReader, Cursor};
+
+    let repository = fasta_repository(&data_path("cram_multislice/ref.fa"))?;
+    for name in [
+        "cram_multislice/multislice-3.0.cram",
+        "cram_multislice/multislice-3.1-no-ref.cram",
+        "cram_multislice/multislice-3.1-embed-ref.cram",
+        "cram_codecs/multi-subexp-qsbeta.cram",
+    ] {
+        let path = data_path(name);
+        let src = fs::read(&path)?;
+        let index = cram::fs::index(&path)?;
+        for (fields, tags) in [
+            (Fields::empty(), Tags::All),
+            (Fields::FLAGS | Fields::MAPPING_QUALITY, Tags::All),
+            (
+                Fields::ALIGNMENT_START | Fields::CIGAR | Fields::NAME,
+                Tags::All,
+            ),
+            (Fields::DATA, Tags::Only(vec![Tag::EDIT_DISTANCE])),
+            (Fields::all(), Tags::All),
+        ] {
+            // Deliberately let the smallest blocks cross buffer boundaries.
+            let open = || Ok(BufReader::with_capacity(13, Cursor::new(&src[..])));
+            let mut expected = None;
+            for mode in 0..3 {
+                let mut reader = cram::io::Reader::new(open()?);
+                reader.set_reference_sequence_repository(repository.clone());
+                reader.set_required_fields(fields);
+                reader.set_required_tags(tags.clone());
+                let header = reader.read_header()?;
+                let workers = NonZero::new(4).unwrap();
+                let mut actual = Vec::new();
+                let fold = |part: &mut Vec<RecordBuf>, r: &cram::Record<'_>| {
+                    part.push(RecordBuf::try_from_alignment_record(&header, r)?);
+                    Ok(())
+                };
+                let merge = |part| {
+                    actual.push(part);
+                    Ok::<_, io::Error>(())
+                };
+                match mode {
+                    0 => reader.fold_records(&header, workers, fold, merge)?,
+                    1 => reader.fold_selected_records(&header, workers, fold, merge)?,
+                    _ => reader.fold_indexed_selected_records(
+                        &header, &index, workers, open, fold, merge,
+                    )?,
+                }
+                assert!(!actual.is_empty());
+                if let Some(baseline) = &expected {
+                    assert_eq!(&actual, baseline, "{name} {fields:?} mode {mode}");
+                } else {
+                    expected = Some(actual);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn projected_visits_match_whole_slices_and_stop_at_a_container_boundary() -> io::Result<()> {
+    use cram::io::reader::{Container, Fields};
+    let src = fs::read(data_path("cram_multislice/multislice-3.0.cram"))?;
+    for fields in [
+        Fields::empty(),
+        Fields::FLAGS,
+        Fields::MAPPING_QUALITY,
+        Fields::FLAGS | Fields::MAPPING_QUALITY,
+        Fields::FLAGS | Fields::MAPPING_QUALITY | Fields::ALIGNMENT_START,
+    ] {
+        // The reference is deliberately unavailable. Include even unrequested
+        // fields in the comparison to check mate resolution and unset values.
+        let mut reader = cram::io::Reader::new(&src[..]);
+        reader.set_required_fields(fields);
+        let header = reader.read_header()?;
+        let start = *reader.get_ref();
+        let mut expected = Vec::new();
+        reader.for_each_slice(&header, |records| {
+            for r in records {
+                expected.push(RecordBuf::try_from_alignment_record(&header, r)?);
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        assert_eq!(expected.len(), 72);
+        *reader.get_mut() = start;
+        let mut seen = 0;
+        reader.for_each_record(&header, |r| {
+            assert_eq!(
+                RecordBuf::try_from_alignment_record(&header, r)?,
+                expected[seen]
+            );
+            seen += 1;
+            Ok::<_, io::Error>(())
+        })?;
+        assert_eq!(seen, expected.len());
+        for stop_with_error in [false, true] {
+            *reader.get_mut() = start;
+            let mut visits = 0;
+            let result = reader.for_each_record_while(&header, |_| {
+                visits += 1;
+                if visits < 9 {
+                    Ok(true)
+                } else if stop_with_error {
+                    Err(io::Error::other("stop"))
+                } else {
+                    Ok(false)
+                }
+            });
+            assert_eq!(
+                result.err().map(|e| e.to_string()),
+                stop_with_error.then(|| String::from("stop"))
+            );
+            assert_eq!(visits, 9);
+            let mut next = Container::default();
+            reader.read_container(&mut next)?;
+            assert_eq!(next.header().record_counter(), 28);
+        }
+    }
     Ok(())
 }
 
@@ -128,6 +278,16 @@ fn test_truncated_input_ends_with_the_error_after_the_same_records() -> Result<(
         let expected = read_until_error(truncated, &repository, None)?;
 
         for workers in WORKER_COUNTS {
+            let (before_error, error) = folded(truncated, &repository, workers)?;
+            assert_eq!(before_error, expected.0);
+            if let Some(err) = &error {
+                assert!(err.to_string().contains("reading CRAM containers"), "{err}");
+            }
+            assert_eq!(
+                error.as_ref().map(io::Error::kind),
+                expected.1.as_ref().map(io::Error::kind)
+            );
+
             let actual = read_until_error(truncated, &repository, Some(workers))?;
             assert_eq!(actual.0, expected.0, "{len} bytes, {workers} workers");
             assert_eq!(
@@ -184,6 +344,20 @@ fn test_corrupt_slice_is_an_error_after_the_slices_before_it() -> Result<(), Box
     assert!(!expected.0.is_empty());
 
     for workers in WORKER_COUNTS {
+        let (before_error, error) = folded(&src, &repository, workers)?;
+        assert_eq!(before_error, expected.0);
+        assert!(
+            error
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("decoding CRAM container")
+        );
+        assert_eq!(
+            error.as_ref().map(io::Error::kind),
+            expected.1.as_ref().map(io::Error::kind)
+        );
+
         let actual = read_until_error(&src, &repository, Some(workers))?;
         assert_eq!(actual.0, expected.0, "{workers} workers");
         assert_eq!(
@@ -232,6 +406,72 @@ fn test_dropping_the_records_early_leaves_the_reader_usable() -> Result<(), Box<
     );
 
     Ok(())
+}
+
+#[test]
+fn test_parallel_fold_failure_is_ordered() -> Result<(), Box<dyn Error>> {
+    use pasta::sam::alignment::Record as _;
+    use std::panic::{self, AssertUnwindSafe};
+
+    let src = fs::read(data_path("cram_multislice/multislice-3.0.cram"))?;
+    for failure in ["worker error", "worker panic", "merge error"] {
+        // Only names are requested. The reference is deliberately unavailable.
+        let mut reader = cram::io::Reader::new(&src[..]);
+        let header = reader.read_header()?;
+        reader.set_required_fields(cram::io::reader::Fields::NAME);
+        let mut counts = Vec::new();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            reader.fold_records(
+                &header,
+                NonZero::new(3).unwrap(),
+                |acc: &mut usize, record| {
+                    if record.name().is_some_and(|n| n == b"m29") {
+                        assert_ne!(failure, "worker panic", "worker panic");
+                        return Err(io::Error::other("worker error"));
+                    }
+                    *acc += 1;
+                    Ok(())
+                },
+                |acc| {
+                    counts.push(acc);
+                    if failure == "merge error" {
+                        return Err(io::Error::other("merge error"));
+                    }
+                    Ok(())
+                },
+            )
+        }));
+        assert_eq!(counts, [28]);
+        if failure == "worker panic" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().unwrap_err().to_string(), failure);
+        }
+    }
+    Ok(())
+}
+
+fn folded(
+    src: &[u8],
+    repository: &fasta::Repository,
+    workers: usize,
+) -> io::Result<(Vec<RecordBuf>, Option<io::Error>)> {
+    let mut reader = cram_reader(src, repository);
+    let header = reader.read_header()?;
+    let mut records = Vec::new();
+    let result = reader.fold_records(
+        &header,
+        NonZero::new(workers).unwrap(),
+        |batch: &mut Vec<RecordBuf>, record| {
+            batch.push(RecordBuf::try_from_alignment_record(&header, record)?);
+            Ok(())
+        },
+        |batch| {
+            records.extend(batch);
+            Ok::<_, io::Error>(())
+        },
+    );
+    Ok((records, result.err()))
 }
 
 fn data_path(name: &str) -> PathBuf {

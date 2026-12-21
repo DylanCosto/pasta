@@ -19,7 +19,22 @@ where
     R: Read,
 {
     let mut crc_reader = CrcReader::new(reader);
-    read_header_inner(&mut crc_reader, header)
+    let len = read_header_inner(&mut crc_reader, header)?;
+    if len == 0 {
+        // An EOF marker includes a small compression header block. Only
+        // report EOF after its bytes and block CRC are present and valid.
+        let mut block = [0; EOF_LENGTH];
+        crc_reader.get_mut().read_exact(&mut block)?;
+        let mut src = &block[..];
+        super::read_block_as(
+            &mut src,
+            crate::cram::container::block::ContentType::CompressionHeader,
+        )?;
+        if !src.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(len)
 }
 
 fn read_header_inner<R>(reader: &mut CrcReader<R>, header: &mut Header) -> io::Result<usize>
@@ -67,6 +82,17 @@ where
         actual_crc32,
     ) {
         Ok(0)
+    } else if len == 0 {
+        // A zero result is reserved for the EOF marker.
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty CRAM data container",
+        ))
+    } else if header.record_count() != 0 && header.landmarks().is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CRAM container declares records but has no slice landmarks",
+        ))
     } else {
         Ok(len)
     }
@@ -149,25 +175,36 @@ mod tests {
 
     #[test]
     fn test_read_header_with_eof() -> io::Result<()> {
-        let src = [
-            0x0f, 0x00, 0x00, 0x00, // length = 15 bytes
-            0xff, 0xff, 0xff, 0xff, 0x0f, // reference sequence ID = None (-1)
-            0xe0, 0x45, 0x4f, 0x46, // starting position on the reference = 4542278
-            0x00, // alignment span = 0
-            0x00, // number of records = 0
-            0x00, // record counter = 0
-            0x00, // bases = 0
-            0x01, // number of blocks = 1
-            0x00, // landmark count = 0
-            0x05, 0xbd, 0xd9, 0x4f, // CRC32
-        ];
-
+        use crate::cram::io::writer::container::EOF;
         let mut header = Header::default();
-        let len = read_header(&mut &src[..], &mut header)?;
-
-        assert_eq!(len, 0);
-
+        let mut src = &EOF[..];
+        assert_eq!(read_header(&mut src, &mut header)?, 0);
+        assert!(src.is_empty());
+        for n in 0..EOF.len() {
+            let error = read_header(&mut &EOF[..n], &mut header).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "prefix of {n} bytes"
+            );
+        }
+        let mut corrupt = EOF;
+        *corrupt.last_mut().unwrap() ^= 1;
+        let error = read_header(&mut &corrupt[..], &mut header).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         Ok(())
+    }
+
+    #[test]
+    fn zero_length_data_is_not_eof() {
+        // Positive alignment start and span, valid CRC, no data.
+        let mut src = [0u8; 16];
+        src[5..7].fill(1);
+        let crc = zflate::crc32(0, &src[..12]);
+        src[12..].copy_from_slice(&crc.to_le_bytes());
+        let err = read_header(&mut &src[..], &mut Header::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "empty CRAM data container");
     }
 
     #[test]

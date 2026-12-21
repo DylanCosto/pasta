@@ -10,6 +10,59 @@ use std::{
     thread,
 };
 
+type Outcome<T> = thread::Result<std::io::Result<T>>;
+
+/// Reusing the sender for later frames keeps the channel connected
+/// even if a job is dropped. Complete that slot with an error.
+pub(crate) struct Reply<T>(Option<crossbeam_channel::Sender<Outcome<T>>>);
+
+impl<T> Reply<T> {
+    pub(super) fn new(tx: &crossbeam_channel::Sender<Outcome<T>>) -> Self {
+        Self(Some(tx.clone()))
+    }
+
+    pub(super) fn send(mut self, result: Outcome<T>) {
+        let _ = self.0.take().unwrap().send(result);
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(Ok(Err(std::io::Error::other(
+                "BGZF job ended without a result",
+            ))));
+        }
+    }
+}
+
+use crate::util::threads;
+
+pub(crate) enum Job {
+    Read(super::multithreaded_reader::DecodeJob),
+    Write(super::multithreaded_writer::EncodeJob),
+}
+
+impl threads::Job for Job {
+    fn run(self) {
+        match self {
+            Self::Read(job) => job.run(),
+            Self::Write(job) => job.run(),
+        }
+    }
+}
+
+pub(super) type Pool = std::sync::Arc<threads::Workers<Job>>;
+pub(crate) type ReadyJobs = threads::ReadyJobs<Job>;
+
+pub(super) fn pool(n: std::num::NonZeroUsize) -> std::io::Result<Pool> {
+    // A reader can have eight blocks per worker in flight on Arm. Each
+    // job already owns its input, and its reply has a free slot. Jobs
+    // never submit further work or wait for a later result, so even a
+    // shared pool can apply backpressure without blocking its workers.
+    threads::job_pool(n, Some(8)).map(std::sync::Arc::new)
+}
+
 /// Runs a job, returning its panic instead of unwinding. The job's state must not be used after
 /// a panic: the panic is re-raised on the thread that waits for the result.
 pub(crate) fn catch<T>(job: impl FnOnce() -> T) -> thread::Result<T> {

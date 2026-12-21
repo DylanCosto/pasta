@@ -9,6 +9,14 @@ use bstr::BStr;
 pub use self::array::Array;
 use super::Type;
 
+/// SAM, section 1.5. A `Z` field holds printable ASCII, including spaces.
+#[inline]
+pub(crate) fn is_valid_string(s: &[u8]) -> bool {
+    // The reduction lets the compiler check long strings (e.g., MM) in parallel.
+    s.iter()
+        .fold(true, |ok, &b| ok & (b' '..=b'~').contains(&b))
+}
+
 /// An alignment record data field value.
 #[derive(Debug)]
 pub enum Value<'a> {

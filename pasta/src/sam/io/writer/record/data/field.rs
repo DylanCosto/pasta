@@ -4,22 +4,23 @@ mod value;
 
 use std::io::{self, Write};
 
-use self::{tag::write_tag, ty::write_type, value::write_value};
+use self::value::write_value;
 use crate::sam::alignment::record::data::field::{Tag, Value};
 
 pub fn write_field<W>(writer: &mut W, tag: Tag, value: &Value) -> io::Result<()>
 where
     W: Write,
 {
-    const DELIMITER: u8 = b':';
+    let [a, b] = tag::encode(tag)?;
+    writer.write_all(&[a, b, b':', ty::encode(value.ty()), b':'])?;
+    write_value(writer, value)
+}
 
-    write_tag(writer, tag)?;
-    writer.write_all(&[DELIMITER])?;
-    write_type(writer, value.ty())?;
-    writer.write_all(&[DELIMITER])?;
-    write_value(writer, value)?;
-
-    Ok(())
+/// Append a contiguous `B:C` field without boxing an array or its iterator.
+pub(crate) fn append_u8_array_field(dst: &mut Vec<u8>, tag: Tag, values: &[u8]) -> Option<()> {
+    let [a, b] = tag::encode(tag).ok()?;
+    dst.extend_from_slice(&[a, b, b':', b'B', b':', b'C']);
+    crate::sam::io::writer::num::append_u8_array(dst, values)
 }
 
 #[cfg(test)]

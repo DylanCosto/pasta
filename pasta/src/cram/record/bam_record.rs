@@ -2,7 +2,7 @@
 
 use std::{io, mem};
 
-use crate::bam;
+use crate::bam::{self, record::codec::bases::pack_bases_in_place};
 use crate::core::Position;
 use crate::sam::{
     self as sam,
@@ -12,18 +12,14 @@ use crate::sam::{
     },
 };
 
-use super::{
-    Record,
-    cigar::iter::Iter as CigarOps,
-    data::field::{Value, value::Array},
-};
+use super::{Record, cigar::iter::Iter as CigarOps, data::field::Value};
 
 // § 4.2.1 "BIN field calculation" (2021-06-03): "unmapped reads with `POS` 0 (which becomes -1 in
 // BAM) therefore use `reg2bin(-1, 0)` which is computed as 4680."
 const UNMAPPED_BIN: u16 = 4680;
 
 // § 4.2 "The BAM format" (2023-05-24): `mapq` is 255 when unavailable.
-const MISSING_MAPPING_QUALITY: u8 = 255;
+pub(super) const MISSING_MAPPING_QUALITY: u8 = 255;
 
 // § 4.2.3 "SEQ and QUAL encoding" (2023-05-24): missing quality scores are 0xff, and stored ones
 // are in [0, 93].
@@ -31,7 +27,7 @@ const MISSING_QUALITY_SCORE: u8 = 0xff;
 const MAX_QUALITY_SCORE: u8 = 93;
 
 // § 4.2.2 "N_CIGAR_OP field" (2023-11-16): op lengths are stored in 28 bits.
-const MAX_OP_LENGTH: usize = (1 << 28) - 1;
+pub(super) const MAX_OP_LENGTH: usize = (1 << 28) - 1;
 
 const MISSING_NAME: &[u8] = b"*";
 const MAX_NAME_LENGTH: usize = 254;
@@ -55,16 +51,50 @@ impl Record<'_> {
         // Rare or invalid records (overflowing CIGARs, quality scores stored as read features,
         // out-of-range values) are left to the generic encoder, which also reports the errors.
         if self.try_encode_bam_record(header, dst).is_none() {
-            self.encode_bam_record_generically(header, dst)?;
+            dst.clear();
+            self.append_bam_record_generically(header, dst)?;
+            dst.drain(..mem::size_of::<u32>());
         }
 
         Ok(())
+    }
+
+    /// Appends a complete BAM record, including its little-endian `block_size`.
+    ///
+    /// Use this when collecting a batch for a single BGZF stream. For a
+    /// standalone record without the size, use [`Self::encode_bam_record`].
+    ///
+    /// # Errors
+    ///
+    /// If the record cannot be represented in BAM, returns an error and
+    /// leaves the previous contents of `dst` intact.
+    pub fn append_bam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> io::Result<()> {
+        let start = dst.len();
+        dst.extend([0; 4]);
+        let body = dst.len();
+
+        let result = if self.try_encode_bam_record(header, dst).is_some() {
+            u32::try_from(dst.len() - body)
+                .map(|n| dst[start..body].copy_from_slice(&n.to_le_bytes()))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        } else {
+            dst.truncate(start);
+            self.append_bam_record_generically(header, dst)
+        };
+
+        // Validate the layout just as a conversion to bam::Record would.
+        let result = result.and_then(|()| bam::io::reader::record::validate(&dst[body..]));
+        if result.is_err() {
+            dst.truncate(start);
+        }
+        result
     }
 
     fn try_encode_bam_record(&self, header: &sam::Header, dst: &mut Vec<u8>) -> Option<()> {
         const CIGAR_OP_COUNT_RANGE: std::ops::Range<usize> = 12..14;
         const READ_LENGTH_RANGE: std::ops::Range<usize> = 16..20;
 
+        let start = dst.len();
         let reference_sequence_count = header.reference_sequences().len();
 
         let reference_sequence_id =
@@ -76,11 +106,7 @@ impl Record<'_> {
         )?;
         let mate_alignment_start = encode_position(self.mate_alignment_start)?;
 
-        let name = match self.name.as_deref() {
-            Some(name) if is_valid_name(name) => name,
-            Some(_) => return None,
-            None => MISSING_NAME,
-        };
+        let name = self.bam_name()?;
 
         let mapping_quality = self
             .mapping_quality
@@ -110,7 +136,7 @@ impl Record<'_> {
 
         let (op_count, cigar_read_length) = self.write_bam_cigar(dst)?;
         let op_count = u16::try_from(op_count).ok()?;
-        dst[CIGAR_OP_COUNT_RANGE].copy_from_slice(&op_count.to_le_bytes());
+        dst[start..][CIGAR_OP_COUNT_RANGE].copy_from_slice(&op_count.to_le_bytes());
 
         let base_count = self.write_bam_sequence(dst);
 
@@ -120,7 +146,7 @@ impl Record<'_> {
         }
 
         let n = u32::try_from(base_count).ok()?;
-        dst[READ_LENGTH_RANGE].copy_from_slice(&n.to_le_bytes());
+        dst[start..][READ_LENGTH_RANGE].copy_from_slice(&n.to_le_bytes());
 
         self.write_bam_quality_scores(base_count, dst)?;
         self.write_bam_data(dst)?;
@@ -128,7 +154,14 @@ impl Record<'_> {
         Some(())
     }
 
-    /// Writes the simplified CIGAR ops and returns their count and read length.
+    pub(super) fn bam_name(&self) -> Option<&[u8]> {
+        match self.name.as_deref() {
+            Some(name) if is_valid_name(name) => Some(name),
+            Some(_) => None,
+            None => Some(MISSING_NAME),
+        }
+    }
+
     fn write_bam_cigar(&self, dst: &mut Vec<u8>) -> Option<(usize, usize)> {
         fn write_op(dst: &mut Vec<u8>, op: Op) -> Option<()> {
             if op.len() > MAX_OP_LENGTH {
@@ -142,6 +175,14 @@ impl Record<'_> {
             Some(())
         }
 
+        self.write_cigar(|op| write_op(dst, op))
+    }
+
+    /// Both output formats merge adjacent operations and check the read length.
+    pub(super) fn write_cigar(
+        &self,
+        mut write: impl FnMut(Op) -> Option<()>,
+    ) -> Option<(usize, usize)> {
         if self.bam_flags.is_unmapped() {
             return Some((0, 0));
         }
@@ -161,7 +202,7 @@ impl Record<'_> {
                     prev_op = Some(Op::new(prev.kind(), prev.len() + op.len()));
                 }
                 Some(prev) => {
-                    write_op(dst, prev)?;
+                    write(prev)?;
                     op_count += 1;
                     prev_op = Some(op);
                 }
@@ -170,7 +211,7 @@ impl Record<'_> {
         }
 
         if let Some(op) = prev_op {
-            write_op(dst, op)?;
+            write(op)?;
             op_count += 1;
         }
 
@@ -181,11 +222,7 @@ impl Record<'_> {
     fn write_bam_sequence(&self, dst: &mut Vec<u8>) -> usize {
         let start = dst.len();
 
-        if self.bam_flags.is_unmapped() || self.cram_flags.sequence_is_missing() {
-            dst.extend_from_slice(&self.sequence);
-        } else {
-            self.sequence_decoder().extend_to(dst);
-        }
+        self.append_sequence(dst);
 
         let base_count = dst.len() - start;
         pack_bases_in_place(&mut dst[start..]);
@@ -194,9 +231,20 @@ impl Record<'_> {
         base_count
     }
 
-    fn write_bam_quality_scores(&self, base_count: usize, dst: &mut Vec<u8>) -> Option<()> {
+    pub(super) fn append_sequence(&self, dst: &mut Vec<u8>) {
+        if self.bam_flags.is_unmapped() || self.cram_flags.sequence_is_missing() {
+            dst.extend_from_slice(&self.sequence);
+        } else {
+            self.sequence_decoder().extend_to(dst);
+        }
+    }
+
+    pub(super) fn validated_scores(&self, base_count: usize) -> Option<&[u8]> {
         if !(self.bam_flags.is_unmapped() || self.cram_flags.quality_scores_are_stored_as_array()) {
-            return None;
+            // No array and no quality features means missing QUAL. Only
+            // sparse scores require the general feature iterator.
+            return (self.read_length == 0 || !super::quality_scores::has_scores(&self.features))
+                .then_some(&[]);
         }
 
         let scores = &self.quality_scores[..];
@@ -206,12 +254,18 @@ impl Record<'_> {
             if scores.iter().copied().max().unwrap_or_default() > MAX_QUALITY_SCORE {
                 return None;
             }
+        } else if !scores.is_empty() {
+            return None;
+        }
+        Some(scores)
+    }
 
-            dst.extend_from_slice(scores);
-        } else if scores.is_empty() {
+    fn write_bam_quality_scores(&self, base_count: usize, dst: &mut Vec<u8>) -> Option<()> {
+        let scores = self.validated_scores(base_count)?;
+        if scores.is_empty() {
             dst.resize(dst.len() + base_count, MISSING_QUALITY_SCORE);
         } else {
-            return None;
+            dst.extend_from_slice(scores);
         }
 
         Some(())
@@ -242,7 +296,7 @@ impl Record<'_> {
         Some(())
     }
 
-    fn encode_bam_record_generically(
+    fn append_bam_record_generically(
         &self,
         header: &sam::Header,
         dst: &mut Vec<u8>,
@@ -252,15 +306,10 @@ impl Record<'_> {
         let mut sequence = Vec::new();
         let record = self.with_sequence(&mut sequence);
 
-        dst.clear();
         let mut writer = bam::io::Writer::from(mem::take(dst));
         let result = writer.write_alignment_record(header, &record);
         *dst = writer.into_inner();
-        result?;
-
-        dst.drain(..mem::size_of::<u32>());
-
-        Ok(())
+        result
     }
 }
 
@@ -274,7 +323,7 @@ fn encode_reference_sequence_id(reference_sequence_count: usize, id: Option<usiz
     }
 }
 
-fn encode_position(position: Option<Position>) -> Option<i32> {
+pub(super) fn encode_position(position: Option<Position>) -> Option<i32> {
     const MISSING: i32 = -1;
 
     match position {
@@ -286,7 +335,7 @@ fn encode_position(position: Option<Position>) -> Option<i32> {
 fn is_valid_name(name: &[u8]) -> bool {
     (1..=MAX_NAME_LENGTH).contains(&name.len())
         && name != MISSING_NAME
-        && name.iter().all(|&b| b.is_ascii_graphic() && b != b'@')
+        && crate::sam::alignment::record::valid_name_bytes(name)
 }
 
 // § 5.3 "C source code for computing bin number and overlapping bins" (2021-06-03)
@@ -325,47 +374,6 @@ fn encode_kind(kind: Kind) -> u32 {
         Kind::SequenceMatch => 7,
         Kind::SequenceMismatch => 8,
     }
-}
-
-/// Packs the bases in `buf` two per byte into its first half, in place.
-fn pack_bases_in_place(buf: &mut [u8]) {
-    // § 4.2.3 "SEQ and QUAL encoding" (2023-11-16): "The case-insensitive base codes [...] are
-    // mapped to [0, 15] respectively with all other characters mapping to 'N' (value 15)".
-    const CODES: [u8; 256] = build_codes();
-    // § 4.2.3 (2021-06-03): "When `l_seq` is odd the bottom 4 bits of the last byte are
-    // undefined, but we recommend writing these as zero."
-    const PAD: u8 = 0;
-
-    let len = buf.len();
-
-    // Byte i reads bases 2i and 2i + 1, which are at or after i, so it never reads a packed byte.
-    for i in 0..len / 2 {
-        let l = CODES[usize::from(buf[2 * i])];
-        let r = CODES[usize::from(buf[2 * i + 1])];
-        buf[i] = (l << 4) | r;
-    }
-
-    if len % 2 == 1 {
-        buf[len / 2] = (CODES[usize::from(buf[len - 1])] << 4) | PAD;
-    }
-}
-
-const fn build_codes() -> [u8; 256] {
-    const BASES: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
-    const N: u8 = 0x0f;
-
-    let mut codes = [N; 256];
-    let mut i = 0;
-
-    while i < BASES.len() {
-        let base = BASES[i];
-        // SAFETY: `i < BASES.len() <= u8::MAX`.
-        codes[base as usize] = i as u8;
-        codes[base.to_ascii_lowercase() as usize] = i as u8;
-        i += 1;
-    }
-
-    codes
 }
 
 fn write_bam_value(dst: &mut Vec<u8>, value: &Value<'_>) -> Option<()> {
@@ -413,7 +421,10 @@ fn write_bam_value(dst: &mut Vec<u8>, value: &Value<'_>) -> Option<()> {
             dst.extend_from_slice(s);
             dst.push(NUL);
         }
-        Value::Array(array) => write_array(dst, array)?,
+        Value::Array(array) => {
+            dst.push(b'B');
+            dst.extend_from_slice(array.as_bam_bytes());
+        }
     }
 
     Some(())
@@ -421,20 +432,13 @@ fn write_bam_value(dst: &mut Vec<u8>, value: &Value<'_>) -> Option<()> {
 
 fn write_string(dst: &mut Vec<u8>, s: &[u8]) -> Option<()> {
     // § 1.5 "The alignment section: optional fields" (2024-11-06): "`[ !-~]*`".
-    if !s.iter().all(|b| matches!(b, b' '..=b'~')) {
+    if !crate::sam::alignment::record::data::field::value::is_valid_string(s) {
         return None;
     }
 
     dst.extend_from_slice(s);
     dst.push(NUL);
 
-    Some(())
-}
-
-fn write_array(dst: &mut Vec<u8>, array: &Array<'_>) -> Option<()> {
-    let src = array.as_bam_bytes()?;
-    dst.push(b'B');
-    dst.extend_from_slice(src);
     Some(())
 }
 

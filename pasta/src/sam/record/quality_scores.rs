@@ -65,6 +65,20 @@ impl crate::sam::alignment::record::QualityScores for QualityScores<'_> {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid score"))
         }))
     }
+
+    fn append_to(&self, dst: &mut Vec<u8>) -> io::Result<()> {
+        const OFFSET: u8 = b'!';
+        let src = self.as_ref();
+        if src.iter().copied().min().is_some_and(|b| b < OFFSET) {
+            // Preserve the iterator's valid prefix and first error.
+            for score in self.iter() {
+                dst.push(score?);
+            }
+        } else {
+            dst.extend(src.iter().map(|&n| n - OFFSET));
+        }
+        Ok(())
+    }
 }
 
 impl AsRef<[u8]> for QualityScores<'_> {
@@ -96,5 +110,29 @@ mod tests {
         ));
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::*;
+    use crate::sam::alignment::record::QualityScores as _;
+
+    #[test]
+    fn append_matches_iter_including_an_invalid_prefix() {
+        let mut bytes: Vec<_> = (33..=255).cycle().take(10_001).collect();
+        for n in u8::MIN..=u8::MAX {
+            bytes[5107] = n;
+            let scores = QualityScores::new(&bytes);
+            let mut expected = vec![101];
+            let status = scores.iter().try_for_each(|n| n.map(|q| expected.push(q)));
+            let mut actual = vec![101];
+            let result = scores.append_to(&mut actual);
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                status.err().map(|e| e.kind())
+            );
+            assert_eq!(actual, expected);
+        }
     }
 }

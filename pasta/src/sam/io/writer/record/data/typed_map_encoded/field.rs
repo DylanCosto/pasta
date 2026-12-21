@@ -196,7 +196,7 @@ where
     let (buf, rest) = src.split_at(i);
     *src = &rest[1..];
 
-    if !buf.iter().all(|b| matches!(b, b' '..=b'~')) {
+    if !crate::sam::alignment::record::data::field::value::is_valid_string(buf) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
 
@@ -299,7 +299,7 @@ where
     let len = count;
     let buf = src.split_off(..len).ok_or_else(unexpected_eof)?;
 
-    write_integer_array_values(writer, buf.iter().copied())
+    num::write_u8_array(writer, buf)
 }
 
 fn write_i16_array_field<W>(

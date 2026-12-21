@@ -40,7 +40,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 
@@ -273,11 +273,10 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let mut fail = Counts::default();
 
     // With threads, CRAM containers are decoded and counted on workers, as samtools does.
-    if let (AlignmentReader::Cram(cram_reader, repository, ..), 1..) = (&mut reader, args.threads) {
+    if let (AlignmentReader::Cram(cram_reader, ..), 1..) = (&mut reader, args.threads) {
         parallel_cram::decode(
             cram_reader,
             &header,
-            repository,
             Source::All,
             args.threads,
             |(pass, fail): &mut (Counts, Counts), record| {

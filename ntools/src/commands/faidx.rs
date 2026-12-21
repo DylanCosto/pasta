@@ -70,8 +70,10 @@ pub struct Args {
     #[arg(short = 'i', long = "reverse-complement")]
     reverse_complement: bool,
 
-    /// Strand marks added to names: rc (/rc on the reverse strand), no, sign ((+) and (-)), or
-    /// custom,<pos>,<neg>.
+    #[arg(
+        help = "Strand marks added to names: rc (/rc on the reverse strand), no, sign ((+) and \
+        (-)), or custom,<pos>,<neg>"
+    )]
     #[arg(long = "mark-strand", default_value = "rc")]
     mark_strand: String,
 
@@ -96,7 +98,7 @@ pub struct Args {
         short = '@',
         long = "threads",
         default_value_t = 0,
-        value_parser = crate::getopt::negative_as_0::<usize>
+        value_parser = crate::getopt::threads
     )]
     threads: usize,
 

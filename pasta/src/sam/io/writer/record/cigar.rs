@@ -2,7 +2,7 @@ mod op;
 
 use std::io::{self, Write};
 
-use self::op::write_op;
+pub(crate) use self::op::write_op;
 use crate::sam::alignment::record::Cigar;
 
 /// Writes a SAM record CIGAR string.

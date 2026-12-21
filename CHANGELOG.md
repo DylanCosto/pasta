@@ -5,6 +5,196 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `benchmarks/tune.py` compares worker counts for full-file alignment
+  scans and verifies the result of each run.
+- `cram::io::Reader::fold_indexed_records` reads and checks whole
+  containers on independent handles using a complete CRAI.
+- `bam::bai::fs::read_packed` returns a `PackedIndex` for queries and
+  parallel scans, keeping chunk and interval arrays in their encoded form.
+- `util::io::open_sequential` opens a file with a best-effort Linux
+  read-ahead hint for whole-file scans. `util::io::PrefetchedFile::open`
+  also requests a bounded window ahead of the current file position.
+  `open_random_access` gives a sparse-access hint on a separate handle.
+- `util::alignment::io::ParallelReader` detects SAM, BAM and CRAM and
+  merges worker results in file order. Use `fold_flags` for FLAG and MAPQ
+  or `fold_records` for borrowed `util::alignment::RecordRef` values.
+  The latter can project CRAM fields and tags or decode complete records
+  into reusable buffers.
+- SAM readers have `read_normalized_record_prefix` for the fields through
+  TLEN, and `fold_normalized_records` for parallel processing of whole
+  records. `fold_normalized_records_shared` and the CRAM reader's
+  `fold_records_shared` allow idle workers to help a BGZF pool.
+- CRAM records have `append_bam_record` for writing directly into a batch
+  of length-prefixed BAM records.
+- The BAM, CRAM and variant readers have `for_each_record` and
+  `for_each_record_while`. See the [scan example](pasta/examples/scan.rs).
+  BAM borrows encoded records from the reader where possible. CRAM respects
+  the field and tag selection. The variant reader takes an `Unpack` mask.
+- BAM readers offer `for_each_core` and `for_each_core_while` for scans
+  that only need the 32 fixed bytes. `RecordRef::core` gives the same
+  view on a complete record. `Data::get_raw_array` borrows encoded BAM
+  array elements without allocating a boxed iterator. Decoded CRAM
+  records provide the same view through `Record::get_raw_array`.
+- BAM readers support ordered `fold_records` over borrowed batches. Owned
+  and borrowed BAM records have `decode_into` to decode selected hits
+  into a reusable `sam::alignment::RecordBuf`. With a multithreaded BGZF
+  source, `fold_records_shared` lets idle batch workers decompress blocks.
+- `bam::io::fold_indexed_chunks` uses BAI or CSI record boundaries for
+  parallel whole-file scans with independent readers and ordered merging.
+  It accepts the result of `bam::fs::read_associated_index` directly.
+- Seekable CRAM readers support `fold_selected_records` and, with a
+  matching CRAI, `fold_indexed_selected_records`. Both skip unused
+  external payloads and their CRCs. `fold_records` still checks every block.
+- `bgzf::io::WorkerPool` shares a fixed number of BGZF workers across
+  independent readers and writers.
+- CRAM readers also offer `for_each_slice`, `for_each_slice_while` and
+  `fold_records`. Parallel folds merge container results in input order.
+  Stopping a serial CRAM scan skips the rest of the current container.
+  `set_fold_read_ahead` limits queued containers or indexed slices for
+  applications that accumulate large outputs on each worker.
+- `bam::Record::as_record_ref` and `append_sam_record` on owned and borrowed
+  BAM records and decoded CRAM records. The latter appends a complete line
+  to a byte buffer and restores the previous length on error.
+- `variant::Record::format_column` borrows a packed FORMAT column and
+  returns its width per sample. `SyncedReader::stream_filter` supplies a
+  header-bound FILTER test for eligible sequential inputs.
+- `bam::io::fold_queries` scans indexed regions in parallel from one input
+  and merges results in region order, including empty and repeated regions.
+  `ntools view -c` uses it for eligible lists of four or more regions.
+- Indexed BAM queries have `for_each_record` and `for_each_record_while`
+  for borrowed hits. `bgzf::io::MultithreadedReader::with_deferred_start`
+  can postpone worker startup until after an initial block count.
+- Variant readers have `read_vcf_batch` and an ordered `fold_records`
+  for VCF and BCF streams with fully declared headers.
+- Both BGZF readers offer `set_seek_cache_capacity` for repeated indexed
+  queries. The default retains only the current block.
+- A separate [I/O benchmark workspace](benchmarks/README.md) compares
+  downstream readers, command output and compression. CI checks the generated
+  fixtures and reader round trips.
+
+### Changed
+
+- `ntools view -c` uses a packed BAI for supported region counts. For
+  repeated queries the CLI can retain up to 128 decoded BGZF blocks
+  (8 MiB) to avoid inflating overlapping long reads again.
+- Eligible indexed `ntools view -c` commands use the packed BAI reader.
+- Narrow BAI, CSI and tabix queries can look up just the overlapping bins.
+  The reader filters chunks before collecting them and merges them in place.
+- Whole-file conversions in `ntools view` can divide a worker budget
+  between input, formatting and output. This includes BAM to SAM and
+  eligible SAM or CRAM to BAM conversions. Parallel output uses bounded
+  queues of complete batches. For compressed BAM output at four or more
+  workers, eligible CRAM conversions decode at least two containers at once.
+- BGZF writers offer complete frames to the sink in a single write and
+  retry short writes. CRAM readers use the same CRC32 backend as BGZF.
+- Converting borrowed alignments to `RecordBuf` uses bulk sequence and
+  quality score operations. SAM and BAM writers use contiguous byte
+  arrays when available. BAM encoding packs bases with AVX2 on supported
+  x86-64 machines and keeps the scalar path on other targets.
+- `ntools view -c` skips copying SEQ, QUAL and tags for whole-file SAM
+  counts that only use FLAG and MAPQ. Placement normalization is unchanged.
+- `ntools view -c` uses the fixed-field scan for compatible sequential
+  BAM counts. Reads crossing BGZF boundaries no longer need a full
+  record buffer on this path.
+- A multithreaded BGZF reader can decompress queued blocks while waiting
+  for the next result, without spawning extra threads.
+- Multithreaded BGZF writers keep a bounded queue of blocks in flight
+  while earlier blocks finish compressing. With a shared pool of one to
+  three workers, the queue has room for up to eight extra blocks so idle
+  threads can help compress.
+- BAI, CSI and tabix readers reserve space for up to 4096 chunks per bin
+  before loading the offsets. Larger lists grow as the reader fills them.
+- Indexed BAM scans plan splits one reference at a time to reduce peak memory
+  on coordinate-sorted files. Out-of-order references use a global sort.
+- BAM folds copy split records straight into batches. Nearby BAM queries
+  can share a bounded window of decoded BGZF blocks.
+- BGZF readers reuse result channels, and writers recycle output buffers.
+- CRAM rANS Nx16 decodes short runs in batches on AVX2-capable x86-64
+  processors, with the scalar decoder retained for other CPUs.
+- Parallel CRAM folds recycle compressed input buffers across containers.
+- The SAM formatter uses the same byte-array loop for BAM and CRAM
+  records, including long ML tags. SAM and VCF share a fixed-point
+  formatter for common single-precision values.
+- Synchronized variant readers drain long groups of records at a single
+  position in linear time. The serial fallback in `vtools` reuses records
+  when an undeclared field requires a header update.
+- BCF validation checks common field descriptors and known short IDs
+  together. Sparse dictionaries and unusual encodings retain the full checks.
+- `calc_ac` counts packed genotypes, including wide and mixed-ploidy
+  records. The biallelic byte path uses AVX2 where available.
+- Faster numeric FORMAT extraction, diploid GT input and output,
+  single-sample integer FORMAT parsing and formatting, and bounded VCF
+  field searches. BAM-to-SAM output shares integer formatting with VCF
+  and copies byte-valued tags and byte arrays with fixed-width writes.
+- `vtools query --threads` decodes and prints fixed site columns in
+  parallel on eligible inputs. VCF projections through QUAL skip copying
+  long sample columns. BCF batches copy runs of complete records together.
+- `vtools view` can filter ordered batches in parallel for whole-stream
+  FILTER selections and supported numeric expressions. Other expressions,
+  regions and sample transformations retain the general path.
+- `ntools view` can count and convert borrowed BAM records for fixed-field
+  filters and format SAM from full CRAM records directly. Parallel SAM
+  output reuses bounded buffers and drains earlier batches on errors.
+- The full BAM decoder reuses initialized record storage and matching tag
+  buffers, including across short changes in tag order. It checks array
+  bounds before allocation and skips duplicate lookups for unchanged tags.
+  Borrowed BAM records compute alignment spans without boxing the CIGAR.
+- CRAM scans reuse field selections across slices. Flags and mapping quality
+  scans retain compact rows when fields can be decoded independently.
+  Huffman tables are built once per compression header. The rANS decoder
+  unpacks repeated symbols directly into the output buffer.
+- Parallel CRAM to SAM output reuses text buffers and limits read-ahead
+  in `ntools view`. Plain SAM no longer needs a second formatting pool.
+- BAM readers reuse matching header dictionaries. Multithreaded BGZF
+  readers process the first eight blocks on the caller. Single-frame
+  BGZF workers avoid an extra scheduling queue.
+- BCF readers copy complete buffered rows in one pass and decode INFO
+  and FORMAT directly from the record.
+- Indexed readers skip copying nonmatching records when the whole
+  record is buffered. Multithreaded readers start with less read-ahead
+  after seeking and reuse the buffers on subsequent seeks.
+- `ntools` and `vtools` defer building unused subcommands. Indexed BAM
+  counts can borrow matching records and skip starting workers for short queries.
+
+### Fixed
+
+- `ntools view` shares one BGZF pool between compressed SAM input and
+  BAM or compressed SAM output, reserving any record encoders first.
+- Whole-file CRAM readers and folds report inconsistent container and
+  slice record counts, including records declared without slice landmarks.
+- Format detection handles SAM and BAM streams with fewer than four
+  decoded bytes in the first BGZF block, including input from pipes.
+- SAM readers and `ntools view -c` reject records cut off before QUAL,
+  including at EOF. A complete last record can still omit its newline.
+- Worker startup can retry with one worker when the requested handle
+  allocation is too large. Variant-processing queues limit their initial
+  allocations before workers start. `ntools` uses one worker for requests
+  above both 1024 and the available CPU count to avoid oversized queues.
+- CRAM readers consume and verify the complete EOF marker. A zero-length
+  data container cannot end a scan. Large buffers grow with the input.
+- CRAM slice readers reject a block count of zero and limit the initial
+  allocation for external blocks on truncated input.
+- `bgzf::io::raw::deflate_frame` rejects uncompressed blocks larger than
+  64 KiB even when they would compress to a smaller frame.
+- CRAM array tags with missing or extra element bytes return an error
+  during decoding. A truncated multibyte element could previously panic
+  during iteration.
+- The synchronized VCF reader reapplies `set_max_unpack` on refill even
+  if the caller swaps a fresh record into the buffer. The change leaves
+  records already read into the buffer alone.
+- VCF records projected through QUAL support later unpacking, editing
+  and BCF encoding. Omitted fields remain empty.
+- `calc_ac` ignores INFO and FORMAT fields marked for removal before sync.
+- Missing CRAM qualities stay missing on output. Sparse quality features
+  fill gaps with a score of 30 and respect the read length, including
+  when a record has a CIGAR and no sequence.
+- A retry on a BGZF reader after an inflate or checksum error no longer
+  exposes data from the failed block.
+- When writing SAM, `ntools view` now rejects BAM reference IDs below
+  `-1`, including mate IDs. Only `-1` denotes a missing reference.
+
 ## [0.10.0] - 2026-12-11
 
 ### Added

@@ -116,6 +116,25 @@ impl<R> Query<'_, R>
 where
     R: bgzf::io::BufRead + bgzf::io::Seek,
 {
+    /// Bytes already buffered within the active index chunk. At a block
+    /// boundary leave seeks, empty frames and any errors to regular reads.
+    pub(crate) fn buffered_chunk(&mut self) -> io::Result<&[u8]> {
+        let State::Read(end) = self.state else {
+            return Ok(&[]);
+        };
+        let pos = self.reader.virtual_position();
+        if pos >= end || pos.uncompressed() == 0 {
+            return Ok(&[]);
+        }
+        let src = self.reader.fill_buf()?;
+        if pos.compressed() == end.compressed() {
+            let len = usize::from(end.uncompressed() - pos.uncompressed());
+            Ok(&src[..src.len().min(len)])
+        } else {
+            Ok(src)
+        }
+    }
+
     /// Creates an iterator that parses indexed records.
     pub fn indexed_records(self, header: &Header) -> IndexedRecords<Self> {
         IndexedRecords::new(self, header)

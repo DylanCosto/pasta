@@ -214,7 +214,7 @@ impl<'a> TypedValues<'a> {
     }
 }
 
-/// Appends the values of each sample, `n` per sample (`size` bytes of `width`-byte values), up
+/// Appends the values of each sample, `n` per sample (`size` bytes of `WIDTH`-byte values), up
 /// to and including the vector end `end`, padded with vector ends (the loop of
 /// `bcf_get_format_values`). `dec` decodes a value to the 32-bit word HTSlib stores, and `word`
 /// makes an output value of it.
@@ -223,26 +223,49 @@ impl<'a> TypedValues<'a> {
     clippy::too_many_arguments,
     reason = "the layout of an encoded FORMAT field and the two conversions"
 )]
-fn fill_words<T: Copy>(
+fn fill_words<const WIDTH: usize, T: Copy>(
     out: &mut Vec<T>,
     data: &[u8],
     nsmpl: usize,
     n: usize,
     size: usize,
-    width: usize,
     end: u32,
     dec: impl Fn(&[u8]) -> u32,
     word: impl Fn(u32) -> T,
 ) {
+    // A single value has no padding. For pairs only the first value can
+    // suppress a later one. Longer rows with no end markers can also be
+    // widened as one flat array.
+    if size == n * WIDTH {
+        let (values, _) = data[..nsmpl * size].as_chunks::<WIDTH>();
+        if n == 1
+            || (n > 2
+                && values.len() >= 32
+                && !values
+                    .iter()
+                    .fold(false, |found, b| found | (dec(b) == end)))
+        {
+            out.extend(values.iter().map(|v| word(dec(v))));
+            return;
+        }
+        if n == 2 {
+            let (pairs, _) = values.as_chunks::<2>();
+            out.extend(pairs.iter().flat_map(|[a, b]| {
+                let first = dec(a);
+                [word(first), word(if first == end { end } else { dec(b) })]
+            }));
+            return;
+        }
+    }
     // Filled with vector ends first, so a sample's values stop at its first vector end.
     let start = out.len();
     out.resize(start + nsmpl * n, word(end));
     let dst = &mut out[start..];
     for s in 0..nsmpl {
-        let sample = &data[s * size..s * size + n * width];
+        let sample = &data[s * size..s * size + n * WIDTH];
         let row = &mut dst[s * n..(s + 1) * n];
         for j in 0..n {
-            let v = dec(&sample[j * width..(j + 1) * width]);
+            let v = dec(&sample[j * WIDTH..(j + 1) * WIDTH]);
             row[j] = word(v);
             if v == end {
                 break;
@@ -276,10 +299,10 @@ fn format_words<T: Copy>(
         return Ok(0);
     }
     let widen = |v: i32, missing: i32, end: i32| {
-        if v == missing {
-            INT32_MISSING
-        } else if v == end {
-            INT32_VECTOR_END
+        // The missing and end codes are adjacent at the bottom of
+        // the signed range in each width. Keep their low bit.
+        if v <= end {
+            INT32_MISSING + (v - missing)
         } else {
             v
         }
@@ -289,29 +312,49 @@ fn format_words<T: Copy>(
     match TypedValues::new(field.ty, &[]) {
         TypedValues::Int8(_) => {
             out.clear();
+            // Dense fields such as diploid GT often contain only nonnegative bytes.
+            // With no signed sentinels, widen the requested samples in one flat loop.
+            if size == n && nsmpl * n >= 32 {
+                let values = &data[..nsmpl * n];
+                if values.iter().fold(0u8, |bits, &b| bits | b) < 0x80 {
+                    out.extend(values.iter().map(|&b| word(u32::from(b))));
+                    return Ok(values.len());
+                }
+            }
             let dec = |b: &[u8]| {
                 let v = i32::from(b[0] as i8);
                 widen(v, i32::from(INT8_MISSING), i32::from(INT8_VECTOR_END)) as u32
             };
-            fill_words(out, data, nsmpl, n, size, 1, int_end, dec, word);
+            fill_words::<1, _>(out, data, nsmpl, n, size, int_end, dec, word);
         }
         TypedValues::Int16(_) => {
             out.clear();
+            if size == 2 * n && nsmpl * n >= 32 {
+                let (values, _) = data[..nsmpl * size].as_chunks::<2>();
+                if values.iter().fold(0u8, |bits, b| bits | b[1]) < 0x80 {
+                    out.extend(
+                        values
+                            .iter()
+                            .map(|&b| word(u32::from(u16::from_le_bytes(b)))),
+                    );
+                    return Ok(values.len());
+                }
+            }
             let dec = |b: &[u8]| {
                 let v = i32::from(encoding::le_i16(b));
                 widen(v, i32::from(INT16_MISSING), i32::from(INT16_VECTOR_END)) as u32
             };
-            fill_words(out, data, nsmpl, n, size, 2, int_end, dec, word);
+            fill_words::<2, _>(out, data, nsmpl, n, size, int_end, dec, word);
         }
         TypedValues::Int32(_) => {
             out.clear();
             let dec = |b: &[u8]| encoding::le_i32(b) as u32;
-            fill_words(out, data, nsmpl, n, size, 4, int_end, dec, word);
+            fill_words::<4, _>(out, data, nsmpl, n, size, int_end, dec, word);
         }
         TypedValues::Float(_) => {
             out.clear();
             let end = FLOAT_VECTOR_END;
-            fill_words(out, data, nsmpl, n, size, 4, end, encoding::le_u32, word);
+            fill_words::<4, _>(out, data, nsmpl, n, size, end, encoding::le_u32, word);
         }
         TypedValues::Null | TypedValues::Int64(_) | TypedValues::Char(_) => {
             return Err(GetError::WrongType);
@@ -558,6 +601,43 @@ impl Record {
         if header.id_type(HeaderRecordType::Format, id) != Some(want) {
             return Err(GetError::WrongType);
         }
+        self.find_format(id)
+    }
+
+    /// Borrows an entire encoded FORMAT column by dictionary ID ([`Header::id`]).
+    ///
+    /// Returns the values in sample order and the number of values per sample,
+    /// including vector-end padding. The view uses the actual encoded type, even
+    /// if the header was changed. GT is integer encoded. An untouched record
+    /// needs neither an unpack of the other fields nor a copy into a scratch vector.
+    /// Use [`Self::get_format_i32_id`] to widen a column and normalize padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the FORMAT ID is unknown, the column is absent or
+    /// removed, there are too few samples, or the layout is not contiguous.
+    pub fn format_column(
+        &self,
+        header: &Header,
+        id: u32,
+    ) -> Result<(TypedValues<'_>, usize), GetError> {
+        if !header.id_exists(HeaderRecordType::Format, id) {
+            return Err(GetError::NotInHeader);
+        }
+        let field = self.find_format(id)?;
+        let count = header.sample_count();
+        let bytes = count
+            .checked_mul(field.size)
+            .ok_or(GetError::TooFewSamples)?;
+        let data = field.data.get(..bytes).ok_or(GetError::TooFewSamples)?;
+        let values = TypedValues::new(field.ty, data);
+        if Some(values.len()) != count.checked_mul(field.n) {
+            return Err(GetError::WrongType);
+        }
+        Ok((values, field.n))
+    }
+
+    fn find_format(&self, id: u32) -> Result<FormatView<'_>, GetError> {
         if self.unpacked & Unpack::FMT.bits() == 0 && !self.shared.is_empty() {
             if self.n_sample == 0 {
                 return Err(GetError::Absent);
@@ -565,10 +645,8 @@ impl Record {
             // Read as `unpack_fmt_core1` decodes each field.
             let mut p = 0;
             for _ in 0..self.n_fmt {
-                let (fid, used) = encoding::dec_typed_int1(&self.indiv[p..]);
-                let mut q = p + used;
-                let (n, ty, used) = encoding::dec_size(&self.indiv[q..]);
-                q += used;
+                let (fid, n, ty, used) = super::field_header(&self.indiv[p..]);
+                let q = p + used;
                 let size = ((n << encoding::type_shift(ty)) as i32).max(0) as usize;
                 let len = self.n_sample as usize * size;
                 if fid as i32 == id as i32 {
@@ -803,6 +881,129 @@ mod tests {
 
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|f| f.to_bits()).collect()
+    }
+
+    #[test]
+    fn borrow_format_column_before_and_after_unpacking() {
+        let mut h = header("Integer", "Float", "String");
+        let mut line = b"1\t3\t.\tC\tG\t.\t.\t.\tI:F\t-7,800:0.25\t.:.".to_vec();
+        let mut rec = Record::new();
+        vcf::parse(&mut h, &mut line, &mut rec).unwrap();
+        let i = h.id(b"I").unwrap();
+        let f = h.id(b"F").unwrap();
+        for unpack in [Unpack::empty(), Unpack::ALL] {
+            rec.unpack(unpack);
+            let before = rec.unpacked;
+            let (values, width) = rec.format_column(&h, i).unwrap();
+            assert_eq!(width, 2);
+            assert_eq!(values.len(), 4);
+            assert_eq!(values.int(0), Some(-7));
+            assert_eq!(values.int(1), Some(800));
+            assert_eq!(values.int(2), Some(INT32_MISSING));
+            assert_eq!(values.int(3), Some(INT32_VECTOR_END));
+            let (values, width) = rec.format_column(&h, f).unwrap();
+            assert_eq!(width, 1);
+            assert_eq!(values.float(0), Some(0.25));
+            assert!(encoding::float_is_missing(values.float(1).unwrap()));
+            assert_eq!(rec.unpacked, before);
+            assert_eq!(rec.format_column(&h, u32::MAX), Err(GetError::NotInHeader));
+        }
+    }
+
+    #[test]
+    fn dense_int8_format_words_respect_sample_count_and_sentinels() {
+        let mut data: Vec<u8> = (0..=127).collect();
+        let read = |data: &[u8], samples, out: &mut Vec<i32>| {
+            let field = FormatView {
+                ty: 1,
+                n: 2,
+                size: 2,
+                data,
+            };
+            format_words(&field, samples, out, |w| w as i32)
+        };
+        let mut out = vec![-1; 256];
+        assert_eq!(read(&data, 64, &mut out), Ok(128));
+        assert!(out.iter().copied().eq(0..128));
+        assert_eq!(read(&data, 63, &mut out), Ok(126));
+        assert!(out.iter().copied().eq(0..126));
+        assert_eq!(read(&data, 65, &mut out), Err(GetError::TooFewSamples));
+        assert!(out.iter().copied().eq(0..126));
+
+        data[60..64].copy_from_slice(&[INT8_MISSING as u8, 255, INT8_VECTOR_END as u8, 7]);
+        assert_eq!(read(&data, 64, &mut out), Ok(128));
+        assert_eq!(
+            &out[60..64],
+            &[INT32_MISSING, -1, INT32_VECTOR_END, INT32_VECTOR_END]
+        );
+        assert_eq!(out[64], 64);
+    }
+
+    #[test]
+    fn format_vectors_match_per_sample_padding_for_every_numeric_width() {
+        for (ty, width, missing, end) in [
+            (
+                1,
+                1,
+                INT8_MISSING as u8 as u32,
+                INT8_VECTOR_END as u8 as u32,
+            ),
+            (
+                2,
+                2,
+                INT16_MISSING as u16 as u32,
+                INT16_VECTOR_END as u16 as u32,
+            ),
+            (3, 4, INT32_MISSING as u32, INT32_VECTOR_END as u32),
+            (5, 4, encoding::FLOAT_MISSING, FLOAT_VECTOR_END),
+        ] {
+            let end_word = if ty == 5 {
+                FLOAT_VECTOR_END
+            } else {
+                INT32_VECTOR_END as u32
+            };
+            let missing_word = if ty == 5 {
+                encoding::FLOAT_MISSING
+            } else {
+                INT32_MISSING as u32
+            };
+            for n in [1_usize, 2, 3, 7, 23] {
+                for samples in [1, 7, 15, 16, 17, 31, 32, 33, 69] {
+                    // Dense positive integers, negative values and padding
+                    // each take different widening paths.
+                    for (negative, sentinels) in [(false, false), (true, false), (true, true)] {
+                        let mut data = Vec::new();
+                        let mut expected = Vec::new();
+                        for i in 0..samples {
+                            let mut ended = false;
+                            for j in 0..n {
+                                let (encoded, decoded) = match (i + j) % 7 {
+                                    1 if sentinels => (end, end_word),
+                                    2 if sentinels => (missing, missing_word),
+                                    4 if negative => (u32::MAX, u32::MAX),
+                                    _ => (i as u32, i as u32),
+                                };
+                                data.extend_from_slice(&encoded.to_le_bytes()[..width]);
+                                ended |= decoded == end_word;
+                                expected.push(if ended { end_word } else { decoded });
+                            }
+                        }
+                        // Only the requested samples are returned.
+                        data.resize(data.len() + width * n, 0x33);
+                        let field = FormatView {
+                            ty,
+                            n,
+                            size: width * n,
+                            data: &data,
+                        };
+                        let mut actual = vec![0; 123];
+                        let got = format_words(&field, samples, &mut actual, |word| word);
+                        assert_eq!(got, Ok(samples * n));
+                        assert_eq!(actual, expected, "type {ty}, width {n}, samples {samples}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

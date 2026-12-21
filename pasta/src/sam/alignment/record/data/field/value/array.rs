@@ -60,12 +60,49 @@ impl<'a> TryFrom<Array<'a>> for crate::sam::alignment::record_buf::data::field::
     fn try_from(array: Array<'a>) -> Result<Self, Self::Error> {
         match array {
             Array::Int8(values) => values.iter().collect::<Result<_, _>>().map(Self::Int8),
-            Array::UInt8(values) => values.iter().collect::<Result<_, _>>().map(Self::UInt8),
+            Array::UInt8(values) => {
+                let mut buf = Vec::new();
+                values.append_to(&mut buf)?;
+                Ok(Self::UInt8(buf))
+            }
             Array::Int16(values) => values.iter().collect::<Result<_, _>>().map(Self::Int16),
             Array::UInt16(values) => values.iter().collect::<Result<_, _>>().map(Self::UInt16),
             Array::Int32(values) => values.iter().collect::<Result<_, _>>().map(Self::Int32),
             Array::UInt32(values) => values.iter().collect::<Result<_, _>>().map(Self::UInt32),
             Array::Float(values) => values.iter().collect::<Result<_, _>>().map(Self::Float),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sam::alignment::record_buf::data::field::value::Array as ArrayBuf;
+
+    #[test]
+    fn byte_views_preserve_empty_values_and_iteration_errors() -> io::Result<()> {
+        for data in [Vec::new(), (0..=255).collect()] {
+            let src = ArrayBuf::UInt8(data.clone());
+            let Array::UInt8(values) = Array::from(&src) else {
+                panic!("expected unsigned bytes");
+            };
+            assert_eq!(values.as_slice(), Some(data.as_slice()));
+            assert_eq!(ArrayBuf::try_from(Array::UInt8(values))?, src);
+        }
+
+        struct Invalid;
+        impl Values<'_, u8> for Invalid {
+            fn len(&self) -> usize {
+                2
+            }
+            fn iter(&self) -> Box<dyn Iterator<Item = io::Result<u8>> + '_> {
+                Box::new([Ok(5), Err(io::ErrorKind::InvalidData.into())].into_iter())
+            }
+        }
+
+        let values = Array::UInt8(Box::new(Invalid));
+        let e = ArrayBuf::try_from(values).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        Ok(())
     }
 }

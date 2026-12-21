@@ -1422,7 +1422,7 @@ mod tests {
         };
 
         use crate::core::Region;
-        use crate::cram::io::reader::query::parallel::IN_FLIGHT_PER_WORKER;
+        use crate::util::ordered::IN_FLIGHT_PER_WORKER;
 
         /// Slices whose decoding has started.
         static STARTED: AtomicUsize = AtomicUsize::new(0);
@@ -1446,44 +1446,47 @@ mod tests {
         // While one worker sleeps, the other decodes the rest.
         let workers = NonZeroUsize::new(2).unwrap();
 
-        let mut names = Vec::new();
-        let mut merged = 0;
-        let mut most_retained = 0;
+        for extra in [None, Some(0), Some(2)] {
+            STARTED.store(0, Ordering::SeqCst);
+            reader.set_fold_read_ahead(extra);
+            let mut names = Vec::new();
+            let mut merged = 0;
+            let mut most_retained = 0;
 
-        // The first slice is slow, so the others finish first and wait for it.
-        reader.fold_queries(
-            &header,
-            &index,
-            &regions,
-            workers,
-            |acc: &mut Names, _, record| {
-                let name = record.name.as_ref().map(|n| n.to_vec()).unwrap_or_default();
+            // The first slice is slow, so the others finish first and wait for it.
+            reader.fold_queries(
+                &header,
+                &index,
+                &regions,
+                workers,
+                |acc: &mut Names, _, record| {
+                    let name = record.name.as_ref().map(|n| n.to_vec()).unwrap_or_default();
 
-                if name == b"sq0r0" {
-                    thread::sleep(Duration::from_millis(200));
-                }
+                    if name == b"sq0r0" {
+                        thread::sleep(Duration::from_millis(200));
+                    }
 
-                acc.0.push(name);
-                Ok(())
-            },
-            |acc| {
-                // Slices started and not merged before this one, this one included.
-                most_retained = most_retained.max(STARTED.load(Ordering::SeqCst) - merged);
-                merged += 1;
-                names.extend(acc.0);
-                Ok::<_, io::Error>(())
-            },
-        )?;
+                    acc.0.push(name);
+                    Ok(())
+                },
+                |acc| {
+                    // Slices started and not merged before this one, this one included.
+                    most_retained = most_retained.max(STARTED.load(Ordering::SeqCst) - merged);
+                    merged += 1;
+                    names.extend(acc.0);
+                    Ok::<_, io::Error>(())
+                },
+            )?;
 
-        assert_eq!(names.len(), 80);
-        assert!(merged > 3 * IN_FLIGHT_PER_WORKER, "{merged} slices");
+            assert_eq!(names.len(), 80);
+            assert!(merged > 3 * IN_FLIGHT_PER_WORKER, "{merged} slices");
 
-        let bound = workers.get() * IN_FLIGHT_PER_WORKER;
-        assert!(
-            most_retained <= bound,
-            "{most_retained} slices retained, bound {bound}"
-        );
-
+            let bound = workers.get() + extra.unwrap_or(workers.get() * (IN_FLIGHT_PER_WORKER - 1));
+            assert!(
+                most_retained <= bound,
+                "{most_retained} slices retained, bound {bound}"
+            );
+        }
         Ok(())
     }
 

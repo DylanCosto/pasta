@@ -1,6 +1,6 @@
 mod values;
 
-use crate::sam;
+use crate::sam::{self, alignment::record::data::field::value::array::Subtype};
 
 pub use self::values::Values;
 
@@ -16,9 +16,8 @@ pub enum Array<'c> {
 }
 
 impl Array<'_> {
-    /// Returns the BAM encoding of the array (subtype, count, and values), if its source is
-    /// well-formed.
-    pub(crate) fn as_bam_bytes(&self) -> Option<&[u8]> {
+    /// Returns the BAM encoding of the array (subtype, count, and values).
+    pub(crate) fn as_bam_bytes(&self) -> &[u8] {
         match self {
             Self::Int8(values) => values.as_bam_bytes(),
             Self::UInt8(values) => values.as_bam_bytes(),
@@ -27,6 +26,19 @@ impl Array<'_> {
             Self::Int32(values) => values.as_bam_bytes(),
             Self::UInt32(values) => values.as_bam_bytes(),
             Self::Float(values) => values.as_bam_bytes(),
+        }
+    }
+
+    /// Returns the subtype and the encoded elements.
+    pub(crate) fn raw_parts(&self) -> (Subtype, &[u8]) {
+        match self {
+            Self::Int8(v) => (Subtype::Int8, v.as_bytes()),
+            Self::UInt8(v) => (Subtype::UInt8, v.as_bytes()),
+            Self::Int16(v) => (Subtype::Int16, v.as_bytes()),
+            Self::UInt16(v) => (Subtype::UInt16, v.as_bytes()),
+            Self::Int32(v) => (Subtype::Int32, v.as_bytes()),
+            Self::UInt32(v) => (Subtype::UInt32, v.as_bytes()),
+            Self::Float(v) => (Subtype::Float, v.as_bytes()),
         }
     }
 }

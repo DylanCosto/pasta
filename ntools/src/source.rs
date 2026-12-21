@@ -128,6 +128,15 @@ impl fmt::Display for OtherFormat {
 }
 
 impl Input {
+    /// Opens an alignment input, rejecting other recognized formats.
+    pub fn open_alignment(src: &str) -> anyhow::Result<Self> {
+        let input = Self::open(src)?;
+        if let Some(other_format) = input.other_format {
+            bail!("{src}: {other_format}");
+        }
+        Ok(input)
+    }
+
     /// Opens `src` (`-` for stdin) and detects its format from its leading bytes.
     pub fn open(src: &str) -> anyhow::Result<Self> {
         let detecting = || format!("detecting the format of {src}");

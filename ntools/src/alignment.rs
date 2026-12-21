@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use pasta::bam;
+use pasta::bgzf::io::WorkerPool;
 use pasta::core::{Position, Region, region::Interval};
 use pasta::cram::{
     self as cram,
@@ -46,6 +47,8 @@ pub struct ReadOptions {
 /// A borrowed alignment record from any supported format.
 pub enum Rec<'a> {
     Bam(&'a bam::Record),
+    /// An encoded record in a borrowed batch, with the same raw bytes as `Bam`.
+    BamRef(&'a bam::RecordRef<'a>),
     Sam(&'a sam::Record),
     Buf(&'a RecordBuf),
     /// Any other record, e.g., a CRAM record decoded on a worker.
@@ -53,10 +56,19 @@ pub enum Rec<'a> {
 }
 
 impl Rec<'_> {
+    pub fn bam_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bam(r) => Some(r.as_ref()),
+            Self::BamRef(r) => Some(r.as_ref()),
+            _ => None,
+        }
+    }
+
     /// Returns the record as a format-independent trait object.
     pub fn as_dyn(&self) -> &dyn sam::alignment::Record {
         match self {
             Self::Bam(r) => *r,
+            Self::BamRef(r) => *r,
             Self::Sam(r) => *r,
             Self::Buf(r) => *r,
             Self::Dyn(r) => *r,
@@ -66,6 +78,7 @@ impl Rec<'_> {
     pub fn flags(&self) -> io::Result<Flags> {
         match self {
             Self::Bam(r) => Ok(r.flags()),
+            Self::BamRef(r) => Ok(r.flags()),
             Self::Sam(r) => r.flags(),
             Self::Buf(r) => Ok(r.flags()),
             Self::Dyn(r) => r.flags(),
@@ -76,6 +89,7 @@ impl Rec<'_> {
     pub fn mapping_quality(&self) -> io::Result<Option<u8>> {
         match self {
             Self::Bam(r) => Ok(r.mapping_quality().map(u8::from)),
+            Self::BamRef(r) => Ok(r.mapping_quality().map(u8::from)),
             Self::Sam(r) => r.mapping_quality().transpose().map(|q| q.map(u8::from)),
             Self::Buf(r) => Ok(r.mapping_quality().map(u8::from)),
             Self::Dyn(r) => r.mapping_quality().transpose().map(|q| q.map(u8::from)),
@@ -103,16 +117,14 @@ impl Rec<'_> {
     ) -> io::Result<&'r [u8]> {
         use sam::alignment::io::Write as _;
 
-        match self {
-            Self::Bam(r) => Ok(r.as_ref()),
-            _ => {
-                encoder.writer.get_mut().clear();
-                encoder
-                    .writer
-                    .write_alignment_record(header, self.as_dyn())?;
-                Ok(&encoder.writer.get_ref()[mem::size_of::<u32>()..])
-            }
+        if let Some(bytes) = self.bam_bytes() {
+            return Ok(bytes);
         }
+        encoder.writer.get_mut().clear();
+        encoder
+            .writer
+            .write_alignment_record(header, self.as_dyn())?;
+        Ok(&encoder.writer.get_ref()[mem::size_of::<u32>()..])
     }
 }
 
@@ -139,17 +151,15 @@ type BamReader = bam::io::Reader<BgzfReader<BufReader<Stream>>>;
 
 /// An open alignment reader for SAM, BAM, or CRAM.
 pub enum AlignmentReader {
-    /// A SAM reader and the input's name (`-` for stdin), which its errors name.
-    Sam(sam::io::Reader<Box<dyn BufRead + Send>>, String),
-    Bam(BamReader),
-    /// A CRAM reader, the reference repository it decodes with, where the reference comes
-    /// from, and how many worker threads decode its containers (0 for none).
-    Cram(
-        cram::io::Reader<BufReader<Stream>>,
-        fasta::Repository,
-        ReferenceSource,
-        usize,
+    /// The SAM reader, input name for errors and any pool behind the boxed reader.
+    Sam(
+        sam::io::Reader<Box<dyn BufRead + Send>>,
+        String,
+        Option<WorkerPool>,
     ),
+    Bam(BamReader),
+    /// A CRAM reader, its reference source and the number of decoder workers.
+    Cram(cram::io::Reader<BufReader<Stream>>, ReferenceSource, usize),
 }
 
 /// Where a CRAM reader's reference sequences come from.
@@ -190,18 +200,31 @@ fn warn_if_eof_marker_is_absent(stream: &Stream) {
 impl AlignmentReader {
     /// Opens `src` (`-` for stdin), detecting its format.
     pub fn open(src: &str, options: &ReadOptions) -> anyhow::Result<(Self, Option<PathBuf>)> {
-        let input = Input::open(src)?;
-
-        if let Some(other_format) = input.other_format {
-            bail!("{src}: {other_format}");
-        }
-
+        let input = Input::open_alignment(src)?;
         let path = input.path.clone();
         let reader = Self::from_input(input, options)?;
         Ok((reader, path))
     }
 
+    /// The active decompression pool, which BGZF outputs can share.
+    pub fn bgzf_pool(&self) -> Option<WorkerPool> {
+        match self {
+            Self::Sam(_, _, pool) => pool.clone(),
+            Self::Bam(bam) => bam.get_ref().worker_pool(),
+            Self::Cram(..) => None,
+        }
+    }
+
     pub fn from_input(input: Input, options: &ReadOptions) -> anyhow::Result<Self> {
+        Self::from_input_with_initial_blocks(input, options, 0)
+    }
+
+    /// Decode the given number of initial BAM blocks before starting workers.
+    pub fn from_input_with_initial_blocks(
+        input: Input,
+        options: &ReadOptions,
+        blocks: usize,
+    ) -> anyhow::Result<Self> {
         let Input {
             path,
             reader,
@@ -217,24 +240,30 @@ impl AlignmentReader {
             (Format::Bam, _) => {
                 warn_if_eof_marker_is_absent(reader.get_ref());
 
-                Self::Bam(bam::io::Reader::from(BgzfReader::new(
-                    reader,
-                    options.threads,
-                )))
+                let reader = if blocks > 0
+                    && let Some(workers) = std::num::NonZero::new(options.threads)
+                {
+                    BgzfReader::Multi(pasta::bgzf::io::MultithreadedReader::with_deferred_start(
+                        workers, blocks, reader,
+                    ))
+                } else {
+                    BgzfReader::new(reader, options.threads)
+                };
+                Self::Bam(bam::io::Reader::from(reader))
             }
             (Format::Sam, Compression::Bgzf) => {
-                let inner: Box<dyn BufRead + Send> =
-                    Box::new(BgzfReader::new(reader, options.threads));
-                Self::Sam(sam::io::Reader::new(inner), name)
+                let stream = BgzfReader::new(reader, options.threads);
+                let pool = stream.worker_pool();
+                Self::Sam(sam::io::Reader::new(Box::new(stream)), name, pool)
             }
             (Format::Sam, Compression::None) => {
                 let inner: Box<dyn BufRead + Send> = Box::new(reader);
-                Self::Sam(sam::io::Reader::new(inner), name)
+                Self::Sam(sam::io::Reader::new(inner), name, None)
             }
             (Format::Sam, Compression::Gzip) => {
                 let decoder = flate2::bufread::MultiGzDecoder::new(reader);
                 let inner: Box<dyn BufRead + Send> = Box::new(BufReader::new(decoder));
-                Self::Sam(sam::io::Reader::new(inner), name)
+                Self::Sam(sam::io::Reader::new(inner), name, None)
             }
             (Format::Cram, _) => {
                 let name = input_name(path.as_deref());
@@ -256,9 +285,8 @@ impl AlignmentReader {
 
                 Self::Cram(
                     cram::io::reader::Builder::default()
-                        .set_reference_sequence_repository(repository.clone())
+                        .set_reference_sequence_repository(repository)
                         .build_from_reader(reader),
-                    repository,
                     source,
                     options.threads,
                 )
@@ -308,21 +336,21 @@ impl AlignmentReader {
 
     pub fn read_header(&mut self) -> anyhow::Result<sam::Header> {
         let header = match self {
-            Self::Sam(r, name) => r
+            Self::Sam(r, name, _) => r
                 .read_header()
                 .with_context(|| format!("reading the header of {name}")),
             Self::Bam(r) => r.read_header().context("reading header"),
             Self::Cram(r, ..) => r.read_header().context("reading header"),
         }?;
 
-        if let Self::Cram(r, repository, ReferenceSource::Header(input), _) = self {
+        if let Self::Cram(r, ReferenceSource::Header(input), _) = self {
             let adapter = header_references(&header)?;
-            *repository = fasta::Repository::new(ExplainedReference {
+            let repository = fasta::Repository::new(ExplainedReference {
                 adapter: adapter.map(|a| Box::new(a) as Box<dyn fasta::repository::Adapter>),
                 input: input.clone(),
                 tried: Tried::Header(header_uris(&header)),
             });
-            r.set_reference_sequence_repository(repository.clone());
+            r.set_reference_sequence_repository(repository);
         }
 
         Ok(header)
@@ -350,7 +378,7 @@ impl AlignmentReader {
                     }
                 }
             }
-            Self::Sam(reader, name) => {
+            Self::Sam(reader, name, _) => {
                 // Records are normalized as HTSlib's `sam_parse1` normalizes them.
                 let mut record = sam::Record::default();
                 for n in 1_u64.. {
@@ -363,54 +391,22 @@ impl AlignmentReader {
                     }
                 }
             }
-            Self::Cram(reader, repository, _, threads)
-                if *threads > 0 && reader.required_fields().is_all() =>
-            {
-                return for_each_in_parallel(reader, repository, header, *threads, f);
+            Self::Cram(reader, _, threads) if *threads > 0 && reader.required_fields().is_all() => {
+                return for_each_in_parallel(reader, header, *threads, f);
             }
-            Self::Cram(reader, repository, ..) => {
-                // Decoding containers directly avoids converting each record to a `RecordBuf`, and
-                // encoding records as BAM lets callers use their raw BAM paths. Records with only
-                // some fields decoded are passed as they are, since their encoding would be
-                // incomplete anyway.
-                let mut container = cram::io::reader::Container::default();
+            Self::Cram(reader, ..) => {
+                // Only a complete record has a BAM representation. Pass a projection
+                // straight to the caller while the decoded slice is alive.
+                let full = reader.required_fields().is_all();
                 let mut bam_record = bam::Record::default();
-                let fields = reader.required_fields();
-                let tags = reader.required_tags().clone();
-
-                while reader.read_container(&mut container)? != 0 {
-                    let compression_header = container.compression_header()?;
-
-                    for result in container.slices() {
-                        let slice = result?;
-                        let (core_data_src, external_data_srcs) =
-                            slice.decode_blocks_for(&compression_header, fields, &tags)?;
-
-                        let records = slice.records_with_fields(
-                            repository.clone(),
-                            header,
-                            &compression_header,
-                            &core_data_src,
-                            &external_data_srcs,
-                            reader.md_nm(),
-                            fields,
-                            &tags,
-                        )?;
-
-                        for record in &records {
-                            let rec = if fields.is_all() {
-                                encode_cram_record(header, record, &mut bam_record)?;
-                                Rec::Bam(&bam_record)
-                            } else {
-                                Rec::Dyn(record)
-                            };
-
-                            if !f(rec)? {
-                                return Ok(());
-                            }
-                        }
+                reader.for_each_record_while(header, |record| {
+                    if full {
+                        encode_cram_record(header, record, &mut bam_record)?;
+                        f(Rec::Bam(&bam_record))
+                    } else {
+                        f(Rec::Dyn(record))
                     }
-                }
+                })?;
             }
         }
 
@@ -507,6 +503,12 @@ impl AlignmentReader {
 
         match (self, index) {
             (Self::Bam(reader), AlignmentIndex::Bam(index)) => {
+                // Nearby queries can revisit several BGZF blocks. Keep their
+                // bytes while preserving the caller's region order and repeated hits.
+                let nearby = queries.windows(2).any(|w| w[0].near(&w[1]));
+                reader
+                    .get_mut()
+                    .cache_nearby_blocks(if nearby { queries.len() } else { 0 });
                 for query in queries {
                     match query {
                         Query::Unmapped => {
@@ -573,7 +575,6 @@ impl AlignmentReader {
 /// BAM, and calls `f` with the records in file order until it returns `false`.
 fn for_each_in_parallel<F>(
     reader: &mut cram::io::Reader<BufReader<Stream>>,
-    repository: &fasta::Repository,
     header: &sam::Header,
     threads: usize,
     mut f: F,
@@ -595,7 +596,6 @@ where
     let result = parallel_cram::decode(
         reader,
         header,
-        repository,
         parallel_cram::Source::All,
         threads,
         |encoded: &mut Encoded, record| {
@@ -685,7 +685,28 @@ enum Query<'a> {
     },
 }
 
+pub(crate) fn nearby_regions(a: &Region, b: &Region) -> bool {
+    // Use the width of one BAI linear index interval (16,384 bases)
+    // as a hint that the two queries may revisit the same blocks.
+    let start = |r: &Region| usize::from(r.interval().start().unwrap_or(Position::MIN));
+    a.name() == b.name() && start(a).abs_diff(start(b)) < 1 << 14
+}
+
 impl Query<'_> {
+    fn region(&self) -> Option<&Region> {
+        match self {
+            Query::Unmapped => None,
+            Query::Region(r) | Query::Interval { region: r, .. } => Some(r),
+        }
+    }
+
+    fn near(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (self.region(), other.region()) else {
+            return false;
+        };
+        nearby_regions(a, b)
+    }
+
     /// Whether this query visits a record it reads. In a region set, a record is visited only
     /// while querying the first merged interval it overlaps, so each record is visited once and
     /// in file order.
@@ -809,13 +830,47 @@ impl<'a> Queries<'a> {
     }
 }
 
-/// Reads an explicit BAI or CSI index (by extension), or the one associated with `path`.
 fn read_bam_index(path: &Path, index: Option<&Path>) -> anyhow::Result<bam::Index> {
-    match index {
-        Some(index) => {
-            read_bai_or_csi(index).with_context(|| format!("reading index for {}", path.display()))
+    load_bam_index(path, index, |path, bai| {
+        if bai {
+            bam::bai::fs::read(path).map(bam::Index::Bai)
+        } else {
+            pasta::csi::fs::read(path).map(bam::Index::Csi)
         }
-        None => read_associated_index(path, &["bai", "csi"], read_bai_or_csi),
+    })
+}
+
+type QueryIndex = Box<dyn pasta::csi::BinningIndex + Send + Sync>;
+
+/// For counts the index is only queried. Keep BAI chunk pairs encoded.
+pub(crate) fn read_bam_query_index(
+    path: &Path,
+    index: Option<&Path>,
+) -> anyhow::Result<QueryIndex> {
+    load_bam_index(path, index, |path, bai| -> io::Result<QueryIndex> {
+        if bai {
+            Ok(Box::new(bam::bai::fs::read_packed(path)?))
+        } else {
+            Ok(Box::new(pasta::csi::fs::read(path)?))
+        }
+    })
+}
+
+fn load_bam_index<T>(
+    path: &Path,
+    index: Option<&Path>,
+    parse: impl Fn(&Path, bool) -> io::Result<T>,
+) -> anyhow::Result<T> {
+    let read = |path: &Path| {
+        // An explicit index can have any extension. A BAI starts with
+        // its magic number and a CSI is BGZF-compressed.
+        let mut magic = [0; 4];
+        File::open(path)?.read_exact(&mut magic)?;
+        parse(path, &magic == b"BAI\x01")
+    };
+    match index {
+        Some(index) => read(index).with_context(|| format!("reading index for {}", path.display())),
+        None => read_associated_index(path, &["bai", "csi"], read),
     }
 }
 
@@ -864,21 +919,6 @@ fn read_associated_index<T>(
         "no index for {path} (looked for {looked_for}); run \"ntools index {path}\"",
         path = path.display()
     )
-}
-
-/// Reads a BAI or CSI index, told apart by content as HTSlib does: a BAI starts with its magic
-/// number, and a CSI is BGZF-compressed.
-fn read_bai_or_csi(path: &Path) -> io::Result<bam::Index> {
-    const BAI_MAGIC: &[u8; 4] = b"BAI\x01";
-
-    let mut magic = [0; 4];
-    File::open(path)?.read_exact(&mut magic)?;
-
-    if &magic == BAI_MAGIC {
-        bam::bai::fs::read(path).map(bam::Index::Bai)
-    } else {
-        pasta::csi::fs::read(path).map(bam::Index::Csi)
-    }
 }
 
 /// The local file an `@SQ` `UR` field names, as HTSlib's `cram_populate_ref` reads it: a `file:`

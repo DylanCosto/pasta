@@ -2,6 +2,7 @@
 
 mod builder;
 pub(crate) mod frame;
+pub(crate) mod shared;
 
 pub use self::builder::Builder;
 
@@ -36,9 +37,27 @@ pub struct Reader<R> {
     // virtual position stays at its end, before any empty blocks such as the EOF marker.
     data_end: u64,
     block: Block,
+    // Only an absolute seek establishes the compressed origin. The inner
+    // reader may have been at an arbitrary offset when we received it.
+    can_rewind: bool,
+    history: super::block::History,
 }
 
 impl<R> Reader<R> {
+    /// Sets how many extra decoded blocks to retain for overlapping seeks.
+    ///
+    /// The default is zero. After the first absolute seek, up to `blocks`
+    /// previous blocks can be revisited without reading or inflating them
+    /// again. Each holds up to 64 KiB of decoded data. Blocks are retained
+    /// only as they are read. A seek outside the window discards its contents.
+    ///
+    /// While replaying earlier data, the underlying reader is ahead of the
+    /// logical position. Reducing the capacity preserves any pending blocks
+    /// until they are consumed. Use this only on streams whose bytes do not change.
+    pub fn set_seek_cache_capacity(&mut self, blocks: usize) {
+        self.history.set_capacity(blocks);
+    }
+
     /// Returns a reference to the underlying reader.
     ///
     /// # Examples
@@ -55,6 +74,9 @@ impl<R> Reader<R> {
 
     /// Returns a mutable reference to the underlying reader.
     ///
+    /// Pending cached blocks, if any, are read before consuming more from
+    /// this stream. Seeking invalidates the cache after mutable access.
+    ///
     /// # Examples
     ///
     /// ```
@@ -64,10 +86,14 @@ impl<R> Reader<R> {
     /// let _inner = reader.get_mut();
     /// ```
     pub fn get_mut(&mut self) -> &mut R {
+        self.can_rewind = false;
         &mut self.inner
     }
 
-    /// Unwraps and returns the underlying writer.
+    /// Unwraps and returns the underlying reader.
+    ///
+    /// The inner cursor can be ahead while replaying cached blocks. See
+    /// [`Self::set_seek_cache_capacity`].
     ///
     /// # Examples
     ///
@@ -138,7 +164,13 @@ where
 
         loop {
             if read_frame_into(&mut self.inner, &mut self.buf)?.is_some() {
-                f(&self.buf, &mut self.block)?;
+                if let Err(e) = f(&self.buf, &mut self.block) {
+                    // A failed inflate or CRC check may have filled some of
+                    // the block. No subsequent read may expose those bytes.
+                    block_initialize(&mut self.block, 0, 0);
+                    self.block.set_position(self.data_end);
+                    return Err(e);
+                }
 
                 self.block.set_position(self.position);
                 self.position += self.block.size();
@@ -159,11 +191,26 @@ where
 
     fn read_block(&mut self) -> io::Result<usize> {
         use self::frame::parse_block;
-        self.read_nonempty_block_with(parse_block)
+        if let Some(end) = self
+            .history
+            .advance(&mut self.block, self.can_rewind, self.position)
+        {
+            self.position = end;
+            self.data_end = end;
+            return Ok(self.block.data().len());
+        }
+        // Keep the known position only on success. An error can consume an
+        // unknown number of bytes, so the next seek must reposition the stream.
+        let can_rewind = std::mem::take(&mut self.can_rewind);
+        let n = self.read_nonempty_block_with(parse_block)?;
+        self.can_rewind = can_rewind;
+        Ok(n)
     }
 
     fn read_block_into_buf(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use self::frame::parse_block_into_buf;
+        // This leaves no decoded copy in the block buffer.
+        self.can_rewind = false;
         self.read_nonempty_block_with(|src, block| parse_block_into_buf(src, block, buf))
     }
 }
@@ -174,8 +221,10 @@ where
 {
     /// Seeks the stream to the given virtual position.
     ///
-    /// The underlying stream's cursor is first moved the the compressed position. A block is read,
-    /// decompressed, and has its own cursor moved to the uncompressed position.
+    /// After a successful seek, positions in the current block and the optional
+    /// [seek cache](Self::set_seek_cache_capacity) can be reached without
+    /// reading the underlying stream. Calling [`Self::get_mut`] forces the
+    /// next seek to reposition the underlying stream.
     ///
     /// # Examples
     ///
@@ -187,11 +236,26 @@ where
     /// # Ok::<(), io::Error>(())
     /// ```
     pub fn seek(&mut self, pos: VirtualPosition) -> io::Result<VirtualPosition> {
+        if self.can_rewind && self.block.seek_within(pos) {
+            return Ok(pos);
+        }
+        if self.can_rewind
+            && let Some(end) = self.history.seek(&mut self.block, pos)
+        {
+            self.position = end;
+            self.data_end = end;
+            return Ok(pos);
+        }
         let (cpos, upos) = pos.into();
-
-        self.inner.seek(SeekFrom::Start(cpos))?;
-        self.position = cpos;
-        self.data_end = cpos;
+        // A seek to the very next block is a sequential read. Keep
+        // the contiguous cache and any buffered input in that case.
+        if !self.can_rewind || cpos != self.position || self.block.data().len() == 0 {
+            self.can_rewind = false;
+            self.inner.seek(SeekFrom::Start(cpos))?;
+            self.history.clear();
+            self.position = cpos;
+            self.data_end = cpos;
+        }
 
         if let Err(e) = self.read_block() {
             block_initialize(&mut self.block, 0, 0);
@@ -199,6 +263,7 @@ where
             return Err(e);
         }
 
+        self.can_rewind = true;
         let data = self.block.data_mut();
 
         if usize::from(upos) <= data.len() {
@@ -239,11 +304,19 @@ impl<R> Read for Reader<R>
 where
     R: Read,
 {
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.block.data_mut().try_read_exact(buf) {
+            return Ok(buf.len());
+        }
+
         // If a new block is about to be read and the given buffer is guaranteed to be larger than
         // the next block, reading to the block buffer can be skipped. The uncompressed data is
         // decoded into the given buffer to avoid having to subsequently recopy it from the block.
-        if !self.block.data().has_remaining() && buf.len() >= BGZF_MAX_ISIZE {
+        if !self.block.data().has_remaining()
+            && buf.len() >= BGZF_MAX_ISIZE
+            && self.history.can_read_directly(self.can_rewind)
+        {
             self.read_block_into_buf(buf)
         } else {
             let mut src = self.fill_buf()?;
@@ -253,10 +326,9 @@ where
         }
     }
 
+    #[inline]
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        if let Some(src) = self.block.data().as_ref().get(..buf.len()) {
-            buf.copy_from_slice(src);
-            self.consume(src.len());
+        if self.block.data_mut().try_read_exact(buf) {
             Ok(())
         } else {
             default_read_exact(self, buf)
@@ -417,6 +489,36 @@ mod tests {
         assert_eq!(buf, b"dles");
         assert_eq!(reader.virtual_position(), eof);
 
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_seeks_preserve_buffered_blocks() -> io::Result<()> {
+        use std::io::Write;
+
+        let mut writer = crate::bgzf::io::Writer::new(Vec::new());
+        let first = writer.virtual_position();
+        writer.write_all(b"abc")?;
+        writer.flush()?;
+        let second = writer.virtual_position();
+        writer.write_all(b"def")?;
+        writer.flush()?;
+        let third = writer.virtual_position();
+        writer.write_all(b"ghi")?;
+        let mut reader = Reader::new(Cursor::new(writer.finish()?));
+        reader.set_seek_cache_capacity(2);
+        reader.seek(first)?;
+        reader.seek(second)?;
+        assert_eq!(reader.fill_buf()?, b"def");
+        let physical = reader.get_ref().position();
+        reader.seek(first)?;
+        assert_eq!(reader.get_ref().position(), physical);
+        let mut out = [0; 6];
+        reader.read_exact(&mut out)?;
+        assert_eq!(out, b"abcdef"[..]);
+        assert_eq!(reader.virtual_position(), third);
+        assert_eq!(reader.get_ref().position(), physical);
+        assert_eq!(reader.fill_buf()?, b"ghi");
         Ok(())
     }
 

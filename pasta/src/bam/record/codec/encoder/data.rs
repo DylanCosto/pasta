@@ -81,7 +81,7 @@ fn validate(src: &mut &[u8]) -> io::Result<()> {
                 // SAFETY: `buf` is nonempty.
                 let value = &buf[..buf.len() - 1];
 
-                if !value.iter().all(|b| matches!(b, b' '..=b'~')) {
+                if !crate::sam::alignment::record::data::field::value::is_valid_string(value) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "invalid string",

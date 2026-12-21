@@ -3,8 +3,6 @@ pub(crate) mod content_type;
 
 use std::{borrow::Cow, io};
 
-use flate2::Crc;
-
 use self::{compression_method::read_compression_method, content_type::read_content_type};
 use crate::cram::{
     container::block::{CompressionMethod, ContentId, ContentType},
@@ -81,20 +79,20 @@ impl<'c> Block<'c> {
 pub fn read_block<'c>(src: &mut &'c [u8]) -> io::Result<Block<'c>> {
     let original_src = *src;
 
-    let compression_method = read_compression_method(src)?;
-
-    let content_type = read_content_type(src)?;
-    let content_id = read_itf8(src)?;
-
-    let compressed_size = read_itf8_as(src)?;
-    let uncompressed_size = read_itf8_as(src)?;
+    let BlockHeader {
+        compression_method,
+        content_type,
+        content_id,
+        compressed_size,
+        uncompressed_size,
+    } = read_block_header(src)?;
 
     let data = src
         .split_off(..compressed_size)
         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
 
     let end = original_src.len() - src.len();
-    let actual_crc32 = crc32(&original_src[..end]);
+    let actual_crc32 = zflate::crc32(0, &original_src[..end]);
 
     let expected_crc32 = read_u32_le(src)?;
 
@@ -125,13 +123,25 @@ pub(crate) fn read_block_as<'c>(
     Ok(block)
 }
 
-fn crc32(buf: &[u8]) -> u32 {
-    let mut crc = Crc::new();
-    crc.update(buf);
-    crc.sum()
+pub(super) struct BlockHeader {
+    compression_method: CompressionMethod,
+    pub(super) content_type: ContentType,
+    pub(super) content_id: ContentId,
+    pub(super) compressed_size: usize,
+    uncompressed_size: usize,
 }
 
-fn validate_content_type(actual: ContentType, expected: ContentType) -> io::Result<()> {
+pub(super) fn read_block_header(src: &mut &[u8]) -> io::Result<BlockHeader> {
+    Ok(BlockHeader {
+        compression_method: read_compression_method(src)?,
+        content_type: read_content_type(src)?,
+        content_id: read_itf8(src)?,
+        compressed_size: read_itf8_as(src)?,
+        uncompressed_size: read_itf8_as(src)?,
+    })
+}
+
+pub(super) fn validate_content_type(actual: ContentType, expected: ContentType) -> io::Result<()> {
     if actual == expected {
         Ok(())
     } else {
@@ -145,6 +155,27 @@ fn validate_content_type(actual: ContentType, expected: ContentType) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc_includes_header_payload_and_tail() -> io::Result<()> {
+        // Raw external data of length 65553, with both sizes encoded as ITF8.
+        let mut bytes = vec![0, 4, 1, 0xc1, 0, 17, 0xc1, 0, 17];
+        bytes.extend((0..65553).map(|i| (i * 137) as u8));
+        let mut crc = flate2::Crc::new();
+        crc.update(&bytes);
+        let end = bytes.len();
+        bytes.extend(crc.sum().to_le_bytes());
+        let block = read_block(&mut &bytes[..])?;
+        assert_eq!(block.src, &bytes[9..end]);
+        for offset in [2, 9, 4096, end - 1, end] {
+            bytes[offset] ^= 1;
+            let e = read_block(&mut &bytes[..]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert!(e.to_string().contains("checksum mismatch"));
+            bytes[offset] ^= 1;
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_read_block() -> io::Result<()> {

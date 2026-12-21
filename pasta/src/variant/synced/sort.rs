@@ -602,8 +602,7 @@ impl Sorter {
             }
             let a = self.active[0];
             let reader = &mut readers[a];
-            super::rotate_left1(&mut reader.buffer[..=reader.nbuffer]);
-            reader.nbuffer -= 1;
+            reader.advance();
             has_line[a] = true;
             return 1;
         }
@@ -620,10 +619,8 @@ impl Sorter {
                 row.and_then(|id| (1..=reader.nbuffer).find(|&j| rec_id(&reader.buffer[j]) == id));
             match found {
                 Some(j) => {
-                    let n = reader.nbuffer;
                     reader.buffer[..=j].rotate_right(1);
-                    super::rotate_left1(&mut reader.buffer[1..=n]);
-                    reader.nbuffer -= 1;
+                    reader.shift_buffer();
                     nret += 1;
                     has_line[i] = true;
                 }

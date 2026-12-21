@@ -61,12 +61,25 @@ pub(super) fn parse_quality_scores(
 }
 
 fn is_valid(scores: &[u8]) -> bool {
-    scores.iter().all(|n| n.is_ascii_graphic())
+    scores
+        .iter()
+        .fold(true, |valid, &b| valid & b.is_ascii_graphic())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_valid() {
+        for b in 0..=u8::MAX {
+            for i in [0, 15, 32, 64] {
+                let mut scores = [b'I'; 65];
+                scores[i] = b;
+                assert_eq!(is_valid(&scores), b.is_ascii_graphic());
+            }
+        }
+    }
 
     #[test]
     fn test_parse_quality_scores() -> Result<(), ParseError> {

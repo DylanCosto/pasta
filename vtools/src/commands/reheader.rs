@@ -120,7 +120,7 @@ pub struct Args {
     )]
     _temp_prefix: Option<String>,
 
-    /// Use multithreading with INT worker threads (BCF only) [0].
+    #[arg(help = "Use multithreading with INT worker threads (BCF only) [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 

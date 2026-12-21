@@ -10,7 +10,6 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use bytes::BytesMut;
 use crossbeam_channel::{Receiver, Sender};
 
 pub use self::builder::Builder;
@@ -20,7 +19,8 @@ use super::{
 };
 
 /// The result of compressing a block, or the panic of the job that compressed it.
-type BufferedRx = Receiver<thread::Result<io::Result<FrameParts>>>;
+type Buffered = thread::Result<io::Result<EncodedFrame>>;
+type BufferedRx = Receiver<Buffered>;
 type WriteTx = Sender<Message>;
 type WriteRx = Receiver<Message>;
 
@@ -32,16 +32,25 @@ enum Message {
     Flush,
 }
 
-struct FrameParts {
-    compressed_data: Vec<u8>,
-    crc32: u32,
-    uncompressed_size: usize,
+#[derive(Default)]
+struct Buffers {
+    src: Vec<u8>,
+    dst: Vec<u8>,
+}
+
+struct EncodedFrame {
+    buffers: Buffers,
+    size: usize,
 }
 
 enum State<W> {
     Running {
         writer_handle: JoinHandle<io::Result<W>>,
         write_tx: WriteTx,
+        pool: worker::Pool,
+        spares: Receiver<Buffers>,
+        slots: Box<[(Sender<Buffered>, BufferedRx)]>,
+        next: usize,
         /// Acknowledges each [`Message::Flush`]; disconnected once the writer thread ends.
         flushed_rx: Receiver<()>,
     },
@@ -53,6 +62,10 @@ enum State<W> {
 ///
 /// This is much more basic than [`super::Writer`] but uses a thread pool to compress block data.
 ///
+/// When waiting on compression, the calling and output threads can
+/// compress queued blocks. Each such thread may allocate a compressor.
+/// This does not create additional threads.
+///
 /// A panic on a compression thread is re-raised on the calling thread by a later write, flush,
 /// or [`Self::finish`].
 ///
@@ -63,9 +76,8 @@ pub struct MultithreadedWriter<W>
 where
     W: Write + Send + 'static,
 {
-    pool: crate::util::threads::Pool,
     state: State<W>,
-    buf: BytesMut,
+    buffers: Buffers,
     compression_level: CompressionLevel,
 }
 
@@ -128,7 +140,8 @@ where
 
     /// Finishes the output stream by flushing any remaining buffers.
     ///
-    /// This shuts down the writer and deflater workers and appends the final BGZF EOF block.
+    /// Appends the final BGZF EOF block and releases this writer's workers.
+    /// Other streams can continue to use a shared pool.
     ///
     /// # Examples
     ///
@@ -153,14 +166,15 @@ where
                 write_tx,
                 ..
             } => {
+                // Release the last staging buffers even if the finished
+                // writer is kept alive. The pool and spares belong to this state.
+                self.buffers = Buffers::default();
                 drop(write_tx);
                 let result = writer_handle
                     .join()
                     .unwrap_or_else(|p| panic::resume_unwind(p));
 
                 if let Err(e) = &result {
-                    // What could not be written is dropped, and later calls fail as this one.
-                    self.buf.clear();
                     self.state = State::Done(Some((e.kind(), e.to_string())));
                 }
 
@@ -184,18 +198,18 @@ where
     }
 
     fn remaining(&self) -> usize {
-        MAX_BUF_SIZE - self.buf.len()
+        MAX_BUF_SIZE - self.buffers.src.len()
     }
 
     fn has_remaining(&self) -> bool {
-        self.buf.len() < MAX_BUF_SIZE
+        self.buffers.src.len() < MAX_BUF_SIZE
     }
 
     /// Hands the buffered data, if any, to a compression job without waiting for it.
     fn send_buffered(&mut self) -> io::Result<()> {
         if matches!(self.state, State::Done(_)) {
             Err(self.done_error())
-        } else if self.buf.is_empty() {
+        } else if self.buffers.src.is_empty() {
             Ok(())
         } else {
             self.send()
@@ -203,26 +217,47 @@ where
     }
 
     fn send(&mut self) -> io::Result<()> {
-        let State::Running { write_tx, .. } = &self.state else {
+        let State::Running {
+            write_tx,
+            pool,
+            spares,
+            slots,
+            next,
+            ..
+        } = &mut self.state
+        else {
             return Err(self.done_error());
         };
 
-        let (buffered_tx, buffered_rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = &slots[*next];
 
-        if write_tx.send(Message::Block(buffered_rx)).is_err() {
+        // The queue is full when compression or output falls behind.
+        // A queued job only needs its private one-slot result channel.
+        if write_tx.is_full() {
+            pool.try_run();
+        }
+
+        if write_tx.send(Message::Block(rx.clone())).is_err() {
             return self.finish_inner().map(|_| ());
         }
 
-        let src = self.buf.split().freeze();
+        // At most one frame is on the writer thread and the rest
+        // are in its bounded queue. A successful enqueue means the
+        // writer has consumed the previous result using this slot.
+        let buffered_tx = worker::Reply::new(tx);
+        *next = (*next + 1) % slots.len();
+
+        // Only completed writes return buffers. Never wait to reuse
+        // them, even if the output thread has stopped.
+        let spare = spares.try_recv().unwrap_or_default();
+        let buffers = mem::replace(&mut self.buffers, spare);
         let compression_level = self.compression_level;
 
-        self.pool.spawn(move || {
-            let result = worker::catch(|| {
-                worker::panic_if_marked(&src);
-                compress(&src, compression_level)
-            });
-            buffered_tx.send(result).ok();
-        });
+        pool.submit(worker::Job::Write(EncodeJob {
+            buffers,
+            compression_level,
+            buffered_tx,
+        }));
 
         Ok(())
     }
@@ -259,7 +294,7 @@ where
         }
 
         let amt = self.remaining().min(buf.len());
-        self.buf.extend_from_slice(&buf[..amt]);
+        self.buffers.src.extend_from_slice(&buf[..amt]);
 
         if !self.has_remaining() {
             self.send_buffered()?;
@@ -295,11 +330,13 @@ fn spawn_writer<W>(
     start_rx: Receiver<W>,
     write_rx: WriteRx,
     flushed_tx: Sender<()>,
+    ready: worker::ReadyJobs,
+    recycle: Sender<Buffers>,
 ) -> io::Result<JoinHandle<io::Result<W>>>
 where
     W: Write + Send + 'static,
 {
-    use super::writer::{BGZF_EOF, write_frame};
+    use super::writer::BGZF_EOF;
 
     crate::util::threads::spawn(move || {
         let mut writer = start_rx
@@ -315,18 +352,22 @@ where
                     continue;
                 }
             };
+            // A compression job cannot block on another block. Work on
+            // one before waiting for this block, keeping output in order.
+            if buffered_rx.is_empty() {
+                ready.try_run();
+            }
             // A job sends its result unless it panicked, which `worker::catch` turns into a
             // result; this thread re-raises it, and `finish` raises it again.
             let result = buffered_rx
                 .recv()
                 .map_err(|_| io::Error::other("BGZF compression job ended without a result"))?;
-            let FrameParts {
-                compressed_data,
-                crc32,
-                uncompressed_size,
-            } = result.unwrap_or_else(|p| panic::resume_unwind(p))?;
+            let EncodedFrame { mut buffers, size } =
+                result.unwrap_or_else(|p| panic::resume_unwind(p))?;
 
-            write_frame(&mut writer, &compressed_data, crc32, uncompressed_size)?;
+            writer.write_all(&buffers.dst[..size])?;
+            buffers.src.clear();
+            let _ = recycle.try_send(buffers);
         }
 
         writer.write_all(&BGZF_EOF)?;
@@ -335,23 +376,122 @@ where
     })
 }
 
-fn compress(src: &[u8], compression_level: CompressionLevel) -> io::Result<FrameParts> {
-    use crate::bgzf::deflate;
+pub(crate) struct EncodeJob {
+    buffers: Buffers,
+    compression_level: CompressionLevel,
+    buffered_tx: worker::Reply<EncodedFrame>,
+}
 
-    let mut dst = Vec::new();
-    let crc32 = deflate::encode(src, compression_level, &mut dst)?;
+impl EncodeJob {
+    pub(super) fn run(self) {
+        let Self {
+            buffers,
+            compression_level,
+            buffered_tx,
+        } = self;
+        let result = worker::catch(|| {
+            worker::panic_if_marked(&buffers.src);
+            compress(buffers, compression_level)
+        });
+        buffered_tx.send(result);
+    }
+}
 
-    Ok(FrameParts {
-        compressed_data: dst,
-        crc32,
-        uncompressed_size: src.len(),
-    })
+fn compress(mut buffers: Buffers, compression_level: CompressionLevel) -> io::Result<EncodedFrame> {
+    let size = super::writer::encode_frame(&buffers.src, compression_level, &mut buffers.dst)?;
+    Ok(EncodedFrame { buffers, size })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bgzf::io::worker::{MARKER_PANIC, PANIC_MARKER, assert_panics_with, within_timeout};
+
+    #[test]
+    fn writer_reuses_slots_across_laps_and_flushes() {
+        use std::io::Read;
+
+        for (n, shared) in [(1, false), (4, false), (1, true), (2, true), (3, true)] {
+            within_timeout(move || {
+                let n = NonZero::new(n).unwrap();
+                let mut writer = if shared {
+                    let pool = crate::bgzf::io::WorkerPool::new(n).unwrap();
+                    Builder::default()
+                        .set_worker_pool(&pool)
+                        .build_from_writer(Vec::new())
+                } else {
+                    MultithreadedWriter::with_worker_count(n, Vec::new())
+                };
+                let mut expected = Vec::new();
+                let mut block = vec![0; MAX_BUF_SIZE];
+                for i in 0..64 {
+                    block.fill(i);
+                    writer.write_all(&block).unwrap();
+                    expected.extend_from_slice(&block);
+                    if i % 13 == 0 {
+                        writer.write_all(&[i, 3, 5]).unwrap();
+                        expected.extend_from_slice(&[i, 3, 5]);
+                        writer.flush().unwrap();
+                    }
+                }
+                let encoded = writer.finish().unwrap();
+                let mut actual = Vec::new();
+                crate::bgzf::io::Reader::new(&encoded[..])
+                    .read_to_end(&mut actual)
+                    .unwrap();
+                assert!(actual == expected);
+            });
+        }
+    }
+
+    #[test]
+    fn write_failure_after_reusing_slots_reaches_the_caller() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct Sink(Arc<AtomicBool>);
+
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0.load(Ordering::Acquire) {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        within_timeout(|| {
+            let broken = Arc::new(AtomicBool::new(false));
+            let mut writer = MultithreadedWriter::with_worker_count(
+                NonZero::new(2).unwrap(),
+                Sink(Arc::clone(&broken)),
+            );
+            let block = vec![9; MAX_BUF_SIZE];
+            for _ in 0..32 {
+                writer.write_all(&block).unwrap();
+            }
+            writer.flush().unwrap();
+            broken.store(true, Ordering::Release);
+            writer.write_all(b"last").unwrap();
+            assert!(
+                writer
+                    .flush()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert!(
+                writer
+                    .finish()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            );
+        });
+    }
 
     /// A writer that panics on its first write.
     struct Panicking;
@@ -509,5 +649,54 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn written_buffers_are_reused_and_released_on_finish() -> io::Result<()> {
+        let mut writer = MultithreadedWriter::new(io::sink());
+        writer.write_all(&vec![b'a'; MAX_BUF_SIZE])?;
+        writer.flush()?;
+        // The first pair is available after the flush. The next send
+        // takes it for staging, even if the new block is still in flight.
+        writer.write_all(b"abc")?;
+        writer.flush()?;
+        assert!(writer.buffers.src.is_empty());
+        assert!(writer.buffers.src.capacity() >= MAX_BUF_SIZE);
+        assert!(writer.buffers.dst.capacity() > 0);
+        writer.finish()?;
+        assert_eq!(writer.buffers.src.capacity(), 0);
+        assert_eq!(writer.buffers.dst.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn short_flushes_and_long_blocks_match_serial_output() -> io::Result<()> {
+        use crate::bgzf::io::{Reader, Writer};
+        use std::io::Read;
+
+        let data: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        let mut expected = Vec::new();
+        let mut serial = Writer::new(Vec::new());
+        let mut parallel =
+            MultithreadedWriter::with_worker_count(NonZero::new(2).unwrap(), Vec::new());
+        // Repeatedly alternate short and full blocks. Finish enough
+        // writes for the same buffers to return many times.
+        for i in 0..96 {
+            let n = [1, MAX_BUF_SIZE, 3, MAX_BUF_SIZE + 1, 0, 17][i % 6];
+            let bytes = &data[i..][..n];
+            expected.extend_from_slice(bytes);
+            serial.write_all(bytes)?;
+            parallel.write_all(bytes)?;
+            if i % 4 != 3 {
+                serial.flush()?;
+                parallel.flush()?;
+            }
+        }
+        let actual = parallel.finish()?;
+        assert_eq!(actual, serial.finish()?);
+        let mut decoded = Vec::new();
+        Reader::new(&actual[..]).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, expected);
+        Ok(())
     }
 }

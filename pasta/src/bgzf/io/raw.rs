@@ -6,7 +6,7 @@ use std::io::{self, Read};
 
 use super::{
     reader::frame,
-    writer::{BGZF_EOF, CompressionLevel, write_frame},
+    writer::{BGZF_EOF, CompressionLevel, encode_frame},
 };
 
 /// The BGZF end-of-file marker: an empty block.
@@ -47,18 +47,19 @@ pub fn inflate_frames(frames: &[&[u8]], outs: &mut [&mut Vec<u8>]) -> Vec<io::Re
 ///
 /// # Errors
 ///
-/// Returns an error if the frame would exceed the BGZF maximum block size of 64 KiB (`data` is
-/// at most 65280 bytes in HTSlib's blocks, which always fit).
+/// Returns an error if `data` or the complete compressed frame exceeds 64 KiB.
+/// The 65280 bytes used by HTSlib always fit.
 pub fn deflate_frame(data: &[u8], level: CompressionLevel, out: &mut Vec<u8>) -> io::Result<()> {
-    use crate::bgzf::deflate;
-
-    let mut compressed = Vec::new();
-    let crc32 = deflate::encode(data, level, &mut compressed)?;
-
-    out.clear();
-    write_frame(out, &compressed, crc32, data.len())?;
-
-    Ok(())
+    match encode_frame(data, level, out) {
+        Ok(size) => {
+            out.truncate(size);
+            Ok(())
+        }
+        Err(e) => {
+            out.clear();
+            Err(e)
+        }
+    }
 }
 
 /// Returns whether a frame is the BGZF end-of-file marker block.

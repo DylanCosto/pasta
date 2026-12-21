@@ -47,7 +47,6 @@ pub(super) fn read_sequence(
     *src = rest;
 
     let dst = sequence.as_mut();
-    dst.clear();
     dst.resize(base_count, 0);
     super::decode_bases(buf, dst);
 
