@@ -93,7 +93,8 @@ pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
     if !is_eol {
         len += read_line(reader, buf)?;
     }
-    if bounds.quality_scores_end == bounds.sequence_end {
+    // Match the prefix reader even when a CRLF is cut between CR and LF.
+    if bounds.quality_scores_end == bounds.sequence_end || buf[bounds.sequence_end] == b'\r' {
         return Err(short_record());
     }
 
@@ -209,7 +210,7 @@ mod tests {
                         io::ErrorKind::InvalidData
                     );
                 }
-                for tail in [b"\n".as_slice(), b"\r\n", b"\tNM:i:1\n"] {
+                for tail in [b"\n".as_slice(), b"\r", b"\r\n", b"\r\t\n", b"\tNM:i:1\n"] {
                     let line = [prefix, tail].concat();
                     let mut src = BufReader::with_capacity(capacity, line.as_slice());
                     assert_eq!(

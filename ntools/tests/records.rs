@@ -256,18 +256,33 @@ fn view_keeps_both_outputs_ordered_when_sharing_bgzf_workers() -> std::io::Resul
         expected[i % 2].extend_from_slice(&sam[start..]);
     }
     ntools(&["view", "--no-PG", "-o", &input, "-"], &sam);
-    for n in ["1", "4"] {
+    let compressed = path("input.sam.gz");
+    let mut bgzf = pasta::bgzf::io::Writer::new(File::create(&compressed)?);
+    bgzf.write_all(&sam)?;
+    bgzf.finish()?;
+    for (src, n) in [
+        (&input, "1"),
+        (&input, "4"),
+        (&compressed, "1"),
+        (&compressed, "4"),
+    ] {
         ntools(
             &[
-                "view", "--no-PG", "-@", n, "-o", &high, "-U", &low, "-q", "30", &input,
+                "view", "--no-PG", "-@", n, "-o", &high, "-U", &low, "-q", "30", src,
             ],
             &[],
         );
         let selected = ntools(&["view", &high], &[]);
         let mut rejected = Vec::new();
         flate2::read::MultiGzDecoder::new(File::open(&low)?).read_to_end(&mut rejected)?;
-        assert!(selected.stdout == expected[0], "BAM output at {n} workers");
-        assert!(rejected == expected[1], "SAM.gz output at {n} workers");
+        assert!(
+            selected.stdout == expected[0],
+            "BAM output from {src} at {n} workers"
+        );
+        assert!(
+            rejected == expected[1],
+            "SAM.gz output from {src} at {n} workers"
+        );
     }
     Ok(())
 }
@@ -421,7 +436,7 @@ fn view_detects_a_bam_header_split_across_bgzf_blocks_on_stdin() -> std::io::Res
 fn count_rejects_a_short_final_sam_record() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let src = dir.path().join("cut.sam");
-    for tail in ["AC", "AC\n", "AC\t", "AC\t\r\n"] {
+    for tail in ["AC", "AC\n", "AC\t", "AC\t\r", "AC\t\r\n"] {
         std::fs::write(&src, format!("r\t4\t*\t0\t0\t*\t*\t0\t0\t{tail}"))?;
         for workers in ["0", "4"] {
             let output = Command::new(NTOOLS)

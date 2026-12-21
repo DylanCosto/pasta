@@ -588,7 +588,7 @@ where
     R: BufRead,
 {
     let (n, terminated) = read_to_lf(reader, |bytes| buf.extend_from_slice(bytes))?;
-    if terminated && buf.ends_with(b"\r") {
+    if terminated && n > 1 && buf.ends_with(b"\r") {
         buf.pop();
     }
     Ok(n)
@@ -655,6 +655,11 @@ mod tests {
         t(&mut buf, b"noodles\n", b"noodles")?;
         t(&mut buf, b"noodles\r\n", b"noodles")?;
         t(&mut buf, b"noodles", b"noodles")?;
+
+        // An empty suffix cannot trim a byte from an earlier field.
+        buf.push(b'\r');
+        read_line(&mut &b"\n"[..], &mut buf)?;
+        assert_eq!(buf, b"noodles\r");
 
         Ok(())
     }
