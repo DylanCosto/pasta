@@ -428,27 +428,45 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     // Short indexed requests often finish before a worker pool could
     // start. Limit synchronous work by actual blocks, regardless of depth.
     let initial_blocks = if args.regions.is_empty() { 0 } else { 8 };
-    // For full BAM to SAM scans split one worker budget between BGZF and
-    // formatting. Idle formatters can help with decompression. Parse edits
-    // here but report any errors in the same order as before.
+    // Detect the format before starting BGZF workers. Reserve the record
+    // workers now so compressed SAM shares the same budget as plain SAM.
+    // Report edit and output option errors in their original order.
+    let input = source::Input::open_alignment(&input)?;
+    let path = input.path.clone();
     let output_edits = OutputEdits::new(&args);
     let edits = Edits::new(&args);
+    let mut write_options = write_options(&args, format, reference);
+    let output = format.at_path(args.output.as_deref());
     let split_workers = read_options.threads >= 4
         && !args.count
         && !args.header_only
-        && format.at_path(args.output.as_deref()) == OutputFormat::Sam
         && args.regions.is_empty()
-        && args.bed.is_none()
+        && !args.fetch_pairs
         && args.unselected_output.is_none()
         && edits.is_none()
         && matches!(output_edits, Ok(None));
-    let bam_threads = if split_workers {
-        read_options.threads / 2
+    let bam_formatters = if split_workers
+        && input.format == Format::Bam
+        && output == OutputFormat::Sam
+        && args.bed.is_none()
+    {
+        read_options.threads /= 2;
+        NonZeroUsize::new(args.threads - read_options.threads)
     } else {
-        read_options.threads
+        None
     };
-    let (mut reader, path) =
-        AlignmentReader::open_with_bam_options(&input, &read_options, initial_blocks, bam_threads)?;
+    let sam_encoders = if split_workers
+        && input.format == Format::Sam
+        && output == OutputFormat::Bam
+        && let Ok(options) = &mut write_options
+    {
+        // A BED file on unindexed SAM is a filter on a whole-file scan.
+        reserve_sam_encoders(&mut read_options, options)
+    } else {
+        None
+    };
+    let mut reader =
+        AlignmentReader::from_input_with_initial_blocks(input, &read_options, initial_blocks)?;
     args.input_format_options.apply(&mut reader)?;
     let mut header = reader.read_header()?;
 
@@ -545,7 +563,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         program::add(header.to_mut())?;
     }
 
-    let mut write_options = write_options(&args, format, reference)?;
+    let mut write_options = write_options?;
 
     // CRAM decoding and BGZF compression share the requested workers
     // on a whole-file conversion. Most CPU time goes into deflate.
@@ -570,37 +588,6 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
             share_cram = true;
         }
     }
-
-    // For SAM input the producer normalizes records, then workers can
-    // filter and encode them while the remaining workers compress BAM.
-    // Small pools need their whole budget for compressed output.
-    let sam_encoders = if matches!(&reader, AlignmentReader::Sam(..))
-        && matches!(&traversal, Traversal::All)
-        && format.at_path(args.output.as_deref()) == OutputFormat::Bam
-        && !args.header_only
-        && output_edits.is_none()
-        && edits.is_none()
-        && args.unselected_output.is_none()
-    {
-        let n = write_options.threads;
-        let encoders = match write_options.level.get() {
-            0 if n >= 4 => n - n.div_ceil(4),
-            1 if n >= 8 => n / 3,
-            2..=6 if n >= 12 => n / 4,
-            _ => 0,
-        };
-        write_options.threads -= encoders;
-        NonZeroUsize::new(encoders)
-    } else {
-        None
-    };
-
-    let bam_formatters = match (&reader, &traversal) {
-        (AlignmentReader::Bam(_), Traversal::All) if split_workers => {
-            NonZeroUsize::new(read_options.threads - bam_threads)
-        }
-        _ => None,
-    };
 
     // Send ordered SAM text straight to the sink when the input workers
     // have already formatted it. BGZF output still needs compression.
@@ -630,12 +617,13 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         }
     }
 
-    // Reuse the input pool for BAM, or lend SAM and CRAM workers to the output pool.
-    // Leave deferred readers alone for short indexed requests.
-    let bgzf_pool = if let AlignmentReader::Bam(bam) = &reader
-        && let crate::bgzf_stream::BgzfReader::Multi(input) = bam.get_ref()
-    {
-        input.worker_pool()
+    // Reuse the active input pool even if fewer workers could start.
+    // Deferred readers stay idle for short indexed requests.
+    let bgzf_pool = if let Some(pool) = reader.bgzf_pool() {
+        if write_options.threads != 0 {
+            write_options.threads = pool.worker_count().get();
+        }
+        Some(pool)
     } else if sam_encoders.is_some() || share_cram {
         let worker_count = NonZeroUsize::new(write_options.threads).unwrap();
         let pool = pasta::bgzf::io::WorkerPool::new(worker_count)?;
@@ -685,7 +673,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     if !args.header_only {
         let parallel_kind = writer.preformatted_kind();
 
-        if let (Some(workers), Some(pool), AlignmentReader::Sam(input, name)) =
+        if let (Some(workers), Some(pool), AlignmentReader::Sam(input, name, _)) =
             (sam_encoders, bgzf_pool.as_ref(), &mut reader)
         {
             counts = write_sam_as_bam_in_parallel(
@@ -1237,6 +1225,24 @@ fn add_fai_reference_sequences(header: &mut sam::Header, path: &Path) -> anyhow:
     Ok(())
 }
 
+/// Reserve workers for SAM filtering and BAM encoding. The remaining
+/// workers serve both BGZF input and output, with help from idle encoders.
+fn reserve_sam_encoders(
+    input: &mut ReadOptions,
+    output: &mut WriteOptions,
+) -> Option<NonZeroUsize> {
+    let n = output.threads;
+    let encoders = match output.level.get() {
+        0 if n >= 4 => n - n.div_ceil(4),
+        1 if n >= 8 => n / 3,
+        2..=6 if n >= 12 => n / 4,
+        _ => 0,
+    };
+    output.threads -= encoders;
+    input.threads = output.threads;
+    NonZeroUsize::new(encoders)
+}
+
 /// The output options, with the compression level from `-u`, `-1`, or `--output-fmt-option`.
 fn write_options(
     args: &Args,
@@ -1703,7 +1709,7 @@ fn count(
 
     // Normalize placements as in a full SAM scan. The filter only inspects
     // the prefix, and can reject a read before parsing its mapping quality.
-    if let AlignmentReader::Sam(input, name) = &mut *reader
+    if let AlignmentReader::Sam(input, name, _) = &mut *reader
         && matches!(traversal, Traversal::All)
         && selector.edits.is_none()
         && selector.filter.fixed_fields_only()
@@ -2218,6 +2224,43 @@ mod output_kind_tests {
             format,
             writes_header: true,
         }
+    }
+
+    #[test]
+    fn compressed_sam_reserves_encoders_before_starting_bgzf() -> anyhow::Result<()> {
+        use super::{AlignmentReader, ReadOptions, reserve_sam_encoders, write_options};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("in.sam.gz");
+        let mut text = pasta::bgzf::io::Writer::new(std::fs::File::create(&src)?);
+        text.write_all(b"@HD\tVN:1.6\n")?;
+        text.finish()?;
+
+        for (threads, level, reserved) in [(4, 0, 3), (4, 1, 0), (8, 1, 2), (12, 6, 3)] {
+            let cli = Cli::try_parse_from([
+                "view",
+                "-@",
+                &threads.to_string(),
+                "--output-fmt-option",
+                &format!("level={level}"),
+                "in.sam.gz",
+            ])?;
+            let mut input = ReadOptions {
+                threads,
+                reference: None,
+            };
+            let mut output = write_options(&cli.args, OutputFormat::Bam, None)?;
+            let encoders = reserve_sam_encoders(&mut input, &mut output);
+            assert_eq!(encoders.map_or(0, usize::from), reserved);
+            assert_eq!(input.threads + reserved, threads);
+            assert_eq!(input.threads, output.threads);
+
+            let (reader, _) = AlignmentReader::open(src.to_str().unwrap(), &input)?;
+            let pool = reader.bgzf_pool().expect("reader retains its BGZF pool");
+            assert!(pool.worker_count().get() <= output.threads);
+        }
+        Ok(())
     }
 
     #[test]

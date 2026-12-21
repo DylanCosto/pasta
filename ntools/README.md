@@ -84,8 +84,8 @@ samtools mostly uses its threads for, ntools also formats SAM text, decodes CRAM
 (region queries a slice per task, so even one region uses every thread), encodes them, sorts,
 and fixes mates in parallel.
 
-When reading BAM, `view` shares the active BGZF worker pool with BAM
-and compressed SAM outputs that use the same worker count. This includes
+When reading BAM or BGZF-compressed SAM, `view` shares the active BGZF
+worker pool with BAM and compressed SAM outputs. This includes
 the output for rejected records (`-U`). Each stream has its own I/O thread,
 so the process can use more than `N` threads.
 
@@ -106,7 +106,9 @@ the workers between record encoding and BGZF compression. With CRAM
 input, `-@ 4` or higher and compressed output, a quarter of the workers
 decode containers, rounded up with a minimum of two.
 With SAM input, the split depends on the compression level and number
-of workers. A worker waiting for more records can also compress a block.
+of workers. With BGZF-compressed SAM input, decompression and compression
+share the workers remaining after this split. A worker waiting for more
+records can also process a BGZF block.
 The output remains in input order.
 
 A typical duplicate-marking pipeline is unchanged apart from the program name:

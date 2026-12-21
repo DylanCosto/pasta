@@ -39,6 +39,14 @@ where
             None => Self::Single(bgzf::io::Reader::new(inner)),
         }
     }
+
+    /// Returns the active workers without starting a deferred reader.
+    pub fn worker_pool(&self) -> Option<bgzf::io::WorkerPool> {
+        match self {
+            Self::Single(_) => None,
+            Self::Multi(reader) => reader.worker_pool(),
+        }
+    }
 }
 
 impl<R> Read for BgzfReader<R>

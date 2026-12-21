@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use pasta::bam;
+use pasta::bgzf::io::WorkerPool;
 use pasta::core::{Position, Region, region::Interval};
 use pasta::cram::{
     self as cram,
@@ -150,8 +151,12 @@ type BamReader = bam::io::Reader<BgzfReader<BufReader<Stream>>>;
 
 /// An open alignment reader for SAM, BAM, or CRAM.
 pub enum AlignmentReader {
-    /// A SAM reader and the input's name (`-` for stdin), which its errors name.
-    Sam(sam::io::Reader<Box<dyn BufRead + Send>>, String),
+    /// The SAM reader, input name for errors and any pool behind the boxed reader.
+    Sam(
+        sam::io::Reader<Box<dyn BufRead + Send>>,
+        String,
+        Option<WorkerPool>,
+    ),
     Bam(BamReader),
     /// A CRAM reader, its reference source and the number of decoder workers.
     Cram(cram::io::Reader<BufReader<Stream>>, ReferenceSource, usize),
@@ -195,37 +200,30 @@ fn warn_if_eof_marker_is_absent(stream: &Stream) {
 impl AlignmentReader {
     /// Opens `src` (`-` for stdin), detecting its format.
     pub fn open(src: &str, options: &ReadOptions) -> anyhow::Result<(Self, Option<PathBuf>)> {
-        Self::open_with_bam_options(src, options, 0, options.threads)
-    }
-
-    /// Set the BAM worker count and how many initial blocks to decode
-    /// before starting workers. Other formats use `options.threads`.
-    pub fn open_with_bam_options(
-        src: &str,
-        options: &ReadOptions,
-        blocks: usize,
-        bam_threads: usize,
-    ) -> anyhow::Result<(Self, Option<PathBuf>)> {
-        let input = Input::open(src)?;
-
-        if let Some(other_format) = input.other_format {
-            bail!("{src}: {other_format}");
-        }
-
+        let input = Input::open_alignment(src)?;
         let path = input.path.clone();
-        let reader = Self::from_input_with_bam_options(input, options, blocks, bam_threads)?;
+        let reader = Self::from_input(input, options)?;
         Ok((reader, path))
     }
 
-    pub fn from_input(input: Input, options: &ReadOptions) -> anyhow::Result<Self> {
-        Self::from_input_with_bam_options(input, options, 0, options.threads)
+    /// The active decompression pool, which BGZF outputs can share.
+    pub fn bgzf_pool(&self) -> Option<WorkerPool> {
+        match self {
+            Self::Sam(_, _, pool) => pool.clone(),
+            Self::Bam(bam) => bam.get_ref().worker_pool(),
+            Self::Cram(..) => None,
+        }
     }
 
-    fn from_input_with_bam_options(
+    pub fn from_input(input: Input, options: &ReadOptions) -> anyhow::Result<Self> {
+        Self::from_input_with_initial_blocks(input, options, 0)
+    }
+
+    /// Decode the given number of initial BAM blocks before starting workers.
+    pub fn from_input_with_initial_blocks(
         input: Input,
         options: &ReadOptions,
         blocks: usize,
-        bam_threads: usize,
     ) -> anyhow::Result<Self> {
         let Input {
             path,
@@ -243,29 +241,29 @@ impl AlignmentReader {
                 warn_if_eof_marker_is_absent(reader.get_ref());
 
                 let reader = if blocks > 0
-                    && let Some(workers) = std::num::NonZero::new(bam_threads)
+                    && let Some(workers) = std::num::NonZero::new(options.threads)
                 {
                     BgzfReader::Multi(pasta::bgzf::io::MultithreadedReader::with_deferred_start(
                         workers, blocks, reader,
                     ))
                 } else {
-                    BgzfReader::new(reader, bam_threads)
+                    BgzfReader::new(reader, options.threads)
                 };
                 Self::Bam(bam::io::Reader::from(reader))
             }
             (Format::Sam, Compression::Bgzf) => {
-                let inner: Box<dyn BufRead + Send> =
-                    Box::new(BgzfReader::new(reader, options.threads));
-                Self::Sam(sam::io::Reader::new(inner), name)
+                let stream = BgzfReader::new(reader, options.threads);
+                let pool = stream.worker_pool();
+                Self::Sam(sam::io::Reader::new(Box::new(stream)), name, pool)
             }
             (Format::Sam, Compression::None) => {
                 let inner: Box<dyn BufRead + Send> = Box::new(reader);
-                Self::Sam(sam::io::Reader::new(inner), name)
+                Self::Sam(sam::io::Reader::new(inner), name, None)
             }
             (Format::Sam, Compression::Gzip) => {
                 let decoder = flate2::bufread::MultiGzDecoder::new(reader);
                 let inner: Box<dyn BufRead + Send> = Box::new(BufReader::new(decoder));
-                Self::Sam(sam::io::Reader::new(inner), name)
+                Self::Sam(sam::io::Reader::new(inner), name, None)
             }
             (Format::Cram, _) => {
                 let name = input_name(path.as_deref());
@@ -338,7 +336,7 @@ impl AlignmentReader {
 
     pub fn read_header(&mut self) -> anyhow::Result<sam::Header> {
         let header = match self {
-            Self::Sam(r, name) => r
+            Self::Sam(r, name, _) => r
                 .read_header()
                 .with_context(|| format!("reading the header of {name}")),
             Self::Bam(r) => r.read_header().context("reading header"),
@@ -380,7 +378,7 @@ impl AlignmentReader {
                     }
                 }
             }
-            Self::Sam(reader, name) => {
+            Self::Sam(reader, name, _) => {
                 // Records are normalized as HTSlib's `sam_parse1` normalizes them.
                 let mut record = sam::Record::default();
                 for n in 1_u64.. {

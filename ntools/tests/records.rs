@@ -341,39 +341,46 @@ fn view_parallel_sam_input_keeps_alternative_names_counts_and_order() -> std::io
             writeln!(expected, "r{i}\t0\tref{line}")?;
         }
     }
-    fs::write(&src, data)?;
-    for (workers, level) in [
-        ("0", "level=1"),
-        ("4", "level=0"),
-        ("8", "level=1"),
-        ("12", "level=6"),
-    ] {
-        ntools(
-            &[
-                "view",
-                "--no-PG",
-                "-@",
-                workers,
-                "-q",
-                "30",
-                "-d",
-                "HP:1",
-                "--save-counts",
-                &counts,
-                "--output-fmt-option",
-                level,
-                "-o",
-                &dst,
-                &src,
-            ],
-            &[],
-        );
-        let out = ntools(&["view", "--no-PG", &dst], &[]);
-        assert!(out.stdout == expected, "{workers} workers, {level}");
-        assert_eq!(
-            fs::read_to_string(&counts)?,
-            "{\n    \"records_processed\" : 63,\n    \"records_filter_accepted\" : 42,\n    \"records_filter_rejected\" : 21\n}\n"
-        );
+    fs::write(&src, &data)?;
+    let compressed = path("reads.sam.gz");
+    let mut bgzf = pasta::bgzf::io::Writer::new(fs::File::create(&compressed)?);
+    bgzf.write_all(&data)?;
+    bgzf.finish()?;
+    for src in [&src, &compressed] {
+        for (workers, level) in [
+            ("0", "level=1"),
+            ("4", "level=0"),
+            ("4", "level=1"),
+            ("8", "level=1"),
+            ("12", "level=6"),
+        ] {
+            ntools(
+                &[
+                    "view",
+                    "--no-PG",
+                    "-@",
+                    workers,
+                    "-q",
+                    "30",
+                    "-d",
+                    "HP:1",
+                    "--save-counts",
+                    &counts,
+                    "--output-fmt-option",
+                    level,
+                    "-o",
+                    &dst,
+                    src,
+                ],
+                &[],
+            );
+            let out = ntools(&["view", "--no-PG", &dst], &[]);
+            assert!(out.stdout == expected, "{src}, {workers} workers, {level}");
+            assert_eq!(
+                fs::read_to_string(&counts)?,
+                "{\n    \"records_processed\" : 63,\n    \"records_filter_accepted\" : 42,\n    \"records_filter_rejected\" : 21\n}\n"
+            );
+        }
     }
     Ok(())
 }

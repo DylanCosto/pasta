@@ -160,6 +160,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- `ntools view` shares one BGZF pool between compressed SAM input and
+  BAM or compressed SAM output, reserving any record encoders first.
 - Whole-file CRAM readers and folds report inconsistent container and
   slice record counts, including records declared without slice landmarks.
 - Format detection handles SAM and BAM streams with fewer than four
