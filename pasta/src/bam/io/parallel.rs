@@ -29,6 +29,11 @@ use crate::{bam::Record, bgzf, core::Region, csi::BinningIndex, sam, util::order
 /// empty region. At most four unmerged results per worker are in flight. A failure stops
 /// merging in region order. Work on later regions may already have started.
 ///
+/// # Errors
+///
+/// Returns a worker startup error or the first query, read, decode, `fold`
+/// or `merge` error in region order.
+///
 /// # Examples
 ///
 /// ```no_run

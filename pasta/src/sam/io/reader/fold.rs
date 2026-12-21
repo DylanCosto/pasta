@@ -25,8 +25,12 @@ impl<R: BufRead + Send> Reader<R> {
     /// thread. Up to two extra batches can be in flight in addition to the
     /// worker count. Each targets 256 KiB or 1024 complete records, whichever comes first.
     ///
-    /// An error from `fold` discards that batch. A read error is reported after
-    /// the preceding complete records are merged. On any error the reader may
+    /// # Errors
+    ///
+    /// Returns a worker startup error or the first read, normalization, `fold`
+    /// or `merge` error in input order. A `fold` error discards its batch.
+    /// A read error is reported after the preceding complete records are
+    /// merged. On any error the reader may
     /// have consumed later records. Prefer the serial methods for interactive
     /// input or when a callback must be able to stop at an exact position.
     ///
@@ -70,6 +74,11 @@ impl<R: BufRead + Send> Reader<R> {
     /// helping an existing BGZF pool. This is useful when merging into a
     /// [`crate::bgzf::io::MultithreadedWriter`] that shares `pool`. The SAM
     /// workers are additional to the pool's background threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same startup, read, normalization and callback errors as
+    /// [`Self::fold_normalized_records`].
     pub fn fold_normalized_records_shared<T, F, M, E>(
         &mut self,
         header: &Header,

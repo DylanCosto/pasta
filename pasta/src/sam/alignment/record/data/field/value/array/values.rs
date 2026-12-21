@@ -13,8 +13,12 @@ pub trait Values<'a, N> {
         None
     }
 
-    /// Appends the values to `dst`. On an error, `dst` can contain the
-    /// valid prefix, as with [`Self::iter`].
+    /// Appends the values to `dst`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a decoding error if a value is invalid. As with [`Self::iter`],
+    /// `dst` can contain the valid prefix.
     fn append_to(&self, dst: &mut Vec<N>) -> io::Result<()>
     where
         N: Copy,

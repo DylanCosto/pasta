@@ -247,6 +247,15 @@ impl<R: Read + Send> Reader<R> {
     /// existing BGZF pool. For example, the merger can feed compressed
     /// output through a [`crate::bgzf::io::MultithreadedWriter`] using `pool`.
     /// The CRAM workers are additional to the pool's background threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same startup, read, decode and callback errors as
+    /// [`Self::fold_records`]. A failed container is never merged.
+    ///
+    /// # Panics
+    ///
+    /// A worker panic is resumed on the caller when its container is reached.
     pub fn fold_records_shared<T, F, M, E>(
         &mut self,
         header: &sam::Header,

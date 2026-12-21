@@ -37,6 +37,10 @@ where
 /// bins or to write the index back out. Both index types implement
 /// [`crate::csi::BinningIndex`].
 ///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or its BAI structure is invalid.
+///
 /// # Examples
 ///
 /// ```no_run

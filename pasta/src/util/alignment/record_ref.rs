@@ -31,7 +31,12 @@ impl<'a> RecordRef<'a> {
     /// borrowed record first when only a subset is needed.
     ///
     /// A CRAM projection cannot be undone. Use a complete projection if
-    /// the output must include every field. An error may partially update `dst`.
+    /// the output must include every field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a field cannot be decoded or a name cannot be
+    /// resolved against `header`. An error may partially update `dst`.
     pub fn decode_into(
         self,
         header: &sam::Header,

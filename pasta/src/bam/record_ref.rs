@@ -76,6 +76,10 @@ impl<'a> RecordCore<'a> {
     }
 
     /// Returns the number of stored bases (`l_seq`), or zero for an absent sequence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `l_seq` does not fit in `usize` on a 16-bit target.
     #[inline]
     pub fn sequence_len(&self) -> usize {
         let src = &self.head[READ_LENGTH_RANGE];

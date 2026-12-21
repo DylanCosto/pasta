@@ -119,6 +119,10 @@ impl ParallelReader {
 
     /// Reads the header before the first fold. Resolve reference and
     /// read group names once here and capture the result in the callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header cannot be read or decoded.
     pub fn read_header(&mut self) -> io::Result<sam::Header> {
         match &mut self.source {
             Source::Sam(reader, _) => reader.read_header(),
@@ -147,10 +151,14 @@ impl ParallelReader {
 
     /// Folds borrowed records in parallel and merges each completed batch
     /// on the calling thread in input order. Each batch starts with a fresh
-    /// `T::default()`. SAM names are normalized in input order. Errors
-    /// stop merging and can leave the input past the failed record.
+    /// `T::default()`. SAM names are normalized in input order.
     /// For just the flags and mapping quality, use [`Self::fold_flags`].
     /// Complete CRAM records can require a reference repository on the builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns worker startup, read, decoding and callback errors. An error
+    /// stops merging and can leave the input past the failed record.
     ///
     /// # Examples
     ///
@@ -218,8 +226,12 @@ impl ParallelReader {
     /// QUAL and the optional fields. For BAM it skips the body after checking the
     /// fixed fields and frame lengths. For CRAM this requests just the
     /// two fields and checks every block, independent of [`Self::set_cram_projection`].
-    /// A reference is not needed. Errors stop merging and the reader can
-    /// advance past the failed record.
+    /// A reference is not needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns worker startup, read, field decoding and callback errors.
+    /// An error stops merging and the reader can advance past the failed record.
     ///
     /// # Examples
     ///

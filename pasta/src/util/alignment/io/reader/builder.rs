@@ -154,6 +154,11 @@ impl Builder {
 
     /// Builds a whole-file reader for ordered parallel folds.
     /// The format and compression are detected unless explicitly set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened or
+    /// [`Self::build_parallel_from_reader`] fails.
     pub fn build_parallel_from_path<P: AsRef<Path>>(
         self,
         path: P,
@@ -171,6 +176,11 @@ impl Builder {
     /// ahead on a background thread. A single worker uses serial BGZF
     /// with a separate worker for the fold. Auto-detected plain gzip is
     /// decompressed sequentially before distributing record batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the prefix cannot be read or decoded, the format
+    /// and compression are incompatible, or BGZF workers cannot start.
     pub fn build_parallel_from_reader<R: Read + Send + 'static>(
         self,
         mut reader: R,
