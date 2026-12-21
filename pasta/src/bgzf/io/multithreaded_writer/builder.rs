@@ -115,7 +115,7 @@ impl Builder {
                 Err(e) => return Err(threads::StartError::new(e, writer)),
             }
         };
-        let worker_count = pool.current_num_threads();
+        let worker_count = pool.worker_count().get();
 
         // A slow block at the front of the queue must not drain all
         // compression work from the other workers. Limit queued buffers

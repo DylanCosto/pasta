@@ -357,7 +357,7 @@ impl fmt::Debug for Pool {
 pub(crate) struct Workers<J> {
     jobs: crossbeam_channel::Sender<J>,
     ready: ReadyJobs<J>,
-    thread_count: usize,
+    thread_count: NonZero<usize>,
 }
 
 /// A receiver for jobs which have not yet started. Only lend it to a
@@ -410,7 +410,7 @@ impl<J: Job> Workers<J> {
     }
 
     /// The number of threads.
-    pub(crate) fn current_num_threads(&self) -> usize {
+    pub(crate) fn worker_count(&self) -> NonZero<usize> {
         self.thread_count
     }
 
@@ -426,7 +426,7 @@ impl<J: Job> Workers<J> {
 impl Pool {
     /// The number of threads.
     pub fn current_num_threads(&self) -> usize {
-        self.0.current_num_threads()
+        self.0.worker_count().get()
     }
 
     /// Runs `job` on a thread of the pool. A job that panics aborts the process, as on a rayon
@@ -473,14 +473,16 @@ pub(crate) fn job_pool<J: Job>(
             Some(k) => crossbeam_channel::bounded(k.saturating_mul(count.get()).min(8192) + 2),
             None => crossbeam_channel::unbounded(),
         };
-        let handles = spawn_all(count.get(), |_| {
+        // A successful attempt started exactly this many workers. Dropping
+        // the handles detaches them until the last job sender is dropped.
+        let _handles = spawn_all(count.get(), |_| {
             let rx = rx.clone();
             move || run_jobs(rx)
         })?;
         Ok(Workers {
             jobs,
             ready: ReadyJobs(rx),
-            thread_count: handles.len(),
+            thread_count: count,
         })
     })
 }

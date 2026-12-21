@@ -52,8 +52,7 @@ impl WorkerPool {
 
     /// Returns the number of workers that started.
     pub fn worker_count(&self) -> NonZeroUsize {
-        NonZeroUsize::new(self.0.current_num_threads())
-            .expect("an active pool has at least one worker")
+        self.0.worker_count()
     }
 }
 

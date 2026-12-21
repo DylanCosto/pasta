@@ -311,11 +311,9 @@ where
             Ok(pool) => pool,
             Err(e) => return Err(threads::StartError::new(e, inner)),
         };
-        let worker_count = NonZero::new(pool.current_num_threads()).unwrap_or(worker_count);
-
         Ok(Self::paused(
             inner,
-            worker_count,
+            pool.worker_count(),
             Some(pool),
             INITIAL_BLOCKS,
         ))
@@ -432,8 +430,7 @@ where
             Some(pool) => pool,
             None => match worker::pool(self.worker_count) {
                 Ok(pool) => {
-                    self.worker_count =
-                        NonZero::new(pool.current_num_threads()).unwrap_or(self.worker_count);
+                    self.worker_count = pool.worker_count();
                     pool
                 }
                 Err(e) => {
