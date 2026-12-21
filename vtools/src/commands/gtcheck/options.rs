@@ -80,7 +80,10 @@ pub struct Args {
     #[arg(long = "dry-run", action = clap::ArgAction::Count)]
     dry_run: u8,
 
-    /// Phred-scaled probability of genotyping error, 0 for faster but less accurate results [40].
+    #[arg(
+        help = "Phred-scaled probability of genotyping error, 0 for faster but less accurate \
+        results [40]"
+    )]
     #[arg(short = 'E', long = "error-probability", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     error_probability: Vec<String>,
 
@@ -120,7 +123,7 @@ pub struct Args {
     #[arg(short = 'o', long = "output", value_name = "FILE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     output: Vec<String>,
 
-    /// t: plain tab-delimited text output, z: compressed [t].
+    #[arg(help = "t: plain tab-delimited text output, z: compressed [t]")]
     #[arg(short = 'O', long = "output-type", value_name = "t|z", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     output_type: Vec<String>,
 
@@ -140,7 +143,9 @@ pub struct Args {
     #[arg(short = 'R', long = "regions-file", value_name = "FILE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     regions_file: Vec<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(long = "regions-overlap", value_name = "0|1|2", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     regions_overlap: Vec<String>,
 
@@ -164,15 +169,17 @@ pub struct Args {
     #[arg(short = 'T', long = "targets-file", value_name = "FILE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     targets_file: Vec<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(long = "targets-overlap", value_name = "0|1|2", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     targets_overlap: Vec<String>,
 
-    /// Worker threads for the pair sums and decompression (a vtools addition) [0].
+    #[arg(help = "Worker threads for the pair sums and decompression (a vtools addition) [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
-    /// Which tag to use in the query file (TAG1) and the -g file (TAG2) [PL,GT].
+    #[arg(help = "Which tag to use in the query file (TAG1) and the -g file (TAG2) [PL,GT]")]
     #[arg(short = 'u', long = "use", value_name = "TAG1[,TAG2]", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     use_tags: Vec<String>,
 

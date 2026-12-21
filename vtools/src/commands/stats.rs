@@ -95,11 +95,11 @@ pub struct Args {
     #[arg(short = '1', long = "1st-allele-only")]
     first_allele_only: bool,
 
-    /// Treat as identical records with <snps|indels|both|all|some|none> [none].
+    #[arg(help = "Treat as identical records with <snps|indels|both|all|some|none> [none]")]
     #[arg(short = 'c', long = "collapse", value_name = "STRING", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     collapse: Vec<String>,
 
-    /// Depth distribution: min,max,bin size [0,500,1].
+    #[arg(help = "Depth distribution: min,max,bin size [0,500,1]")]
     #[arg(short = 'd', long = "depth", value_name = "INT,INT,INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     depth: Vec<String>,
 
@@ -170,7 +170,9 @@ pub struct Args {
     )]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(long = "regions-overlap", value_name = "0|1|2", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     regions_overlap: Vec<String>,
 
@@ -210,15 +212,17 @@ pub struct Args {
     )]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(long = "targets-overlap", value_name = "0|1|2", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     targets_overlap: Vec<String>,
 
-    /// Collect Ts/Tv stats for any tag using the given binning [0:1:100].
+    #[arg(help = "Collect Ts/Tv stats for any tag using the given binning [0:1:100]")]
     #[arg(short = 'u', long = "user-tstv", value_name = "TAG[:min:max:n]", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     user_tstv: Vec<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 

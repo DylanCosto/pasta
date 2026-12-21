@@ -59,7 +59,7 @@ pub struct Args {
     /// Input VCF/BCF file [default: stdin].
     inputs: Vec<String>,
 
-    /// Maximum memory to use [768M].
+    #[arg(help = "Maximum memory to use [768M]")]
     #[arg(
         short = 'm',
         long = "max-mem",
@@ -68,7 +68,7 @@ pub struct Args {
     )]
     max_mem: Option<String>,
 
-    /// Output file name [stdout].
+    #[arg(help = "Output file name [stdout]")]
     #[arg(
         short = 'o',
         long = "output",
@@ -78,7 +78,7 @@ pub struct Args {
     )]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(short = 'O', long = "output-type", value_name = "u|b|v|z[0-9]", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     output_type: Vec<String>,
 
@@ -100,7 +100,7 @@ pub struct Args {
     )]
     verbosity: Option<String>,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",

@@ -71,13 +71,13 @@ pub struct Args {
     /// Disable BAQ (per-Base Alignment Quality).
     #[arg(short = 'B', long = "no-BAQ", visible_alias = "no-baq", action = clap::ArgAction::Count)]
     no_baq: u8,
-    /// Adjust mapping quality [0].
+    #[arg(help = "Adjust mapping quality [0]")]
     #[arg(short = 'C', long = "adjust-MQ", visible_alias = "adjust-mq", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     adjust_mq: Vec<String>,
     /// Apply BAQ everywhere, not just in problematic regions.
     #[arg(short = 'D', long = "full-BAQ", visible_alias = "full-baq", action = clap::ArgAction::Count)]
     full_baq: u8,
-    /// Max raw per-file depth; avoids excessive memory usage [250].
+    #[arg(help = "Max raw per-file depth; avoids excessive memory usage [250]")]
     #[arg(short = 'd', long = "max-depth", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     max_depth: Vec<String>,
     /// Recalculate BAQ on the fly, ignore existing BQs.
@@ -92,16 +92,16 @@ pub struct Args {
     /// Select or exclude read groups listed in the file.
     #[arg(short = 'G', long = "read-groups", value_name = "FILE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     read_groups: Vec<String>,
-    /// Skip alignments with mapQ smaller than INT [0].
+    #[arg(help = "Skip alignments with mapQ smaller than INT [0]")]
     #[arg(short = 'q', long = "min-MQ", visible_alias = "min-mq", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     min_mq: Vec<String>,
-    /// Skip bases with baseQ/BAQ smaller than INT [1].
+    #[arg(help = "Skip bases with baseQ/BAQ smaller than INT [1]")]
     #[arg(short = 'Q', long = "min-BQ", visible_alias = "min-bq", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     min_bq: Vec<String>,
-    /// Limit baseQ/BAQ to no more than INT [60].
+    #[arg(help = "Limit baseQ/BAQ to no more than INT [60]")]
     #[arg(long = "max-BQ", visible_alias = "max-bq", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     max_bq: Vec<String>,
-    /// Use neighbour_qual + INT if less than qual [30].
+    #[arg(help = "Use neighbour_qual + INT if less than qual [30]")]
     #[arg(long = "delta-BQ", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     delta_bq: Vec<String>,
     /// Comma separated list of regions in which pileup is generated.
@@ -116,7 +116,7 @@ pub struct Args {
     /// Skip reads with all of the bits set.
     #[arg(long = "skip-all-set", visible_alias = "ls", value_name = "STR|INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     skip_all_set: Vec<String>,
-    /// Skip reads with any of the bits set [UNMAP,SECONDARY,QCFAIL,DUP].
+    #[arg(help = "Skip reads with any of the bits set [UNMAP,SECONDARY,QCFAIL,DUP]")]
     #[arg(long = "skip-any-set", visible_aliases = ["ns", "ff"], value_name = "STR|INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     skip_any_set: Vec<String>,
     /// Skip reads with all of the bits unset.
@@ -140,7 +140,7 @@ pub struct Args {
     /// Disable read-pair overlap detection.
     #[arg(short = 'x', long = "ignore-overlaps", action = clap::ArgAction::Count)]
     ignore_overlaps: u8,
-    /// Random number seed used for sampling deep regions [0].
+    #[arg(help = "Random number seed used for sampling deep regions [0]")]
     #[arg(long = "seed", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     seed: Vec<String>,
     /// Optional tags to output; '?' to list available tags.
@@ -155,54 +155,61 @@ pub struct Args {
     /// Write output to FILE [standard output].
     #[arg(long = "output", value_name = "FILE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     output: Vec<String>,
-    /// Phred-scaled gap open seq error probability [40], or with a file name, the output.
+    #[arg(
+        help = "Phred-scaled gap open seq error probability [40], or with a file name, the \
+        output"
+    )]
     #[arg(short = 'o', value_name = "INT|FILE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     o_short: Vec<String>,
-    /// Phred-scaled gap open seq error probability [40].
+    #[arg(help = "Phred-scaled gap open seq error probability [40]")]
     #[arg(long = "open-prob", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     open_prob: Vec<String>,
-    /// 'b' compressed BCF; 'u' uncompressed BCF; 'z' compressed VCF; 'v' uncompressed VCF;
-    /// 0-9 compression level [v].
+    #[arg(
+        help = "'b' compressed BCF; 'u' uncompressed BCF; 'z' compressed VCF; 'v' uncompressed \
+        VCF; 0-9 compression level [v]"
+    )]
     #[arg(short = 'O', long = "output-type", value_name = "TYPE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     output_type: Vec<String>,
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     threads: Vec<String>,
     /// Verbosity level.
     #[arg(short = 'v', long = "verbosity", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     verbosity: Vec<String>,
-    /// Automatically index the output files [off].
+    #[arg(help = "Automatically index the output files [off]")]
     #[arg(short = 'W', long = "write-index", value_name = "FMT", num_args = 0..=1, require_equals = true, default_missing_value = "", action = clap::ArgAction::Append)]
     write_index: Vec<String>,
     /// Specify platform profile (use "-X list" for details).
     #[arg(short = 'X', long = "config", value_name = "STR", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     config: Vec<String>,
-    /// Phred-scaled gap extension seq error probability [20].
+    #[arg(help = "Phred-scaled gap extension seq error probability [20]")]
     #[arg(short = 'e', long = "ext-prob", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     ext_prob: Vec<String>,
     /// Minimum fraction of gapped reads [0.05].
     #[arg(short = 'F', long = "gap-frac", value_name = "FLOAT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     gap_frac: Vec<String>,
-    /// Coefficient for homopolymer errors [500].
+    #[arg(help = "Coefficient for homopolymer errors [500]")]
     #[arg(short = 'h', long = "tandem-qual", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     tandem_qual: Vec<String>,
     /// Do not perform indel calling.
     #[arg(short = 'I', long = "skip-indels", action = clap::ArgAction::Count)]
     skip_indels: u8,
-    /// Maximum per-file depth for INDEL calling [250].
+    #[arg(help = "Maximum per-file depth for INDEL calling [250]")]
     #[arg(short = 'L', long = "max-idepth", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     max_idepth: Vec<String>,
-    /// Minimum number gapped reads for indel candidates [2].
+    #[arg(help = "Minimum number gapped reads for indel candidates [2]")]
     #[arg(short = 'm', long = "min-ireads", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     min_ireads: Vec<String>,
-    /// Maximum length of read to pass to BAQ algorithm [500].
+    #[arg(help = "Maximum length of read to pass to BAQ algorithm [500]")]
     #[arg(short = 'M', long = "max-read-len", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     max_read_len: Vec<String>,
     /// Apply -m and -F per-sample for increased sensitivity.
     #[arg(short = 'p', long = "per-sample-mF", visible_alias = "per-sample-mf", action = clap::ArgAction::Count)]
     per_sample: u8,
-    /// Comma separated list of platforms for indels [all] (accepted and ignored, as in
-    /// bcftools 1.24).
+    #[arg(
+        help = "Comma separated list of platforms for indels [all] (accepted and ignored, as in \
+        bcftools 1.24)"
+    )]
     #[arg(short = 'P', long = "platforms", value_name = "STR", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     platforms: Vec<String>,
     /// What to do with ambiguous indel reads: drop,incAD,incAD0 [drop].
@@ -217,7 +224,7 @@ pub struct Args {
     /// Ratio of score vs ref (1) or 2nd-best allele (0) [0.00].
     #[arg(long = "score-vs-ref", value_name = "FLOAT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     score_vs_ref: Vec<String>,
-    /// Approximate maximum indel size considered [110].
+    #[arg(help = "Approximate maximum indel size considered [110]")]
     #[arg(long = "indel-size", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     indel_size: Vec<String>,
     /// New EXPERIMENTAL indel calling model (diploid reference consensus).
@@ -226,7 +233,7 @@ pub struct Args {
     /// New EXPERIMENTAL indel calling model with edlib.
     #[arg(long = "indels-cns", action = clap::ArgAction::Count)]
     indels_cns: u8,
-    /// Indel-cns tuning for indel seq-qual scores [120].
+    #[arg(help = "Indel-cns tuning for indel seq-qual scores [120]")]
     #[arg(long = "seqq-offset", value_name = "INT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     seqq_offset: Vec<String>,
     /// Disable CNS mode, to use after a -X profile.

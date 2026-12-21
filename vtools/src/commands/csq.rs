@@ -88,7 +88,7 @@ pub struct Args {
     #[arg(short = 'b', long = "brief-predictions", action = clap::ArgAction::Count)]
     brief_predictions: u8,
 
-    /// Specify the genetic code table to use, 'l' to print a list [0].
+    #[arg(help = "Specify the genetic code table to use, 'l' to print a list [0]")]
     #[arg(short = 'C', long = "genetic-code", value_name = "INT|l")]
     genetic_code: Option<String>,
 
@@ -101,7 +101,7 @@ pub struct Args {
     )]
     custom_tag: Option<String>,
 
-    /// Also check transcript-level consequences after feature hits [0].
+    #[arg(help = "Also check transcript-level consequences after feature hits [0]")]
     #[arg(
         short = 'G',
         long = "greedy",
@@ -115,7 +115,7 @@ pub struct Args {
     #[arg(short = 'l', long = "local-csq")]
     local_csq: bool,
 
-    /// Maximum number of per-haplotype consequences to consider for each site [15].
+    #[arg(help = "Maximum number of per-haplotype consequences to consider for each site [15]")]
     #[arg(
         short = 'n',
         long = "ncsq",
@@ -125,7 +125,7 @@ pub struct Args {
     )]
     ncsq: Vec<String>,
 
-    /// How to handle unphased heterozygous genotypes: a|m|r|R|s [r].
+    #[arg(help = "How to handle unphased heterozygous genotypes: a|m|r|R|s [r]")]
     #[arg(
         short = 'p',
         long = "phase",
@@ -143,7 +143,9 @@ pub struct Args {
     #[arg(long = "force")]
     force: bool,
 
-    /// Unify chromosome naming by stripping a prefix in VCF,GFF,fasta, respectively [0].
+    #[arg(
+        help = "Unify chromosome naming by stripping a prefix in VCF,GFF,fasta, respectively [0]"
+    )]
     #[arg(
         long = "unify-chr-names",
         value_name = "0|LIST",
@@ -177,7 +179,10 @@ pub struct Args {
     #[arg(short = 'o', long = "output", value_name = "FILE", value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
     output: Option<PathBuf>,
 
-    /// b|u|z|v: BCF or VCF, compressed or not; t: plain tab-delimited text; 0-9: level [v].
+    #[arg(
+        help = "b|u|z|v: BCF or VCF, compressed or not; t: plain tab-delimited text; 0-9: level \
+        [v]"
+    )]
     #[arg(short = 'O', long = "output-type", value_name = "b|u|z|v|t[0-9]", action = clap::ArgAction::Append)]
     output_type: Vec<String>,
 
@@ -189,7 +194,9 @@ pub struct Args {
     #[arg(short = 'R', long = "regions-file", value_name = "FILE")]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(
         long = "regions-overlap",
         value_name = "0|1|2",
@@ -224,7 +231,9 @@ pub struct Args {
     #[arg(short = 'T', long = "targets-file", value_name = "FILE")]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(
         long = "targets-overlap",
         value_name = "0|1|2",
@@ -233,7 +242,7 @@ pub struct Args {
     )]
     targets_overlap: Vec<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(
         long = "threads",
         value_name = "INT",
@@ -242,7 +251,7 @@ pub struct Args {
     )]
     threads: Vec<String>,
 
-    /// Verbosity level 0-6 [1].
+    #[arg(help = "Verbosity level 0-6 [1]")]
     #[arg(
         short = 'v',
         long = "verbosity",
@@ -257,7 +266,7 @@ pub struct Args {
     #[arg(short = 'q', long = "quiet", hide = true, action = clap::ArgAction::Count)]
     quiet: u8,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",

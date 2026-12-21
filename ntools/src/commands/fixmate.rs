@@ -87,7 +87,7 @@ pub struct Args {
     #[arg(short = 'u')]
     uncompressed: bool,
 
-    /// Sanitize alignment fields [all].
+    #[arg(help = "Sanitize alignment fields [all]")]
     #[arg(short = 'z', long = "sanitize", default_value = "all")]
     sanitize: String,
 

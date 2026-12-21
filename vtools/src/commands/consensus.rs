@@ -120,7 +120,7 @@ pub struct Args {
     )]
     mark_snv: Vec<String>,
 
-    /// Replace regions according to the next --mask-with option [N].
+    #[arg(help = "Replace regions according to the next --mask-with option [N]")]
     #[arg(short = 'm', long = "mask", value_name = "FILE", action = clap::ArgAction::Append)]
     mask: Vec<String>,
 
@@ -157,7 +157,9 @@ pub struct Args {
     )]
     prefix: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(
         long = "regions-overlap",
         value_name = "0|1|2",
@@ -179,7 +181,7 @@ pub struct Args {
     #[arg(short = 'S', long = "samples-file", value_name = "FILE")]
     samples_file: Option<String>,
 
-    /// Use INT threads to decompress the input (a vtools addition) [0].
+    #[arg(help = "Use INT threads to decompress the input (a vtools addition) [0]")]
     #[arg(long = "threads", value_name = "INT")]
     threads: Option<String>,
 

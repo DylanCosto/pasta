@@ -57,8 +57,11 @@ pub struct Args {
     #[arg(short = 'q')]
     query: bool,
 
-    /// Reference FASTA (indexed) for re-encoding CRAM containers that are filtered or need new
-    /// read group numbers [default: the files named by the header's @SQ UR fields].
+    #[arg(
+        help = "Reference FASTA (indexed) for re-encoding CRAM containers that are filtered or \
+        need new read group numbers [default: the files named by the header's @SQ UR \
+        fields]"
+    )]
     #[arg(long = "reference")]
     reference: Option<PathBuf>,
 

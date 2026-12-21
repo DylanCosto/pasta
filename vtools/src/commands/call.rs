@@ -56,11 +56,14 @@ pub struct Args {
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(short = 'O', long = "output-type", value_name = "u|b|v|z[0-9]", action = clap::ArgAction::Append)]
     output_type: Vec<String>,
 
-    /// Predefined ploidy, 'list' to print available settings, append '?' for details [2].
+    #[arg(
+        help = "Predefined ploidy, 'list' to print available settings, append '?' for details \
+        [2]"
+    )]
     #[arg(long = "ploidy", value_name = "ASSEMBLY[?]", action = clap::ArgAction::Append)]
     ploidy: Vec<String>,
 
@@ -76,7 +79,9 @@ pub struct Args {
     #[arg(short = 'R', long = "regions-file", value_name = "FILE", action = clap::ArgAction::Append)]
     regions_file: Vec<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(
         long = "regions-overlap",
         value_name = "0|1|2",
@@ -100,7 +105,7 @@ pub struct Args {
     #[arg(short = 'T', long = "targets-file", value_name = "FILE", action = clap::ArgAction::Append)]
     targets_file: Vec<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -182,7 +187,7 @@ pub struct Args {
     )]
     verbosity: Vec<String>,
 
-    /// Automatically index the output files [off].
+    #[arg(help = "Automatically index the output files [off]")]
     #[arg(
         short = 'W',
         long = "write-index",
@@ -1265,7 +1270,7 @@ fn init_and_run(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Reads `-t`/`-T`: a file of CHROM POS [REF,ALT] targets, or regions the reader streams
+/// Reads `-t`/`-T` as a file of `CHROM POS [REF,ALT]` targets or regions the reader streams
 /// (bcftools reads -t as a file name too; a -t value that is not a file is taken as a region
 /// list here).
 fn load_targets(

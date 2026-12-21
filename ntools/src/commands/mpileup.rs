@@ -1,7 +1,7 @@
 //! `ntools mpileup`: text pileup (samtools mpileup).
 //!
 //! A port of `bam_plcmd.c` from samtools 1.24 on top of the htslib pileup engine port in
-//! [`crate::pileup`] and the BAQ port in [`crate::baq`]. Each input is read on its own thread,
+//! [`pasta::pileup`] and the BAQ port in [`pasta::pileup::baq`]. Each input is read on its own thread,
 //! and reads are filtered and realigned (BAQ) in batches across the `-@` threads, keeping their
 //! order; samtools does this work on one thread.
 

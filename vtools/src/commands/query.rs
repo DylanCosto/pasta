@@ -86,7 +86,7 @@ pub struct Args {
     #[arg(short = 'N', long = "disable-automatic-newline")]
     no_newline: bool,
 
-    /// Output file name [stdout].
+    #[arg(help = "Output file name [stdout]")]
     #[arg(
         short = 'o',
         long = "output",
@@ -114,7 +114,9 @@ pub struct Args {
     )]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(
         long = "regions-overlap",
         value_name = "0|1|2",
@@ -140,7 +142,9 @@ pub struct Args {
     )]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(
         long = "targets-overlap",
         value_name = "0|1|2",
@@ -203,7 +207,10 @@ pub struct Args {
     #[arg(long = "verbosity", value_name = "INT", allow_hyphen_values = true)]
     verbosity: Option<String>,
 
-    /// Use INT workers for decompression and eligible site queries [0] (a vtools extension).
+    #[arg(
+        help = "Use INT workers for decompression and eligible site queries [0] (a vtools \
+        extension)"
+    )]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 

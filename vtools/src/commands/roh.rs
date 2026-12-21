@@ -45,7 +45,7 @@ pub struct Args {
     /// Input VCF/BCF file (`-` or none for stdin).
     inputs: Vec<String>,
 
-    /// If AF is not known, use this allele frequency [skip].
+    #[arg(help = "If AF is not known, use this allele frequency [skip]")]
     #[arg(long = "AF-dflt", value_name = "FLOAT", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     af_dflt: Vec<String>,
 
@@ -57,7 +57,7 @@ pub struct Args {
     #[arg(long = "AF-file", value_name = "FILE", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     af_file: Vec<String>,
 
-    /// Buffer size and the number of overlapping sites, 0 for unlimited [0].
+    #[arg(help = "Buffer size and the number of overlapping sites, 0 for unlimited [0]")]
     #[arg(
         short = 'b',
         long = "buffer-size",
@@ -116,7 +116,7 @@ pub struct Args {
     )]
     output: Option<String>,
 
-    /// Output s:per-site, r:regions, z:compressed [sr].
+    #[arg(help = "Output s:per-site, r:regions, z:compressed [sr]")]
     #[arg(
         short = 'O',
         long = "output-type",
@@ -143,7 +143,9 @@ pub struct Args {
     )]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(long = "regions-overlap", value_name = "0|1|2", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     regions_overlap: Vec<String>,
 
@@ -183,11 +185,13 @@ pub struct Args {
     )]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(long = "targets-overlap", value_name = "0|1|2", action = clap::ArgAction::Append, allow_hyphen_values = true)]
     targets_overlap: Vec<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 

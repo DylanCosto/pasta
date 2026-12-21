@@ -98,7 +98,7 @@ pub struct Args {
     #[arg(short = 'H', long = "no-header", action = clap::ArgAction::Count)]
     no_header: u8,
 
-    /// Print both header and records in VCF output [default].
+    #[arg(help = "Print both header and records in VCF output [default]")]
     #[arg(long = "with-header", action = clap::ArgAction::Count)]
     with_header: u8,
 
@@ -116,7 +116,7 @@ pub struct Args {
     #[arg(long = "no-version")]
     no_version: bool,
 
-    /// Output file name [stdout].
+    #[arg(help = "Output file name [stdout]")]
     #[arg(
         short = 'o',
         long = "output",
@@ -126,7 +126,7 @@ pub struct Args {
     )]
     output: Option<PathBuf>,
 
-    /// u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v].
+    #[arg(help = "u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]")]
     #[arg(
         short = 'O',
         long = "output-type",
@@ -154,7 +154,9 @@ pub struct Args {
     )]
     regions_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [1]"
+    )]
     #[arg(
         long = "regions-overlap",
         value_name = "0|1|2",
@@ -180,7 +182,9 @@ pub struct Args {
     )]
     targets_file: Option<String>,
 
-    /// Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0].
+    #[arg(
+        help = "Include if POS in the region (0), record overlaps (1), variant overlaps (2) [0]"
+    )]
     #[arg(
         long = "targets-overlap",
         value_name = "0|1|2",
@@ -188,7 +192,7 @@ pub struct Args {
     )]
     targets_overlap: Option<String>,
 
-    /// Use multithreading with INT worker threads [0].
+    #[arg(help = "Use multithreading with INT worker threads [0]")]
     #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
     threads: Option<String>,
 
@@ -230,8 +234,11 @@ pub struct Args {
     #[arg(long = "force-samples")]
     force_samples: bool,
 
-    /// Minimum count for non-reference (nref), 1st alternate (alt1), least frequent (minor),
-    /// most frequent (major) or sum of all but most frequent (nonmajor) alleles [nref].
+    #[arg(
+        help = "Minimum count for non-reference (nref), 1st alternate (alt1), least frequent \
+        (minor), most frequent (major) or sum of all but most frequent (nonmajor) \
+        alleles [nref]"
+    )]
     #[arg(
         short = 'c',
         long = "min-ac",
@@ -373,7 +380,7 @@ pub struct Args {
     #[arg(short = 'X', long = "exclude-private")]
     exclude_private: bool,
 
-    /// Automatically index the output files [off]: csi (default) or tbi.
+    #[arg(help = "Automatically index the output files [off]: csi (default) or tbi")]
     #[arg(
         short = 'W',
         long = "write-index",

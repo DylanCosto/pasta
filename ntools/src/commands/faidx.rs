@@ -70,8 +70,10 @@ pub struct Args {
     #[arg(short = 'i', long = "reverse-complement")]
     reverse_complement: bool,
 
-    /// Strand marks added to names: rc (/rc on the reverse strand), no, sign ((+) and (-)), or
-    /// custom,<pos>,<neg>.
+    #[arg(
+        help = "Strand marks added to names: rc (/rc on the reverse strand), no, sign ((+) and \
+        (-)), or custom,<pos>,<neg>"
+    )]
     #[arg(long = "mark-strand", default_value = "rc")]
     mark_strand: String,
 
