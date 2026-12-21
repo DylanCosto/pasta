@@ -9,6 +9,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 - `benchmarks/tune.py` compares worker counts for full-file alignment
   scans and verifies the result of each run.
+- `bgzf::io::MultithreadedReader::with_buffered_batches` accepts a second
+  complete frame already in a buffered input. Both frames share a job
+  while their checksums, positions and errors remain separate.
 - `cram::io::Reader::fold_indexed_records` reads and checks whole
   containers on independent handles using a complete CRAI.
 - `bam::bai::fs::read_packed` returns a `PackedIndex` for queries and
@@ -76,6 +79,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
+- Multithreaded BGZF readers use ordered reply slots directly. Sequential
+  scalar reads allow eight outstanding frames per worker, up from four.
+  The parallel alignment reader, the `bam` scan example and `ntools`
+  BAM input enable buffered pairs. The initial reads, post-seek window
+  and 64-bit Arm decoder retain their previous limits.
 - `ntools view -c` uses a packed BAI for supported region counts. For
   repeated queries the CLI can retain up to 128 decoded BGZF blocks
   (8 MiB) to avoid inflating overlapping long reads again.

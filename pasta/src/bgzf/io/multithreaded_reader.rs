@@ -1,3 +1,5 @@
+mod batch;
+
 use std::{
     collections::VecDeque,
     io::{self, BufRead, Read, Seek, SeekFrom},
@@ -19,12 +21,44 @@ use crate::{
     util::threads,
 };
 
-/// A decompressed block or a read error, or the panic of the job or of the reader thread that
-/// produced it.
+/// A decoded buffer, a read error, or a panic from a job or the reader.
 type Buffered = thread::Result<io::Result<Buffer>>;
 type BufferedRx = Receiver<Buffered>;
-type ReadTx = Sender<BufferedRx>;
-type ReadRx = Receiver<BufferedRx>;
+type ReadTx = Vec<Sender<Buffered>>;
+
+// A result slot per buffer in flight, visited in the same order on
+// both threads. A slot can only be reused after the consumer takes the
+// old reply and returns a buffer. On EOF, dropping the reader's senders
+// disconnects the first unused slot. Outstanding jobs still own theirs.
+struct ReadRx {
+    slots: Vec<BufferedRx>,
+    next: usize,
+}
+
+impl ReadRx {
+    fn new(count: usize) -> (ReadTx, Self) {
+        let (tx, slots) = (0..count).map(|_| crossbeam_channel::bounded(1)).unzip();
+        (tx, Self { slots, next: 0 })
+    }
+
+    fn current(&self) -> &BufferedRx {
+        &self.slots[self.next]
+    }
+}
+
+impl Iterator for ReadRx {
+    type Item = Buffered;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.current().recv().ok()?;
+        self.next += 1;
+        if self.next == self.slots.len() {
+            self.next = 0;
+        }
+        Some(item)
+    }
+}
+
 type RecycleTx = Sender<Buffer>;
 type RecycleRx = Receiver<Buffer>;
 
@@ -34,19 +68,29 @@ const NON_WORKER_COUNT: usize = 2;
 // and early records without starting read-ahead for a short request.
 const INITIAL_BLOCKS: usize = 8;
 
-/// Blocks in flight per worker.
-const BLOCKS_PER_WORKER: usize = 4;
+// Sequential reads need enough work for the pool while the caller and
+// input thread are also inflating. Queries keep the smaller seek window.
+const STREAM_BLOCKS_PER_WORKER: usize = 8;
+const SEEK_BLOCKS_PER_WORKER: usize = 4;
 
-/// The most blocks one job decompresses. On 64-bit Arm, zflate's batch decoder decodes two
-/// blocks at a time on one thread, overlapping their work (on an Apple M4 Pro, long-read BAMs
-/// inflate about 25% faster, and batches of 8 do as well as larger ones); elsewhere a job takes
-/// one at a time. A job can also take a second frame when the input is
-/// slower than decompression (see [`spawn_reader`]).
+/// Decoder batch size. On 64-bit Arm, zflate's batch decoder decodes two
+/// blocks at a time on one thread, overlapping their work. Elsewhere the
+/// decoder processes one at a time, even when a job carries two frames.
 const MAX_BATCH: usize = if cfg!(target_arch = "aarch64") { 8 } else { 1 };
 
-/// The blocks in flight: enough for a batch per worker.
-fn buffer_count(worker_count: usize, max_batch: usize) -> usize {
-    worker_count * BLOCKS_PER_WORKER.max(max_batch) + NON_WORKER_COUNT
+// Bound the number of frames, including when every buffer holds a pair.
+fn buffer_count(workers: usize, max_batch: usize, grouped: bool, after_seek: bool) -> usize {
+    let per_worker = if after_seek {
+        SEEK_BLOCKS_PER_WORKER
+    } else {
+        STREAM_BLOCKS_PER_WORKER
+    };
+    let frames = workers * per_worker.max(max_batch) + NON_WORKER_COUNT;
+    if grouped {
+        frames / batch::FRAMES
+    } else {
+        frames
+    }
 }
 
 enum State<R> {
@@ -54,20 +98,32 @@ enum State<R> {
     Paused((R, Option<worker::Pool>)),
     Running {
         reader_handle: JoinHandle<R>,
-        read_rx: ReadRx,
         pool: worker::Pool,
-        recycle_tx: RecycleTx,
-        /// The buffers the reader thread has not taken, drained on pausing so that it reads no
-        /// further than it has.
-        recycle_rx: RecycleRx,
+        queues: Box<Queues>,
     },
     Done,
+}
+
+// Only an active reader needs the result and recycle channels. Keep them
+// together so a deferred reader does not carry all three channel handles.
+struct Queues {
+    read_rx: ReadRx,
+    recycle_tx: RecycleTx,
+    // Drain unused buffers on pausing so the reader stops taking frames.
+    recycle_rx: RecycleRx,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Buffer {
     buf: Vec<u8>,
     block: Block,
+    batch: Option<Box<batch::Batch>>,
+}
+
+impl Buffer {
+    fn has_pending(&self) -> bool {
+        self.batch.as_deref().is_some_and(batch::Batch::pending)
+    }
 }
 
 /// A multithreaded BGZF reader.
@@ -82,6 +138,8 @@ pub(crate) struct Buffer {
 /// exceed the worker count by up to two.
 /// Use [`Self::with_deferred_start`] to defer the pool as well or choose
 /// how many blocks to read on the calling thread.
+/// On buffered input, [`Self::with_buffered_batches`] lets the workers
+/// receive two complete frames at once.
 ///
 /// A panic of a decompression job or of the inner reader is re-raised on the calling thread when
 /// it reaches that block, or by [`Self::finish`].
@@ -114,6 +172,9 @@ pub struct MultithreadedReader<R> {
     // Idle BAM fold workers can take decompression jobs. Reserve space
     // for them only when starting the next read-ahead window.
     next_helpers: usize,
+    // Only a BufRead can tell us when another complete frame is available
+    // without waiting for input. Keep Read-only streams on the original path.
+    read_batch: Option<batch::ReadBatch<R>>,
 }
 
 impl<R> MultithreadedReader<R> {
@@ -141,7 +202,7 @@ impl<R> MultithreadedReader<R> {
             State::Paused((_, Some(pool))) => {
                 // At most double the usual window. A batched decoder
                 // already has more room per worker.
-                if self.max_batch < 2 * BLOCKS_PER_WORKER {
+                if self.max_batch < STREAM_BLOCKS_PER_WORKER {
                     self.next_helpers = helpers.get().min(self.worker_count.get());
                 }
                 Some(pool.ready_jobs())
@@ -210,25 +271,33 @@ impl<R> MultithreadedReader<R> {
     pub fn finish(&mut self) -> io::Result<R> {
         let state = mem::replace(&mut self.state, State::Done);
 
-        // Blocks read ahead, and the errors among them, are dropped as blocks still in flight are.
-        let read_ahead = mem::take(&mut self.read_ahead);
+        // The rest of the current group precedes paused and in-flight results.
+        let mut read_ahead = mem::take(&mut self.read_ahead);
+        if self.buffer.has_pending() {
+            read_ahead.push_front(Ok(Ok(mem::take(&mut self.buffer))));
+        }
 
         match state {
-            State::Paused((inner, _)) => match read_ahead_error(read_ahead) {
-                Some(e) => Err(e),
-                None => Ok(inner),
-            },
+            State::Paused((inner, _)) => {
+                match drain_results(read_ahead).unwrap_or_else(|p| panic::resume_unwind(p)) {
+                    Some(e) => Err(e),
+                    None => Ok(inner),
+                }
+            }
             State::Running {
                 reader_handle,
-                read_rx,
-                recycle_tx,
-                recycle_rx,
+                queues,
                 ..
             } => {
+                let Queues {
+                    read_rx,
+                    recycle_tx,
+                    recycle_rx,
+                } = *queues;
                 drop(recycle_tx);
                 recycle_rx.try_iter().for_each(drop);
 
-                let err = read_rx_drain(&read_rx);
+                let err = drain_results(read_ahead.into_iter().chain(read_rx));
                 let inner = reader_handle
                     .join()
                     .unwrap_or_else(|p| panic::resume_unwind(p));
@@ -382,7 +451,43 @@ where
             initial_blocks,
             max_batch: MAX_BATCH,
             next_helpers: 0,
+            read_batch: None,
         }
+    }
+
+    /// Groups complete BGZF frames already available in the input buffer.
+    ///
+    /// Call before reading from a buffered stream, e.g., a
+    /// [`BufReader`](std::io::BufReader) with a capacity of 256 KiB. The
+    /// reader can submit two frames in one job. It never waits for
+    /// another frame to complete a pair. Data, errors and virtual
+    /// positions are still delivered one block at a time.
+    ///
+    /// This affects the next asynchronous read-ahead window. The initial
+    /// synchronous reads, limited read-ahead after a seek, and the Arm
+    /// batch decoder use their usual paths.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, io::BufReader, num::NonZeroUsize};
+    /// use pasta::bgzf::io::MultithreadedReader;
+    ///
+    /// let src = BufReader::with_capacity(256 * 1024, File::open("reads.bam")?);
+    /// let reader = MultithreadedReader::try_with_worker_count(
+    ///     NonZeroUsize::new(4).unwrap(), src,
+    /// )?.with_buffered_batches();
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_buffered_batches(mut self) -> Self
+    where
+        R: BufRead,
+    {
+        if self.max_batch == 1 {
+            self.read_batch = Some(batch::read::<R>);
+        }
+        self
     }
 
     /// Returns a mutable reference to the underlying reader.
@@ -440,10 +545,19 @@ where
             },
         };
         let helpers = mem::take(&mut self.next_helpers);
-        let buffer_count = buffer_count(self.worker_count.get() + helpers, self.max_batch);
+        let after_seek = self.expand_after != 0;
+        let read_batch = self
+            .read_batch
+            .filter(|_| !after_seek && self.max_batch == 1);
+        let buffer_count = buffer_count(
+            self.worker_count.get() + helpers,
+            self.max_batch,
+            read_batch.is_some(),
+            after_seek,
+        );
         self.expand_after = self.expand_after.min(buffer_count);
 
-        let (read_tx, read_rx) = crossbeam_channel::bounded(buffer_count);
+        let (read_tx, read_rx) = ReadRx::new(buffer_count);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(buffer_count);
 
         let initial = if self.expand_after != 0 {
@@ -460,24 +574,31 @@ where
         // The reader and the pool go to the thread once it runs, so that they stay here when it
         // cannot be started.
         let (start_tx, start_rx) = crossbeam_channel::bounded(1);
-        let reader_handle =
-            match spawn_reader(start_rx, read_tx, recycle_rx.clone(), self.max_batch) {
-                Ok(handle) => handle,
-                Err(e) => {
-                    self.state = State::Paused((inner, Some(pool)));
-                    return Err(e);
-                }
-            };
+        let reader_handle = match spawn_reader(
+            start_rx,
+            read_tx,
+            recycle_rx.clone(),
+            self.max_batch,
+            read_batch,
+        ) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.state = State::Paused((inner, Some(pool)));
+                return Err(e);
+            }
+        };
         start_tx
             .send((inner, pool.clone()))
             .expect("the reader thread waits for its reader");
 
         self.state = State::Running {
             reader_handle,
-            read_rx,
             pool,
-            recycle_tx,
-            recycle_rx,
+            queues: Box::new(Queues {
+                read_rx,
+                recycle_tx,
+                recycle_rx,
+            }),
         };
 
         Ok(())
@@ -492,26 +613,24 @@ where
 
         let State::Running {
             reader_handle,
-            read_rx,
-            recycle_tx,
-            recycle_rx,
+            queues,
             pool,
         } = state
         else {
             panic!("invalid state");
         };
 
+        let Queues {
+            read_rx,
+            recycle_tx,
+            recycle_rx,
+        } = *queues;
         // Without buffers, the reader thread reads no more frames and ends.
         drop(recycle_tx);
         self.spares.extend(recycle_rx.try_iter());
 
         // The blocks read ahead (and their errors and panics) are kept, to be read in order.
-        while let Ok(buffered_rx) = read_rx.recv() {
-            let buffered = buffered_rx
-                .recv()
-                .unwrap_or_else(|_| Ok(Err(job_ended_error())));
-            self.read_ahead.push_back(buffered);
-        }
+        self.read_ahead.extend(read_rx);
 
         let inner = reader_handle
             .join()
@@ -521,9 +640,10 @@ where
     }
 
     fn recycle(&mut self, buffer: Buffer) {
-        let State::Running { recycle_tx, .. } = &self.state else {
+        let State::Running { queues, .. } = &self.state else {
             return;
         };
+        let recycle_tx = &queues.recycle_tx;
         let _ = recycle_tx.send(buffer);
         if self.expand_after == 0 {
             return;
@@ -553,12 +673,12 @@ where
         // is not necessarily known.
         let can_rewind = mem::take(&mut self.can_rewind);
         loop {
-            let next = if let Some(buffered) = self.read_ahead.pop_front() {
-                unwrap_buffered(buffered).map(Some)?
-            } else {
-                // A deferred start uses the same synchronous path as the
-                // fallback when the system cannot start a reader thread.
-                if self.initial_blocks > 0 || self.serial || self.resume().is_err() {
+            if !self.buffer.has_pending() {
+                if self.read_ahead.is_empty()
+                    && (self.initial_blocks > 0 || self.serial || self.resume().is_err())
+                {
+                    // Deferred startup and failure to start a reader thread
+                    // both use the synchronous path.
                     self.serial = self.initial_blocks == 0;
                     self.read_block_here()?;
                     if self.buffer.block.data().len() > 0 {
@@ -568,28 +688,32 @@ where
                     return Ok(());
                 }
 
-                let State::Running { read_rx, pool, .. } = &self.state else {
-                    panic!("invalid state");
+                let next = if let Some(buffered) = self.read_ahead.pop_front() {
+                    Some(unwrap_buffered(buffered)?)
+                } else {
+                    let State::Running { queues, pool, .. } = &mut self.state else {
+                        panic!("invalid state");
+                    };
+                    recv_buffer(&mut queues.read_rx, pool)?
                 };
-
-                recv_buffer(read_rx, pool)?
-            };
-
-            if let Some(mut buffer) = next {
-                buffer.block.set_position(self.position);
-                self.position += buffer.block.size();
-
-                let prev_buffer = mem::replace(&mut self.buffer, buffer);
-                self.recycle(prev_buffer);
-
-                if self.buffer.block.data().len() > 0 {
-                    self.data_end = self.position;
-                    self.can_rewind = can_rewind;
+                let Some(buffer) = next else {
+                    block_initialize(&mut self.buffer.block, 0, 0);
+                    self.buffer.block.set_position(self.data_end);
                     break;
-                }
-            } else {
-                block_initialize(&mut self.buffer.block, 0, 0);
-                self.buffer.block.set_position(self.data_end);
+                };
+                let prev = mem::replace(&mut self.buffer, buffer);
+                self.recycle(prev);
+            }
+            if let Some(batch) = &mut self.buffer.batch
+                && batch.pending()
+            {
+                batch.pop(&mut self.buffer.block, self.position)?;
+            }
+            self.buffer.block.set_position(self.position);
+            self.position += self.buffer.block.size();
+            if self.buffer.block.data().len() > 0 {
+                self.data_end = self.position;
+                self.can_rewind = can_rewind;
                 break;
             }
         }
@@ -740,6 +864,7 @@ where
         // and keep the preceding blocks available for a backward seek.
         if !self.can_rewind || cpos != self.position || self.buffer.block.data().len() == 0 {
             self.get_mut().seek(SeekFrom::Start(cpos))?;
+            self.buffer.batch = None;
             self.spares.extend(
                 self.read_ahead
                     .drain(..)
@@ -786,22 +911,11 @@ where
 /// # Panics
 ///
 /// Re-raises the panic of the job that decompressed the block or of the reader thread.
-fn recv_buffer(read_rx: &ReadRx, pool: &worker::Pool) -> io::Result<Option<Buffer>> {
-    let Ok(buffered_rx) = read_rx.recv() else {
-        return Ok(None);
-    };
-
-    // Each job already has a frame and a private one-slot result
-    // channel. It can finish without the reader consuming another
-    // result. Errors and panics still arrive in file order.
-    if buffered_rx.is_empty() {
+fn recv_buffer(read_rx: &mut ReadRx, pool: &worker::Pool) -> io::Result<Option<Buffer>> {
+    if read_rx.current().is_empty() {
         pool.try_run();
     }
-
-    // Every job sends its result, a panic included.
-    let buffered = buffered_rx.recv().map_err(|_| job_ended_error())?;
-
-    unwrap_buffered(buffered).map(Some)
+    read_rx.next().map(unwrap_buffered).transpose()
 }
 
 /// Returns the block, or its read error.
@@ -815,27 +929,6 @@ fn unwrap_buffered(buffered: Buffered) -> io::Result<Buffer> {
 
 fn job_ended_error() -> io::Error {
     io::Error::other("BGZF decompression job ended without a result")
-}
-
-/// Returns the first read error of blocks read ahead.
-///
-/// # Panics
-///
-/// Re-raises the first panic among them.
-fn read_ahead_error(read_ahead: VecDeque<Buffered>) -> Option<io::Error> {
-    let mut err = None;
-
-    for buffered in read_ahead {
-        match buffered {
-            Ok(Err(e)) => {
-                err.get_or_insert(e);
-            }
-            Err(p) => panic::resume_unwind(p),
-            Ok(Ok(_)) => {}
-        }
-    }
-
-    err
 }
 
 /// A frame read, and the channel for its block (or its error, or the panic of its job).
@@ -852,8 +945,14 @@ impl DecodeJob {
         match self {
             Self::One((mut buffer, reply)) => {
                 let result = worker::catch(|| {
-                    super::reader::frame::parse_block(&buffer.buf, &mut buffer.block)?;
-                    worker::panic_if_marked(buffer.block.data().as_ref());
+                    if let Some(batch) = &mut buffer.batch
+                        && batch.pending()
+                    {
+                        batch.decode(&buffer.buf, &mut buffer.block);
+                    } else {
+                        super::reader::frame::parse_block(&buffer.buf, &mut buffer.block)?;
+                        worker::panic_if_marked(buffer.block.data().as_ref());
+                    }
                     Ok(buffer)
                 });
                 reply.send(result);
@@ -927,16 +1026,17 @@ impl Pairs {
 }
 
 /// Starts the thread that reads frames and hands them to the pool, once it is sent the reader and
-/// the pool on `start_rx`. For the batch decoder a job takes up to
-/// `max_batch` frames already queued. The single-block decoder usually
-/// sends one job per frame. With ample spare buffers a worker can take
-/// the next frame without waking another thread. Neither path waits for
-/// input to fill a batch, even when reading from a pipe.
+/// the pool on `start_rx`. The Arm decoder takes up to `max_batch`
+/// frames already queued. The scalar decoder can take a buffered pair
+/// as one job. On a plain stream with ample spare buffers a worker can
+/// take the next frame without waking another thread. No path waits
+/// for input to fill a batch.
 fn spawn_reader<R>(
     start_rx: Receiver<(R, worker::Pool)>,
     read_tx: ReadTx,
     recycle_rx: RecycleRx,
     max_batch: usize,
+    read_batch: Option<batch::ReadBatch<R>>,
 ) -> io::Result<JoinHandle<R>>
 where
     R: Read + Send + 'static,
@@ -949,19 +1049,13 @@ where
             .expect("the reader and the pool are sent once the thread runs");
         let (work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
         let ready = pool.ready_jobs();
-        // One result slot per buffer in flight. The consumer releases a
-        // buffer only after receiving the oldest result, so the next lap
-        // never reuses a channel before the previous result was taken.
-        let capacity = recycle_rx.capacity().expect("bounded buffer queue");
-        let slots: Vec<_> = (0..capacity)
-            .map(|_| crossbeam_channel::bounded(1))
-            .collect();
+        let capacity = read_tx.len();
         let mut pairs = Pairs::default();
         // Only pair frames while spare buffers persist. Once the reader
         // catches up, use all available workers for at least eight laps.
         let cooldown = capacity.saturating_mul(8);
         let mut wait = cooldown;
-        for (tx, rx) in slots.iter().cycle() {
+        for tx in read_tx.iter().cycle() {
             // No free buffer. The consumer may be waiting for decompression,
             // so run one queued job before blocking on a recycled buffer.
             wait = wait.saturating_sub(1);
@@ -975,7 +1069,14 @@ where
                 break;
             };
             // A panic of the inner reader is sent like a read error, and ends reading.
-            let error = match worker::catch(|| read_frame_into(&mut reader, &mut buffer.buf)) {
+            let error = match worker::catch(|| match read_batch {
+                Some(read) => read(&mut reader, &mut buffer),
+                None => {
+                    // A seek may have reclaimed a partially consumed group.
+                    buffer.batch = None;
+                    read_frame_into(&mut reader, &mut buffer.buf)
+                }
+            }) {
                 Ok(Ok(Some(()))) => None,
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => Some(Ok(Err(e))),
@@ -984,12 +1085,13 @@ where
 
             if let Some(error) = error {
                 let _ = tx.send(error);
-                let _ = read_tx.send(rx.clone());
                 break;
             }
 
             let buffered_tx = Reply::new(tx);
-            if max_batch == 1 {
+            if read_batch.is_some() {
+                pool.submit(worker::Job::Read(DecodeJob::One((buffer, buffered_tx))));
+            } else if max_batch == 1 {
                 if let Some(job) = pairs.job((buffer, buffered_tx), wait == 0, capacity) {
                     pool.submit(worker::Job::Read(job));
                 }
@@ -1002,10 +1104,6 @@ where
                     work_rx.clone(),
                     max_batch,
                 )));
-            }
-
-            if read_tx.send(rx.clone()).is_err() {
-                break;
             }
         }
 
@@ -1060,21 +1158,30 @@ fn decode_queued(work_rx: &Receiver<Work>, max_batch: usize) {
     }
 }
 
-/// Waits for the blocks still being read and returns the first read error, or the first panic of
-/// a job or of the reader thread.
-fn read_rx_drain(read_rx: &ReadRx) -> thread::Result<Option<io::Error>> {
+/// Drain every reply before joining the reader. As with individual jobs,
+/// report the first panic, or the first I/O error if no job panicked.
+fn drain_results(results: impl IntoIterator<Item = Buffered>) -> thread::Result<Option<io::Error>> {
     let mut err = None;
     let mut panic = None;
 
-    while let Ok(buffered_rx) = read_rx.recv() {
-        match buffered_rx.recv() {
-            Ok(Ok(Err(e))) => {
-                err.get_or_insert(e);
+    let mut check = |result: thread::Result<io::Result<()>>| match result {
+        Ok(Err(e)) => {
+            err.get_or_insert(e);
+        }
+        Err(p) => {
+            panic.get_or_insert(p);
+        }
+        Ok(Ok(())) => {}
+    };
+    for result in results {
+        match result {
+            Ok(Ok(buffer)) => {
+                if let Some(batch) = buffer.batch {
+                    batch.drain().for_each(&mut check);
+                }
             }
-            Ok(Err(p)) => {
-                panic.get_or_insert(p);
-            }
-            Ok(Ok(Ok(_))) | Err(_) => {}
+            Ok(Err(e)) => check(Ok(Err(e))),
+            Err(p) => check(Err(p)),
         }
     }
 
@@ -1098,6 +1205,18 @@ mod tests {
     fn paired_work() -> (Work, BufferedRx) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         ((Buffer::default(), Reply::new(&tx)), rx)
+    }
+
+    #[test]
+    fn grouping_preserves_the_frame_budget() {
+        for n in [1, 2, 16] {
+            let single = buffer_count(n, 1, false, false);
+            let paired = buffer_count(n, 1, true, false);
+            assert_eq!(paired * batch::FRAMES, single);
+            assert_eq!(single, n * 8 + NON_WORKER_COUNT);
+            assert_eq!(buffer_count(n, 1, false, true), n * 4 + NON_WORKER_COUNT);
+            assert_eq!(buffer_count(n, 8, false, false), single);
+        }
     }
 
     #[test]
@@ -1222,14 +1341,18 @@ mod tests {
         assert!(bad_cpos < crc_at);
 
         for workers in [1, 2, 4] {
-            for max_batch in [1, 3, 8] {
-                let what = format!("{workers} workers, batches of {max_batch}");
+            for (max_batch, grouped) in [(1, false), (1, true), (3, false), (8, false)] {
+                let what = format!("{workers} workers, batches of {max_batch}, grouped={grouped}");
                 let workers = NonZero::new(workers).unwrap();
                 let reader = |data: &[u8]| {
                     let mut r =
                         MultithreadedReader::with_worker_count(workers, Cursor::new(data.to_vec()));
                     r.max_batch = max_batch;
-                    r
+                    if grouped {
+                        r.with_buffered_batches()
+                    } else {
+                        r
+                    }
                 };
 
                 let mut r = reader(&good);
@@ -1465,14 +1588,15 @@ mod tests {
             {
                 use std::time::{Duration, Instant};
 
-                let State::Running { read_rx, .. } = &reader.state else {
+                let State::Running { queues, .. } = &reader.state else {
                     panic!("read-ahead did not start");
                 };
+                let read_rx = &queues.read_rx;
                 let mut select = crossbeam_channel::Select::new();
-                select.recv(read_rx);
+                select.recv(read_rx.current());
                 let deadline = Instant::now() + Duration::from_secs(30);
                 // Readiness notifications can be spurious.
-                while read_rx.is_empty() {
+                while read_rx.current().is_empty() {
                     assert!(Instant::now() < deadline, "no frame queued before pause");
                     select
                         .ready_deadline(deadline)
@@ -1686,12 +1810,15 @@ mod tests {
                 writer.flush()?;
             }
             let encoded = writer.finish()?;
-            for batch in [1, 8] {
+            for (batch, grouped) in [(1, false), (1, true), (8, false)] {
                 let mut reader = MultithreadedReader::with_worker_count(
                     NonZero::new(2).unwrap(),
                     io::Cursor::new(encoded.clone()),
                 );
                 reader.max_batch = batch;
+                if grouped {
+                    reader = reader.with_buffered_batches();
+                }
                 let mut pair = [0; 2];
                 for i in 0..400u16 {
                     if i % 73 == 28 {

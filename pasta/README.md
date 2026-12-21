@@ -169,6 +169,21 @@ template length. It skips parsing the variable fields. Use
 `for_each_core_while` to stop at a record boundary, or `record.core()`
 to get the same view from a `RecordRef`.
 
+The `bam` example uses a 256 KiB `BufReader` and calls
+`bgzf::io::MultithreadedReader::with_buffered_batches` before reading.
+If the next frame is already complete in the input buffer, a single
+job can carry both frames. The reader checks the CRC and reports the
+virtual position of each block separately. It never waits for a second
+frame to complete a pair. The parallel alignment reader and `ntools`
+BAM input also use this option. On 64-bit Arm the decoder keeps its
+existing batch strategy.
+
+For a sequential scan, allow up to eight outstanding frames per worker
+plus two for the caller and input thread. A frame holds up to 64 KiB of
+compressed bytes and 64 KiB of decoded bytes. The reader can also
+reserve room for idle record workers helping with decompression.
+Short reads and indexed seeks retain their smaller initial windows.
+
 Set the number of BGZF workers separately from the number of
 `fold_records` workers. Start with `for_each_record` and the workers on
 BGZF. Splitting the workers can help if the callback does expensive work

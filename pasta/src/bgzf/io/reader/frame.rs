@@ -7,10 +7,37 @@ const MIN_FRAME_SIZE: usize = BGZF_HEADER_SIZE + gz::TRAILER_SIZE;
 type HeaderBuf = [u8; BGZF_HEADER_SIZE];
 type TrailerBuf = [u8; gz::TRAILER_SIZE];
 
+/// Size of the first complete frame already buffered. Leave a partial
+/// frame or an invalid length for the regular reader to handle.
+pub(crate) fn buffered_size(src: &[u8]) -> Option<usize> {
+    let header = src.first_chunk::<BGZF_HEADER_SIZE>()?;
+    let size = frame_size(header);
+    (MIN_FRAME_SIZE..=src.len()).contains(&size).then_some(size)
+}
+
+fn frame_size(header: &[u8]) -> usize {
+    let bsize = header.last_chunk().map(|b| u16::from_le_bytes(*b)).unwrap();
+    usize::from(bsize) + 1
+}
+
 pub(crate) fn read_frame_into<R>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<()>>
 where
     R: Read,
 {
+    let Some(block_size) = read_frame_size(reader, buf)? else {
+        return Ok(None);
+    };
+    buf.resize(block_size, 0);
+    reader.read_exact(&mut buf[BGZF_HEADER_SIZE..])?;
+
+    Ok(Some(()))
+}
+
+/// Read through BSIZE, checking the header length and the frame bounds.
+pub(crate) fn read_frame_size<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<usize>> {
     // Recycled buffers already contain initialized bytes. Keep them for
     // the payload instead of clearing and zero-filling the whole frame.
     if buf.len() < BGZF_HEADER_SIZE {
@@ -31,8 +58,7 @@ where
         }
     }
 
-    let bsize = header.last_chunk().map(|b| u16::from_le_bytes(*b)).unwrap();
-    let block_size = usize::from(bsize) + 1;
+    let block_size = frame_size(header);
 
     if block_size < MIN_FRAME_SIZE {
         return Err(io::Error::new(
@@ -41,10 +67,7 @@ where
         ));
     }
 
-    buf.resize(block_size, 0);
-    reader.read_exact(&mut buf[BGZF_HEADER_SIZE..])?;
-
-    Ok(Some(()))
+    Ok(Some(block_size))
 }
 
 /// Fills `buf` from `reader`, stopping early only at the end of the stream, and returns the

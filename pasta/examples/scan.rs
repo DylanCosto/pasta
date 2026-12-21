@@ -63,7 +63,8 @@ fn main() -> Result<()> {
         "bam" => {
             let src = BufReader::with_capacity(256 * 1024, File::open(&path)?);
             if count_arg.is_some() {
-                let bgzf = bgzf::io::MultithreadedReader::try_with_worker_count(workers()?, src)?;
+                let bgzf = bgzf::io::MultithreadedReader::try_with_worker_count(workers()?, src)?
+                    .with_buffered_batches();
                 mapped_bam(bam::io::Reader::from(bgzf))?
             } else {
                 mapped_bam(bam::io::Reader::new(src))?

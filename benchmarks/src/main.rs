@@ -134,16 +134,23 @@ impl Check {
     }
 }
 
-fn scan_bam<R: io::Read + Send + 'static>(
+fn parallel_bgzf<R: BufRead + Send + 'static>(
+    workers: NonZeroUsize,
+    src: R,
+) -> bgzf::io::MultithreadedReader<R> {
+    let reader = bgzf::io::MultithreadedReader::with_worker_count(workers, src);
+    #[cfg(feature = "scans")]
+    let reader = reader.with_buffered_batches();
+    reader
+}
+
+fn scan_bam<R: BufRead + Send + 'static>(
     src: R,
     mode: &str,
     workers: Option<NonZeroUsize>,
 ) -> Result<Check> {
     match workers {
-        Some(n) => pasta_bam(
-            bgzf::io::MultithreadedReader::with_worker_count(n, src),
-            mode,
-        ),
+        Some(n) => pasta_bam(parallel_bgzf(n, src), mode),
         None => pasta_bam(bgzf::io::Reader::new(src), mode),
     }
 }
@@ -425,10 +432,7 @@ fn unified_scan(
 fn decode_fold(path: &str, threads: usize, shared: bool) -> Result<Check> {
     let io = NonZeroUsize::new(threads / 2).ok_or("decode-fold needs at least two workers")?;
     let workers = NonZeroUsize::new(threads - io.get()).unwrap();
-    let mut reader = bam::io::Reader::from(bgzf::io::MultithreadedReader::with_worker_count(
-        io,
-        open(path)?,
-    ));
+    let mut reader = bam::io::Reader::from(parallel_bgzf(io, open(path)?));
     reader.read_header()?;
     let mut check = Check::default();
     let decode = |(part, buf): &mut (Check, sam::alignment::RecordBuf), r: &bam::RecordRef<'_>| {
@@ -1029,7 +1033,7 @@ fn main() -> Result<()> {
         "verify-inflate" => {
             match workers {
                 Some(n) => verify_inflate(
-                    bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
+                    parallel_bgzf(n, open(&path)?),
                     noodles_bgzf::io::MultithreadedReader::with_worker_count(n, open(&path)?),
                 )?,
                 None => verify_inflate(
@@ -1052,10 +1056,7 @@ fn main() -> Result<()> {
         }
         "inflate" => {
             let n = match workers {
-                Some(n) => inflate(bgzf::io::MultithreadedReader::with_worker_count(
-                    n,
-                    open(&path)?,
-                ))?,
+                Some(n) => inflate(parallel_bgzf(n, open(&path)?))?,
                 None => inflate(bgzf::io::Reader::new(open(&path)?))?,
             };
             println!("bytes {n}");
@@ -1067,7 +1068,8 @@ fn main() -> Result<()> {
                 workers.ok_or("first-deferred needs a worker count")?,
                 8,
                 open(&path)?,
-            ),
+            )
+            .with_buffered_batches(),
             "first",
         )?,
         "noodles" | "noodles-decode" | "noodles-first" | "noodles-iter" | "noodles-array" => {

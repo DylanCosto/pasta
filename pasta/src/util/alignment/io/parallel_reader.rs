@@ -22,7 +22,7 @@ type Buffered = Box<dyn BufRead + Send>;
 
 enum Source {
     Sam(sam::io::Reader<Buffered>, Option<bgzf::io::WorkerPool>),
-    Bam(bam::io::Reader<bgzf::io::MultithreadedReader<Stream>>),
+    Bam(bam::io::Reader<bgzf::io::MultithreadedReader<Buffered>>),
     BamSerial(bam::io::Reader<Buffered>),
     Cram(cram::io::Reader<Stream>),
 }
@@ -83,8 +83,11 @@ impl ParallelReader {
             ))
         } else if let Some(n) = NonZeroUsize::new(workers.get() / 2) {
             records = NonZeroUsize::new(workers.get() - n.get()).unwrap();
-            let stream =
-                bgzf::io::MultithreadedReader::try_with_worker_count(n, Box::new(input) as Stream)?;
+            let stream = bgzf::io::MultithreadedReader::try_with_worker_count(
+                n,
+                Box::new(input) as Buffered,
+            )?
+            .with_buffered_batches();
             if format == Format::Bam {
                 return Ok(Self {
                     source: Source::Bam(bam::io::Reader::from(stream)),

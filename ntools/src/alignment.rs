@@ -240,14 +240,16 @@ impl AlignmentReader {
             (Format::Bam, _) => {
                 warn_if_eof_marker_is_absent(reader.get_ref());
 
-                let reader = if blocks > 0
-                    && let Some(workers) = std::num::NonZero::new(options.threads)
-                {
-                    BgzfReader::Multi(pasta::bgzf::io::MultithreadedReader::with_deferred_start(
-                        workers, blocks, reader,
-                    ))
+                let reader = if let Some(workers) = std::num::NonZero::new(options.threads) {
+                    use pasta::bgzf::io::MultithreadedReader;
+                    let stream = if blocks > 0 {
+                        MultithreadedReader::with_deferred_start(workers, blocks, reader)
+                    } else {
+                        MultithreadedReader::with_worker_count(workers, reader)
+                    };
+                    BgzfReader::Multi(stream.with_buffered_batches())
                 } else {
-                    BgzfReader::new(reader, options.threads)
+                    BgzfReader::new(reader, 0)
                 };
                 Self::Bam(bam::io::Reader::from(reader))
             }
