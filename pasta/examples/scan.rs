@@ -1,4 +1,5 @@
 //! Borrowed scans. Run with `cargo run --release -p pasta-hts --example scan -- MODE PATH [WORKERS]`.
+//! The `alignments` and `ml-sum` modes also accept a BGZF worker count after the total.
 
 use std::{
     env,
@@ -46,7 +47,10 @@ fn main() -> Result<()> {
         | "ml-sum-seq"
         | "ml-sum-prefetch" => {
             let workers = workers()?;
-            let builder = Builder::default();
+            let mut builder = Builder::default();
+            if let Some(n) = args.next() {
+                builder = builder.set_bgzf_worker_count(n.parse()?);
+            }
             let reader = if mode.ends_with("-prefetch") {
                 builder.build_parallel_from_reader(PrefetchedFile::open(&path)?, workers)?
             } else if mode.ends_with("-seq") {

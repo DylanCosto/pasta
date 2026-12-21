@@ -12,6 +12,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `bgzf::io::MultithreadedReader::with_buffered_batches` accepts a second
   complete frame already in a buffered input. Both frames share a job
   while their checksums, positions and errors remain separate.
+- `util::alignment::io::reader::Builder::set_bgzf_worker_count` sets the
+  BGZF share of a parallel reader's worker budget. The `alignments` and
+  `ml-sum` examples accept this count after the total worker count.
 - `cram::io::Reader::fold_indexed_records` reads and checks whole
   containers on independent handles using a complete CRAI.
 - `bam::bai::fs::read_packed` returns a `PackedIndex` for queries and

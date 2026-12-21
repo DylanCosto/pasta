@@ -33,11 +33,11 @@ enum Source {
 /// [`super::reader::Builder::build_parallel_from_reader`]. For indexed
 /// queries or exact record-by-record positioning, use [`super::Reader`].
 ///
-/// The worker count is shared between BGZF and record processing. With
-/// at least two workers, half (rounded down) are assigned to BGZF. Idle
-/// record workers can also inflate blocks. Without BGZF, all workers
-/// process records. The caller merges results. Reading and staging can
-/// use additional threads.
+/// The worker count is shared between BGZF and record processing.
+/// BGZF gets half the workers by default, rounded down. Adjust this with
+/// [`super::reader::Builder::set_bgzf_worker_count`]. Idle record workers
+/// can also inflate blocks. Without BGZF, all workers process records.
+/// The caller merges results. Reading and staging can use additional threads.
 pub struct ParallelReader {
     source: Source,
     workers: NonZeroUsize,
@@ -51,6 +51,7 @@ impl ParallelReader {
         gzip: bool,
         reference: fasta::Repository,
         workers: NonZeroUsize,
+        bgzf_workers: Option<NonZeroUsize>,
     ) -> io::Result<Self> {
         const CAPACITY: usize = 256 * 1024;
 
@@ -71,6 +72,9 @@ impl ParallelReader {
             });
         }
 
+        let bgzf_workers = bgzf_workers
+            .map_or(workers.get() / 2, NonZeroUsize::get)
+            .min(workers.get() - 1);
         let mut pool = None;
         let mut records = workers;
         let buffered: Buffered = if compression.is_none() {
@@ -81,7 +85,7 @@ impl ParallelReader {
                 CAPACITY,
                 MultiGzDecoder::new(input),
             ))
-        } else if let Some(n) = NonZeroUsize::new(workers.get() / 2) {
+        } else if let Some(n) = NonZeroUsize::new(bgzf_workers) {
             records = NonZeroUsize::new(workers.get() - n.get()).unwrap();
             let stream = bgzf::io::MultithreadedReader::try_with_worker_count(
                 n,
@@ -433,6 +437,51 @@ mod tests {
         let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
         gzip.write_all(src)?;
         Ok([src.to_vec(), bgzf.finish()?, gzip.finish()?])
+    }
+
+    #[test]
+    fn bgzf_workers_share_the_total_budget() -> io::Result<()> {
+        let mut bam = bam::io::Writer::new(Vec::new());
+        bam.write_header(&sam::Header::default())?;
+        let input = bam.into_inner().finish()?;
+        for (total, requested, expected) in [
+            (1, Some(5), 0),
+            (5, None, 2),
+            (5, Some(1), 1),
+            (5, Some(4), 4),
+            (3, Some(10), 2),
+        ] {
+            let mut builder = Builder::default();
+            if let Some(n) = requested {
+                builder = builder.set_bgzf_worker_count(NonZeroUsize::new(n).unwrap());
+            }
+            let mut reader = builder.build_parallel_from_reader(
+                Cursor::new(input.clone()),
+                NonZeroUsize::new(total).unwrap(),
+            )?;
+            let n = match &reader.source {
+                Source::Bam(r) => r.get_ref().worker_pool().unwrap().worker_count().get(),
+                Source::BamSerial(_) => 0,
+                _ => panic!("expected BAM"),
+            };
+            assert_eq!(n, expected);
+            assert_eq!(reader.workers.get() + n, total);
+            reader.read_header()?;
+        }
+
+        let [sam, bgzf, gzip] = compressed(b"@HD\tVN:1.6\n")?;
+        let header = sam::Header::default();
+        let mut cram = cram::io::Writer::new(Vec::new());
+        cram.write_header(&header)?;
+        cram.try_finish(&header)?;
+        for (bytes, records) in [(sam, 5), (bgzf, 1), (gzip, 5), (cram.into_inner(), 5)] {
+            let mut reader = Builder::default()
+                .set_bgzf_worker_count(NonZeroUsize::new(4).unwrap())
+                .build_parallel_from_reader(Cursor::new(bytes), NonZeroUsize::new(5).unwrap())?;
+            assert_eq!(reader.workers.get(), records);
+            reader.read_header()?;
+        }
+        Ok(())
     }
 
     #[test]

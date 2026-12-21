@@ -20,6 +20,7 @@ pub struct Builder {
     compression_method: Option<Option<CompressionMethod>>,
     format: Option<Format>,
     reference_sequence_repository: fasta::Repository,
+    bgzf_worker_count: Option<NonZeroUsize>,
 }
 
 impl Builder {
@@ -152,6 +153,34 @@ impl Builder {
         Ok(Reader(inner))
     }
 
+    /// Sets the number of workers to reserve for BGZF decoding within the total budget.
+    ///
+    /// By default, BGZF uses half the total worker count, rounded down.
+    /// At least one worker is always reserved for records. A request at
+    /// or above the total is capped accordingly. Idle record workers can
+    /// still assist with decompression.
+    ///
+    /// This applies to [`Self::build_parallel_from_path`] and
+    /// [`Self::build_parallel_from_reader`] on BGZF input only. It has
+    /// no effect on serial readers, ordinary gzip, plain SAM or CRAM.
+    /// With a single worker, BGZF decoding stays serial.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::num::NonZeroUsize;
+    /// use pasta::util::alignment::io::reader::Builder;
+    ///
+    /// let reader = Builder::default()
+    ///     .set_bgzf_worker_count(NonZeroUsize::new(6).unwrap())
+    ///     .build_parallel_from_path("reads.bam", NonZeroUsize::new(8).unwrap())?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    pub fn set_bgzf_worker_count(mut self, workers: NonZeroUsize) -> Self {
+        self.bgzf_worker_count = Some(workers);
+        self
+    }
+
     /// Builds a whole-file reader for ordered parallel folds.
     /// The format and compression are detected unless explicitly set.
     ///
@@ -200,6 +229,7 @@ impl Builder {
             gzip,
             self.reference_sequence_repository,
             workers,
+            self.bgzf_worker_count,
         )
     }
 

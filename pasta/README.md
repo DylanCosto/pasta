@@ -81,6 +81,14 @@ fold into a fresh accumulator per batch. The merge callback runs on the caller
 in input order. Prefixes of failed batches can be lost, and read-ahead can
 advance the source beyond an error.
 
+By default the parallel reader reserves half the workers for BGZF,
+rounded down. To try a different split, call `Builder::set_bgzf_worker_count`
+before building the reader. For example, `scan alignments reads.bam 16 12`
+assigns 12 workers to BGZF and four to records. The `ml-sum` example accepts
+the same arguments. Leave enough record workers for expensive callbacks.
+At least one worker always processes records. Idle record workers can help
+with decompression.
+
 For a whole file on Linux, try `util::io::open_sequential(path)?` with
 `build_parallel_from_reader`. The `alignments-seq` and `ml-sum-seq`
 example modes do this. Compare them with `alignments` and `ml-sum` on
