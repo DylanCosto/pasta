@@ -160,6 +160,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- Whole-file CRAM readers and folds report inconsistent container and
+  slice record counts, including records declared without slice landmarks.
 - Format detection handles SAM and BAM streams with fewer than four
   decoded bytes in the first BGZF block, including input from pipes.
 - SAM readers and `ntools view -c` reject records cut off before QUAL,

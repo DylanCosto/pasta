@@ -15,6 +15,32 @@ pub use self::{
 };
 use crate::cram::container::{CompressionHeader, Header};
 
+/// Counts records across a whole container. A region query can visit
+/// individual slices without reading the others.
+#[derive(Default)]
+pub(super) struct RecordCount(usize);
+
+impl RecordCount {
+    pub(super) fn add(&mut self, count: usize, expected: usize, last: bool) -> io::Result<()> {
+        // Container and slice counts on disk are nonnegative i32 values.
+        // An overflowing sum always exceeds the expected count.
+        self.0 = self.0.saturating_add(count);
+        if self.0 > expected || (last && self.0 != expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CRAM container declares {expected} records but slices contain {}",
+                    self.0
+                ),
+            ));
+        }
+        if last {
+            self.0 = 0;
+        }
+        Ok(())
+    }
+}
+
 /// A CRAM container.
 #[derive(Default)]
 pub struct Container {
@@ -91,9 +117,20 @@ impl Container {
         read_slice(&mut src)
     }
 
-    /// Returns the iterator over slices.
+    /// Returns the slices in order, checking their total record count
+    /// against the container header as they are visited.
     pub fn slices(&self) -> impl Iterator<Item = io::Result<Slice<'_>>> + '_ {
-        (0..self.slice_count()).map(|i| self.slice(i))
+        let len = self.slice_count();
+        let mut records = RecordCount::default();
+        (0..len).map(move |i| {
+            let slice = self.slice(i)?;
+            records.add(
+                slice.header().record_count(),
+                self.header.record_count(),
+                i + 1 == len,
+            )?;
+            Ok(slice)
+        })
     }
 }
 
@@ -139,6 +176,20 @@ pub(super) fn check_end<R: Read>(src: &mut R) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_count_accumulates_slices_and_resets_between_containers() -> io::Result<()> {
+        let mut count = RecordCount::default();
+        count.add(1, 3, false)?;
+        count.add(2, 3, true)?;
+        count.add(1, 1, true)?;
+        count.add(1, 3, false)?;
+        assert_eq!(
+            count.add(1, 3, true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
 
     #[test]
     fn large_container_grows_only_as_data_arrives() -> io::Result<()> {

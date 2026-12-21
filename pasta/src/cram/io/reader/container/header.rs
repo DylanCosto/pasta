@@ -88,6 +88,11 @@ where
             io::ErrorKind::InvalidData,
             "empty CRAM data container",
         ))
+    } else if header.record_count() != 0 && header.landmarks().is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CRAM container declares records but has no slice landmarks",
+        ))
     } else {
         Ok(len)
     }

@@ -91,6 +91,55 @@ fn flags(data: &[u8], index: Option<&crai::Index>, checked: bool) -> io::Result<
 }
 
 #[test]
+fn whole_file_readers_reject_inconsistent_record_counts() -> io::Result<()> {
+    use crate::cram::io::writer::container::write_header;
+
+    let (data, index) = fixture(1)?;
+    let mut reader = Reader::new(Cursor::new(&data));
+    reader.read_header()?;
+    let start = reader.position()? as usize;
+    let mut container = Container::default();
+    let size = reader.read_container(&mut container)?;
+    let body = reader.position()? as usize - size;
+    assert_eq!(container.header().record_count(), 1);
+    assert_eq!(container.header().landmarks().len(), 1);
+
+    // Re-encode the header including its CRC. Keep the compressed body,
+    // the single CRAI offset and the EOF marker intact.
+    for (declared, omit_landmark) in [(0, false), (2, false), (1, true)] {
+        let mut h = container.header().clone();
+        h.record_count = declared;
+        if omit_landmark {
+            h.landmarks.clear();
+        }
+        let mut input = data[..start].to_vec();
+        write_header(&mut input, &h, size)?;
+        input.extend_from_slice(&data[body..]);
+        for offsets in [None, Some(&index)] {
+            for checked in [false, true] {
+                let err = flags(&input, offsets, checked).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidData);
+                assert!(err.to_string().contains("CRAM container declares"), "{err}");
+            }
+        }
+
+        let mut reader = Reader::new(&input[..]);
+        let header = reader.read_header()?;
+        let err = reader.records(&header).next().unwrap().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let mut reader = Reader::new(&input[..]);
+        let header = reader.read_header()?;
+        let mut records = reader.multithreaded_records(&header, NonZeroUsize::new(2).unwrap());
+        assert_eq!(
+            records.next().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(records.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn duplicate_offsets_do_not_repeat_containers_and_gaps_fail() -> io::Result<()> {
     let (data, mut index) = fixture(5)?;
     let expected = flags(&data, None, true)?;

@@ -5,6 +5,7 @@ use std::{
 };
 
 use super::{
+    RecordCount,
     block::{read_block_header, validate_content_type},
     header::read_header,
     read_compression_header, read_slice,
@@ -67,6 +68,7 @@ impl Selected {
         let selection = decoder.selection(&compression);
         src.clear();
         let mut slices = Vec::new();
+        let mut records = RecordCount::default();
         for (i, &start) in header.landmarks.iter().enumerate() {
             let end = header.landmarks.get(i + 1).copied().unwrap_or(size);
             if end > size || end <= start {
@@ -82,6 +84,11 @@ impl Selected {
                 |_| true,
             )?;
             let mut h = read_slice(&mut &src[offset..])?.into_header();
+            records.add(
+                h.record_count(),
+                header.record_count(),
+                i + 1 == header.landmarks.len(),
+            )?;
             src.truncate(offset);
             let embedded = h
                 .embedded_reference_bases_block_content_id()
