@@ -327,14 +327,19 @@ where
 
     /// Reads and normalizes the first nine SAM fields, through TLEN.
     ///
-    /// The sequence, quality scores and optional fields are consumed but
-    /// not copied or validated. The returned record has missing sequence,
+    /// Requires the field separators and a nonempty QUAL field. Sequence,
+    /// quality scores and optional data are skipped without copying or
+    /// validating their contents. The returned record has missing sequence,
     /// missing quality scores and no data fields. Use this for a projection
     /// such as a FLAG and MAPQ count. Use [`Self::read_normalized_record`]
     /// if the record is needed for output.
     ///
     /// Returns the number of bytes consumed, including omitted fields,
     /// or 0 at EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a short record, a normalization error or a read failure.
     ///
     /// # Examples
     ///

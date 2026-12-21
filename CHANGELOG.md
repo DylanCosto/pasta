@@ -160,6 +160,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- SAM readers and `ntools view -c` reject records cut off before QUAL,
+  including at EOF. A complete last record can still omit its newline.
 - Worker startup can retry with one worker when the requested handle
   allocation is too large. Variant-processing queues limit their initial
   allocations before workers start.

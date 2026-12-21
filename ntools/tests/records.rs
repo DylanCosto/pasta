@@ -379,6 +379,25 @@ fn view_parallel_sam_input_keeps_alternative_names_counts_and_order() -> std::io
 }
 
 #[test]
+fn count_rejects_a_short_final_sam_record() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("cut.sam");
+    for tail in ["AC", "AC\n", "AC\t", "AC\t\r\n"] {
+        std::fs::write(&src, format!("r\t4\t*\t0\t0\t*\t*\t0\t0\t{tail}"))?;
+        for workers in ["0", "4"] {
+            let output = Command::new(NTOOLS)
+                .args(["view", "-c", "-@", workers])
+                .arg(&src)
+                .output()?;
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected end of line"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn count_on_sam_prefix_preserves_placement_filters_and_lazy_mapq() {
     let mut data = b"@SQ\tSN:c1\tLN:800000\tAN:alt\n".to_vec();
     data.extend(b"f\t0\talt\t4\t35\t196613M\t*\t0\t0\t");

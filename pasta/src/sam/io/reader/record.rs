@@ -16,6 +16,12 @@ pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
     reader: &mut R,
     record: &mut Record,
 ) -> io::Result<usize> {
+    // EOF is a clean end of input only *between* records. Leave the
+    // previous record intact when there is nothing left to read.
+    let src = reader.fill_buf()?;
+    if src.is_empty() {
+        return Ok(0);
+    }
     let fields = record.fields_mut();
 
     let buf = &mut fields.buf;
@@ -38,7 +44,6 @@ pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
     // Parse consecutive complete fields from one buffer. Stop before
     // a newline or split field so the streaming reader handles all
     // short lines and refills in the same way.
-    let src = reader.fill_buf()?;
     let mut len = 0;
     let mut found = 0;
     for (end, offset) in ends.iter_mut().zip(memchr::memchr2_iter(b'\t', b'\n', src)) {
@@ -59,15 +64,23 @@ pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
     }
 
     if PREFIX {
-        // Look for the SEQ delimiter to detect short records. Everything
-        // after it is a final QUAL field and optional data up to the LF.
+        // Require a SEQ delimiter and a nonempty QUAL field. Skip the
+        // rest of the line without copying scores or parsing tags.
         len += read_required_field::<_, false>(reader, buf)?;
-        len += super::read_to_lf(reader, |_| {})?.0;
+        let mut first = None;
+        let (n, _) = super::read_to_lf(reader, |bytes| {
+            if first.is_none() {
+                first = bytes.first().copied();
+            }
+        })?;
+        if matches!(first, None | Some(b'\t' | b'\r')) {
+            return Err(short_record());
+        }
         buf.push(b'*');
         bounds.sequence_end = buf.len();
         buf.push(b'*');
         bounds.quality_scores_end = buf.len();
-        return Ok(len);
+        return Ok(len + n);
     }
 
     len += read_required_field::<_, true>(reader, buf)?;
@@ -80,8 +93,18 @@ pub(super) fn read_fields<R: BufRead, const PREFIX: bool>(
     if !is_eol {
         len += read_line(reader, buf)?;
     }
+    if bounds.quality_scores_end == bounds.sequence_end {
+        return Err(short_record());
+    }
 
     Ok(len)
+}
+
+fn short_record() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unexpected end of line (a SAM record has 11 or more tab-separated fields)",
+    )
 }
 
 fn read_required_field<R, const STORE: bool>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<usize>
@@ -90,14 +113,7 @@ where
 {
     let (len, is_eol) = read_field::<_, STORE>(reader, dst)?;
 
-    if is_eol {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected end of line (a SAM record has 11 or more tab-separated fields)",
-        ))
-    } else {
-        Ok(len)
-    }
+    if is_eol { Err(short_record()) } else { Ok(len) }
 }
 
 fn read_field<R, const STORE: bool>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<(usize, bool)>
@@ -133,13 +149,13 @@ where
         reader.consume(n);
     }
 
-    let is_eol = matches!(r#match, Some(LINE_FEED));
-
-    if STORE && is_eol && dst.ends_with(&[CARRIAGE_RETURN]) {
+    if STORE && len > 1 && r#match == Some(LINE_FEED) && dst.ends_with(&[CARRIAGE_RETURN]) {
         dst.pop();
     }
 
-    Ok((len, is_eol))
+    // An unterminated final field may be QUAL, but a required separator
+    // before it can only be satisfied by an actual tab.
+    Ok((len, r#match != Some(DELIMITER)))
 }
 
 #[cfg(test)]
@@ -172,6 +188,51 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn final_record_requires_all_fields_even_without_a_newline() -> io::Result<()> {
+        use std::io::BufReader;
+
+        fn check<const PREFIX: bool>() -> io::Result<()> {
+            let prefix = b"r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\t";
+            let mut record = Record::default();
+            let mut empty = BufReader::new(&b""[..]);
+            assert_eq!(read_fields::<_, PREFIX>(&mut empty, &mut record)?, 0);
+            for capacity in 1..=prefix.len() + 4 {
+                for n in 1..=prefix.len() {
+                    let mut src = BufReader::with_capacity(capacity, &prefix[..n]);
+                    assert_eq!(
+                        read_fields::<_, PREFIX>(&mut src, &mut record)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                }
+                for tail in [b"\n".as_slice(), b"\r\n", b"\tNM:i:1\n"] {
+                    let line = [prefix, tail].concat();
+                    let mut src = BufReader::with_capacity(capacity, line.as_slice());
+                    assert_eq!(
+                        read_fields::<_, PREFIX>(&mut src, &mut record)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                    assert_eq!(read_fields::<_, PREFIX>(&mut src, &mut record)?, 0);
+                }
+                for tail in [b"II".as_slice(), b"II\n", b"II\r\n", b"*", b"II\tNM:i:1"] {
+                    let line = [prefix, tail].concat();
+                    let mut src = BufReader::with_capacity(capacity, line.as_slice());
+                    assert_eq!(read_fields::<_, PREFIX>(&mut src, &mut record)?, line.len());
+                    assert_eq!(read_fields::<_, PREFIX>(&mut src, &mut record)?, 0);
+                    assert_eq!(record.name().unwrap(), "r");
+                }
+            }
+            Ok(())
+        }
+
+        check::<false>()?;
+        check::<true>()
     }
 
     #[test]
