@@ -28,6 +28,8 @@ const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// chunk. With few usable split points, parallelism is limited. This
 /// targets large files on fast random-access storage. It can read and inflate
 /// a boundary block twice. Use [`Reader::fold_records`] for a single stream.
+/// For a whole-file reduction with small per-chunk results and a known
+/// compressed file size, see [`fold_indexed_chunks_with_length`].
 ///
 /// `process` runs concurrently on chunks already positioned at a record
 /// boundary. Read each chunk to EOF, without reading a header. Local buffers
@@ -85,6 +87,91 @@ where
 {
     let positions = starts(index, MIN_CHUNK_BYTES);
     run(open, positions, workers, process, merge)
+}
+
+/// Processes a whole BAM in larger chunks balanced by compressed byte count.
+///
+/// This is [`fold_indexed_chunks`] for scans such as counts and statistics
+/// whose working storage is independent of the number of records in a chunk.
+/// A chunk can span gigabytes. Use [`fold_indexed_chunks`] instead if the
+/// processor needs to retain every record until the chunk is merged.
+///
+/// `file_len` is the size of the compressed BAM in bytes, e.g., from
+/// [`std::fs::Metadata::len`]. It is used only to plan splits. The final
+/// chunk still runs to EOF, including any records absent from the index.
+/// Both BAI and CSI supply record boundaries. The requirements on `open`,
+/// the index, and the callbacks are the same as for [`fold_indexed_chunks`].
+///
+/// # Errors
+///
+/// Reports the first error in file order as in [`fold_indexed_chunks`].
+pub fn fold_indexed_chunks_with_length<R, I, T, M, E>(
+    open: impl Fn() -> io::Result<R> + Sync,
+    index: &I,
+    file_len: u64,
+    workers: NonZeroUsize,
+    process: impl Fn(&mut Reader<IndexedChunk<'_, R>>) -> io::Result<T> + Sync,
+    merge: M,
+) -> Result<(), E>
+where
+    R: Read + Seek + Send,
+    I: BinningIndex + ?Sized,
+    T: Send,
+    M: FnMut(T) -> Result<(), E>,
+    E: From<io::Error>,
+{
+    let positions = starts(index, MIN_CHUNK_BYTES);
+    // Fit the plan in one ordered window. Slow ranges then cannot
+    // prevent later ones from starting when other workers finish.
+    let chunks = workers.get().saturating_mul(ordered::IN_FLIGHT_PER_WORKER);
+    let positions = balance(positions, file_len, chunks);
+    run(open, positions, workers, process, merge)
+}
+
+// An unusually large gap in the index can fill the ordered window with
+// finished small chunks while the first worker is still processing the gap.
+// Find the smallest possible largest span using the existing record starts.
+fn balance(positions: Vec<VirtualPosition>, file_len: u64, chunks: usize) -> Vec<VirtualPosition> {
+    if positions.len() < chunks || positions.last().is_none_or(|p| p.compressed() >= file_len) {
+        return positions;
+    }
+
+    let mut cuts = Vec::with_capacity(chunks - 1);
+    let mut fits = |limit: u64| {
+        cuts.clear();
+        let mut rest = &positions[..];
+        let mut start = 0u64;
+        for remaining in (1..chunks).rev() {
+            // With nonnegative costs the furthest reachable cut leaves
+            // the least work for the suffix. Reserve a cut for every
+            // remaining split, including when a single gap sets the limit.
+            let available = rest.len() - (remaining - 1);
+            let end = start.saturating_add(limit);
+            let n = rest[..available].partition_point(|p| p.compressed() <= end);
+            if n == 0 {
+                return false;
+            }
+            let cut = rest[n - 1];
+            cuts.push(cut);
+            start = cut.compressed();
+            rest = &rest[n..];
+        }
+        file_len - start <= limit
+    };
+
+    let mut low = file_len.div_ceil(chunks as u64);
+    let mut high = file_len;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    let found = fits(low);
+    debug_assert!(found);
+    cuts
 }
 
 fn starts<I: BinningIndex + ?Sized>(index: &I, bytes: u64) -> Vec<VirtualPosition> {

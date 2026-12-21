@@ -9,7 +9,7 @@ pub mod writer;
 pub use self::{
     indexed_reader::IndexedReader,
     parallel::fold_queries,
-    partition::{IndexedChunk, fold_indexed_chunks},
+    partition::{IndexedChunk, fold_indexed_chunks, fold_indexed_chunks_with_length},
     reader::Reader,
     writer::Writer,
 };

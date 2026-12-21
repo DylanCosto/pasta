@@ -91,6 +91,101 @@ fn carries_spacing_across_references_in_file_order() {
 }
 
 #[test]
+fn balancing_uses_complete_virtual_positions_and_keeps_the_tail() {
+    // The first cut at or after byte 4 would be 7. Splitting at 3
+    // instead makes the largest span 5 bytes rather than 7.
+    let positions: Vec<_> = [2, 3, 7, 8, 10]
+        .into_iter()
+        .map(|b| VirtualPosition::new(b, 19).unwrap())
+        .collect();
+    assert_eq!(
+        balance(positions.clone(), 12, 3),
+        [positions[1], positions[3]]
+    );
+    assert_eq!(balance(positions.clone(), 12, 2), [positions[2]]);
+    assert!(balance(positions.clone(), 12, 1).is_empty());
+    assert_eq!(balance(positions.clone(), 12, usize::MAX), positions);
+    // A length hint at or before an indexed start is not usable.
+    assert_eq!(balance(positions.clone(), 10, 3), positions);
+    assert_eq!(balance(positions.clone(), 0, 2), positions);
+    assert_eq!(balance(positions.clone(), u64::MAX, 3), positions[3..]);
+    assert!(balance(Vec::new(), 0, 1).is_empty());
+}
+
+#[test]
+fn balancing_minimizes_the_largest_compressed_span() {
+    // Compare with every possible choice of cuts for small sparse indexes.
+    fn peak(cuts: &[VirtualPosition]) -> u64 {
+        let mut start = 0;
+        cuts.iter()
+            .map(|p| p.compressed())
+            .chain([8])
+            .map(|end| {
+                let span = end - start;
+                start = end;
+                span
+            })
+            .max()
+            .unwrap()
+    }
+    for bits in 0..128 {
+        let positions: Vec<_> = (1..8)
+            .filter(|i| bits & (1 << (i - 1)) != 0)
+            .map(|i| VirtualPosition::new(i, 1).unwrap())
+            .collect();
+        for n in 1..=positions.len() + 1 {
+            let actual = balance(positions.clone(), 8, n);
+            assert_eq!(actual.len(), n - 1);
+            assert!(actual.windows(2).all(|w| w[0] < w[1]));
+            assert!(actual.iter().all(|p| positions.contains(p)));
+            for mask in 0u32..(1 << positions.len()) {
+                if mask.count_ones() as usize == n - 1 {
+                    let other: Vec<_> = positions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &p)| (mask & (1 << i) != 0).then_some(p))
+                        .collect();
+                    assert!(peak(&actual) <= peak(&other));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn length_is_only_a_planning_hint() -> io::Result<()> {
+    let (data, offsets) = fixture()?;
+    // Include no start for the last records, like an unplaced tail.
+    let bai: bam::bai::Index = index(&offsets[..10]);
+    let csi: csi::Index = index(&offsets[..10]);
+    for index in [&bai as &dyn BinningIndex, &csi] {
+        for len in [0, 1, data.len() as u64, u64::MAX] {
+            let mut ids = Vec::new();
+            fold_indexed_chunks_with_length(
+                || Ok(Cursor::new(&data[..])),
+                index,
+                len,
+                NonZeroUsize::new(3).unwrap(),
+                |chunk| {
+                    let mut part = Vec::new();
+                    chunk.for_each_core(|r| {
+                        part.push(u8::from(r.mapping_quality().unwrap()));
+                        Ok::<_, io::Error>(())
+                    })?;
+                    Ok(part)
+                },
+                |part| {
+                    ids.extend(part);
+                    Ok::<_, io::Error>(())
+                },
+            )?;
+            assert_eq!(ids, (0..20).collect::<Vec<_>>());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn all_frames_in_order_with_split_blocks_and_unplaced_tail() -> io::Result<()> {
     let (data, offsets) = fixture()?;
     let mut sequential = Reader::new(&data[..]);
