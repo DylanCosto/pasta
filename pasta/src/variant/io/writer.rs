@@ -57,9 +57,9 @@ pub struct WriteOptions {
     /// The output type.
     pub output_type: OutputType,
     /// The zlib-style compression level, 0-9, mapped to the compressor's level as HTSlib maps
-    /// it; `None` for pasta's default, zflate's fast level 5 (see [`CompressionLevel`]).
+    /// it; `None` for [`CompressionLevel::VARIANTS`], level 6.
     ///
-    /// [`CompressionLevel`]: crate::bgzf::io::writer::CompressionLevel
+    /// [`CompressionLevel::VARIANTS`]: crate::bgzf::io::writer::CompressionLevel::VARIANTS
     pub level: Option<u8>,
     /// BGZF compression threads (0 compresses on the calling thread).
     pub threads: usize,

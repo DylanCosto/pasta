@@ -885,8 +885,8 @@ pub fn raw_stdout() -> anyhow::Result<Sink> {
     Ok(Box::new(io::stdout()))
 }
 
-/// The BGZF compression level when none is given: pasta's default, zflate's fast level 5, for
-/// pipelines (samtools writes at HTSlib's 6, which libdeflate builds of HTSlib compress at 7).
+/// The BGZF compression level when none is given: pasta's default, level 1, for long reads
+/// (samtools writes at HTSlib's 6, which libdeflate builds of HTSlib compress at 7).
 pub fn default_level() -> u8 {
     CompressionLevel::default().get()
 }

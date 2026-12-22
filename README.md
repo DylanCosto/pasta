@@ -158,10 +158,11 @@ BGZF blocks and CRAM's gzip blocks are compressed and decompressed, and their CR
 [zflate](https://github.com/DylanCosto/zflate), a Rust port of libdeflate. On an Intel Xeon Gold
 5418Y:
 
-- BAM (and compressed SAM) is written at level 5 unless a level is given, under 1% larger than by
-  ntools 0.2.0, which wrote at libdeflate's level 6: `view -b` of long reads is 1.3 times as fast
-  as in 0.2.0 single-threaded and 1.2 times at `-@ 8`, and `sort -@ 4` and `markdup` of short
-  reads 1.5 and 1.7 times.
+- BAM (and compressed SAM) is written at level 1 unless a level is given. On x86-64 CPUs with
+  AVX2, `view -b` is 2.7–3 times as fast as at level 5, the default before (Intel i5-12600K):
+  files of Nanopore reads are 2% larger, of HiFi reads no larger, and of Illumina reads 16%
+  larger. On other CPUs it is 1.6 times as fast, with files of long reads 10–11% larger. Give
+  level 5 or more (`-l`, or `--output-fmt-option level=5`) for smaller files.
 - VCF.gz and BCF, and `ntools bgzip`'s output, are written at level 6 (HTSlib's zlib-style 5), 5%
   larger than at HTSlib's default, libdeflate's level 7: `ntools bgzip` is 1.3 times as fast as
   HTSlib's single-threaded and 1.6 times at `-@ 8`, and vtools writes BCF and VCF.gz with

@@ -6,9 +6,10 @@ const MAX: u8 = 12;
 /// A DEFLATE compression level, 0 to 12, on libdeflate's scale, which zflate keeps: HTSlib maps
 /// zlib's levels 1–9 onto its 1, 2, 3, 5, 6, 7, 8, 10 and 12.
 ///
-/// The default is 5, zflate's fast level, chosen for pipelines: it writes BAM 1.3–1.7 times as
-/// fast as libdeflate's 6, under 1% larger. VCF and BCF compress worse at 5 (11–12% larger than
-/// HTSlib's default, libdeflate's 7), so variant output uses [`Self::VARIANTS`].
+/// The default is 1, [`Self::FAST`], chosen for long reads. On x86-64 CPUs with AVX2, zflate's
+/// level 1 has a parser for them: BAM is written 2.7–3 times as fast as at level 5, Nanopore reads
+/// 2% larger, HiFi reads no larger, and Illumina reads 16% larger. On other CPUs it is 1.6 times
+/// as fast as level 5, and long reads are 10–11% larger. Variant output uses [`Self::VARIANTS`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CompressionLevel(u8);
 
@@ -54,7 +55,7 @@ impl CompressionLevel {
 
 impl Default for CompressionLevel {
     fn default() -> Self {
-        Self(5)
+        Self::FAST
     }
 }
 
@@ -104,7 +105,7 @@ mod tests {
 
     #[test]
     fn test_default() {
-        assert_eq!(CompressionLevel::default(), CompressionLevel(5));
+        assert_eq!(CompressionLevel::default(), CompressionLevel(1));
         assert_eq!(CompressionLevel::BEST, CompressionLevel(12));
     }
 }
