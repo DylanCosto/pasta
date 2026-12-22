@@ -45,6 +45,47 @@ fn write_bam(dir: &Path, n: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// BAM is written at level 1 unless a level is given, by `-l` or as an output option, on any
+/// number of threads.
+#[test]
+fn test_the_default_level_is_1_and_a_given_one_is_followed() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_bam(dir.path(), 5000)?;
+
+    let write = |command: &[&str], level: &[&str]| -> io::Result<Vec<u8>> {
+        let args = [command, level].concat();
+        ntools(dir.path(), &args)?;
+        fs::read(dir.path().join("out.bam"))
+    };
+
+    for threads in ["0", "4"] {
+        let view = [
+            "view", "-b", "--no-PG", "-@", threads, "-o", "out.bam", "in.bam",
+        ];
+        let sort = ["sort", "--no-PG", "-@", threads, "-o", "out.bam", "in.bam"];
+        let merge = [
+            "merge", "-f", "--no-PG", "-@", threads, "-o", "out.bam", "in.bam",
+        ];
+
+        for command in [&view[..], &sort, &merge] {
+            let default = write(command, &[])?;
+            let given = |level| write(command, &["--output-fmt-option", level]);
+            let five = given("level=5")?;
+            assert!(default == given("level=1")?, "{command:?}: not level 1");
+            assert!(default != five, "{command:?}: level 5 is ignored");
+
+            // `view` has no `-l` for the level.
+            if command[0] != "view" {
+                assert!(five == write(command, &["-l", "5"])?, "{command:?}: -l 5");
+                let both = write(command, &["-u", "--output-fmt-option", "level=5"])?;
+                assert!(five == both, "{command:?}: -u wins");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn set_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
     fs::File::open(path)?.set_modified(time)
 }

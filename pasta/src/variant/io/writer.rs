@@ -794,6 +794,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn variants_are_not_written_at_the_level_of_bam() {
+        assert_eq!(htslib_level(None), CompressionLevel::VARIANTS);
+        assert_ne!(htslib_level(None), CompressionLevel::default());
+    }
+
+    #[test]
     fn a_threaded_indexed_output_reports_a_write_error() {
         let header = Header::parse(b"##fileformat=VCFv4.2\n##contig=<ID=chr1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
             .expect("valid header");

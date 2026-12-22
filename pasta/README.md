@@ -273,7 +273,7 @@ chr20 (`2M`, 109 MB BAM), also as CRAM 3.0 and 3.1 written by samtools 1.24; and
 | BCF to VCF | 81.35 s | | 5.58 s | 14.58x | |
 
 - Output sizes: BAM 109.0 MB (noodles, level 6), 110.5 MB (+ libdeflate, level 6), and 114.4 MB
-  (pasta, level 5); CRAM 3.0 53.4 MB (noodles) and 38.7 MB (pasta; samtools' is 38.6 MB); BCF
+  (pasta, level 5, its default then); CRAM 3.0 53.4 MB (noodles) and 38.7 MB (pasta; samtools' is 38.6 MB); BCF
   57.2 MB (noodles) and 59.9 MB (pasta).
 - noodles writes only CRAM 3.0. pasta's default, CRAM 3.1, takes 6.82 s and gives 33.8 MB
   (samtools': 33.7 MB).

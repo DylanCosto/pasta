@@ -193,7 +193,12 @@ pub fn run(args: Args) -> anyhow::Result<()> {
 
     let write_options = WriteOptions {
         format,
-        level: output::parse_level(if args.uncompressed { 0 } else { args.level })?,
+        // An explicit `--output-fmt-option level=N` wins over `-u` and `-l`, as in `view`.
+        level: output::parse_level(args.output_format_options.level(if args.uncompressed {
+            0
+        } else {
+            args.level
+        })?)?,
         threads: args.threads,
         reference: args.reference,
         cram: args.output_format_options.cram()?,

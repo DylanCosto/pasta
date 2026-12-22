@@ -135,7 +135,8 @@ intentional differences.
 Intentional differences:
 
 - BGZF output (BAM, compressed SAM) is written at level 1 unless a level is given, and `bgzip`'s
-  at 6: faster than samtools' default, and larger, mostly for short reads
+  at 6: faster than samtools' default, and larger, on CPUs with AVX2 mostly for short
+  reads
   ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)). The compressed bytes are zflate's, not HTSlib's;
   they decompress to the same data.
 - `@PG` lines name ntools. Use `--no-PG` (or `-P` for `reheader`) for identical headers.

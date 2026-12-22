@@ -76,11 +76,13 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
-- BAM and compressed SAM, and CSI and TBI indexes, are written at level 1 unless a level is
-  given, not 5, for long reads: `CompressionLevel::default()` is 1. On x86-64 CPUs with AVX2
+- BAM and compressed SAM, and the CSI indexes of `ntools index -c`, are written at level 1
+  unless a level is given, not 5, for long reads: `CompressionLevel::default()` is 1, which the
+  library's `csi` and `tabix` writers follow. On x86-64 CPUs with AVX2
   `view -b` is 2.7–3 times as fast, with files of Nanopore reads 2% larger, of HiFi reads no
   larger and of Illumina reads 16% larger. On other CPUs it is 1.6 times as fast, with files of
-  long reads 10–11% larger. VCF.gz, BCF and `ntools bgzip` stay at level 6.
+  long reads 10–11% larger. VCF.gz, BCF, their indexes and `ntools bgzip` stay at level 6.
+- `vtools convert --threads` writes its gzipped text outputs at level 6, not 5.
 - `ntools view -c` uses a packed BAI for supported region counts. For
   repeated queries the CLI can retain up to 128 decoded BGZF blocks
   (8 MiB) to avoid inflating overlapping long reads again.
@@ -165,6 +167,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- `ntools sort` and `ntools merge` follow `--output-fmt-option level=N` for BAM and compressed
+  SAM. They ignored it.
 - `ntools view` shares one BGZF pool between compressed SAM input and
   BAM or compressed SAM output, reserving any record encoders first.
 - Whole-file CRAM readers and folds report inconsistent container and

@@ -145,7 +145,7 @@ python3 benchmarks/run.py --bench benchmarks/target/release --csv benchmarks/res
     --bam long-reads.bam --bai long-reads.bam.bai --workers 4 16 --only bam-index-core bam-index-decode
 python3 benchmarks/run.py --bench benchmarks/target/release --csv benchmarks/results/selective.csv \
     --cram long-reads.cram --crai long-reads.cram.crai --workers 4 16 --only cram-select cram-indexed
-python3 benchmarks/write.py sorted.bam --levels 5 6 7 --csv benchmarks/results/write.csv
+python3 benchmarks/write.py sorted.bam --levels 1 5 6 7 --csv benchmarks/results/write.csv
 python3 benchmarks/write.py long-reads.bam --workers 4 --levels 1 6 --csv benchmarks/results/write-4.csv
 ```
 

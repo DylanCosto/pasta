@@ -134,7 +134,7 @@ Intentional differences:
 
 - BCF and VCF.gz are written at level 6 unless a level is given (`-O b5`/`-O z5` in HTSlib's
   terms): 1.3–1.4 times as fast as bcftools' default, with files 5% larger; `-O b6`/`-O z6` gives
-  bcftools' size ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)). Index files are written at level 1.
+  bcftools' size ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)). Index files are written at level 6 too.
   The compressed bytes are zflate's, not HTSlib's; they decompress to the same data.
 - `query -N` (`--disable-automatic-newline`) takes no value. bcftools declares the long form
   with a required argument, so `--disable-automatic-newline` swallows the next argument there.

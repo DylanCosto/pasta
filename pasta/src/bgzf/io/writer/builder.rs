@@ -11,7 +11,7 @@ pub struct Builder {
 impl Builder {
     /// Sets a compression level.
     ///
-    /// By default, the compression level is 5 (see [`CompressionLevel`]).
+    /// By default, the compression level is 1 (see [`CompressionLevel`]).
     ///
     /// # Examples
     ///
