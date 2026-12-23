@@ -15,6 +15,7 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   bases and quality scores, which ended in running out of memory.
 - `variant::index::Index::parse` rejects a CSI index whose levels or minimum shift overflow a bin or
   a position. Queries of one could take minutes or panic.
+- Debug-printing a BAM or SAM record with malformed auxiliary data no longer panics.
 
 ## [0.11.0] - 2026-12-22
 

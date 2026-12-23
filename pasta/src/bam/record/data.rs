@@ -143,8 +143,16 @@ impl fmt::Debug for Data<'_> {
         let mut formatter = f.debug_map();
 
         for result in self.iter() {
-            let (tag, value) = result.map_err(|_| fmt::Error)?;
-            formatter.entry(&tag, &value);
+            match result {
+                Ok((tag, value)) => {
+                    formatter.entry(&tag, &value);
+                }
+                // An error from here would make `format!` panic.
+                Err(e) => {
+                    formatter.entry(&"error", &e);
+                    break;
+                }
+            }
         }
 
         formatter.finish()
@@ -227,6 +235,14 @@ pub(crate) fn get_raw_cigar<'a>(src: &mut &'a [u8]) -> io::Result<Option<&'a [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_debug_of_invalid_data() {
+        let data = Data::new(&[b'N', b'H', b'C', 0x01, b'X', b'X', b'i', 0x01]);
+        let actual = format!("{data:?}");
+        assert!(actual.contains("NH"), "{actual}");
+        assert!(actual.contains("error"), "{actual}");
+    }
 
     #[test]
     fn test_is_empty() {

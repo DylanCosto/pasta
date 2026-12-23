@@ -58,8 +58,16 @@ impl fmt::Debug for Data<'_> {
         let mut formatter = f.debug_map();
 
         for result in self.iter() {
-            let (tag, value) = result.map_err(|_| fmt::Error)?;
-            formatter.entry(&tag, &value);
+            match result {
+                Ok((tag, value)) => {
+                    formatter.entry(&tag, &value);
+                }
+                // An error from here would make `format!` panic.
+                Err(e) => {
+                    formatter.entry(&"error", &e);
+                    break;
+                }
+            }
         }
 
         formatter.finish()
@@ -89,6 +97,14 @@ impl AsRef<[u8]> for Data<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_debug_of_invalid_data() {
+        let data = Data::new(b"NH:i:1\tXX:i");
+        let actual = format!("{data:?}");
+        assert!(actual.contains("NH"), "{actual}");
+        assert!(actual.contains("error"), "{actual}");
+    }
 
     #[test]
     fn test_is_empty() {
