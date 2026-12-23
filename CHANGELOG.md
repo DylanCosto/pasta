@@ -26,7 +26,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   once for every 100 bases.
 - `vtools merge`, `isec`, `concat -a`, and `annotate -a` with a VCF read
   parts of the genome at the same time with `--threads`. The output is that of a
-  run without threads.
+  run without threads. Memory grows with the threads and the samples:
+  630 MB for 3,202 samples and 4 threads, where records are dense.
 
 ### Fixed
 

@@ -93,8 +93,10 @@ run: a line that needs a header change (an undefined contig or tag) is handed ba
 thread, which updates the header as HTSlib does. `merge`, `isec`, `concat -a`, and `annotate -a`
 with a VCF go further: each worker opens the indexed inputs and does one part of the genome after
 another (not with targets, or regions other than whole sequences such as `-r chr20`; `merge` not
-with `-r` or `-g`). `view`, `query` and `filter` do so with whole sequences. A failed write (a full disk) stops the
-compression threads at once and is reported as bcftools reports it: with the command's error for
+with `-r` or `-g`). `view`, `query` and `filter` do so with whole sequences. Each worker holds a
+decompressed part, so memory grows with the threads, and with the samples where records are dense:
+`merge --threads 4` of two files with 3,202 samples in all takes 630 MB. A failed write (a full
+disk) stops the compression threads at once and is reported as bcftools reports it: with the command's error for
 a record it cannot write (`[main_vcfview] Error: cannot write to FILE`, exit status 255), also
 when the threads notice it only while the output is closed. Only a failure on the last block or
 the end-of-file marker gets the command's close message (`Error: close failed FILE`). A write to
@@ -115,8 +117,8 @@ from where the first reading left it, as bcftools does.
 decodes, filters and prints batches of records on worker threads for a single
 sequential input or for whole sequences (`-r chr1,chr2`), and writes them in
 file order. Formats and `-i`/`-e` expressions with functions (such as
-`N_PASS`), other regions, and targets use the general reader on one thread. The worker setting
-applies separately to decompression and record processing.
+`N_PASS`), other regions, and targets use the general reader on one thread. The
+worker setting applies separately to decompression and record processing.
 
 For very wide VCF inputs, a query that needs only fields through QUAL can
 skip copying the sample columns. It uses the streaming reader while BGZF
