@@ -981,9 +981,7 @@ fn write_records(
     let streamed = if threads > 0
         && !sub.is_active()
         && !subset_mode
-        && filter
-            .as_ref()
-            .is_none_or(|(f, _)| f.is_record_local_numeric())
+        && filter.as_ref().is_none_or(|(f, _)| f.is_record_local())
         && let Some(stream_filter) = reader.stream_filter()
     {
         pipeline::stream(
@@ -992,6 +990,7 @@ fn write_records(
             threads,
             stream_filter,
             filter_expr,
+            None,
             &mut filter,
         )
     } else {

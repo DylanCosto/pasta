@@ -12,9 +12,10 @@ use std::{
 use anyhow::bail;
 use clap::ArgMatches;
 use pasta::variant::{
-    GetError, Header, HeaderRecordType, Record, Unpack, VariantType,
+    GetError, Header, HeaderRecordType, Record, VariantType,
     encoding::{INT32_MISSING, INT32_VECTOR_END},
     io::{WriteError, Writer},
+    log,
     readlist::{self, ListSource},
     synced::{Overlap, Regions, SyncedError, SyncedOptions, SyncedReader},
 };
@@ -26,8 +27,10 @@ use self::{
 use crate::options::{last_index, later};
 use crate::{
     commands::head::apply_verbosity,
-    filter::{Filter, FilterLogic},
+    commands::view::ViewError,
+    filter::{Filter, FilterLogic, SiteFilter},
     output::{self, OutputSetting},
+    pipeline::{self, SetFilter, Streamed},
     raw_input::strerror,
     version,
 };
@@ -278,11 +281,8 @@ struct MaskSetting {
 struct Settings {
     filter: Option<(Filter, FilterLogic)>,
     mask: Option<MaskSetting>,
-    soft_filter: bool,
-    annot: AnnotMode,
+    set_filter: SetFilter,
     set_gts: Option<SetGts>,
-    flt_pass: i32,
-    flt_fail: i32,
 }
 
 fn output_settings(args: &Args) -> Vec<OutputSetting> {
@@ -643,11 +643,14 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
     let mut settings = Settings {
         filter,
         mask,
-        soft_filter: args.soft_filter.is_some(),
-        annot: opts.annot,
+        set_filter: SetFilter {
+            soft: args.soft_filter.is_some(),
+            add: opts.annot.add,
+            reset: opts.annot.reset,
+            pass: ids.pass,
+            fail: ids.fail,
+        },
         set_gts: opts.set_gts,
-        flt_pass: ids.pass,
-        flt_fail: ids.fail,
     };
     let gap = &opts.gap;
     let gaps = gap.is_set().then(|| {
@@ -661,7 +664,20 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
         })
     });
 
-    let result = filter_records(&mut reader, &mut writer, &mut settings, gaps, &out_name);
+    let result = filter_on_workers(
+        &mut reader,
+        &mut writer,
+        &settings,
+        gaps.is_some(),
+        &opts,
+        &out_name,
+    )
+    .and_then(|streamed| match streamed {
+        Streamed::Done => Ok(()),
+        Streamed::NoThreads => {
+            filter_records(&mut reader, &mut writer, &mut settings, gaps, &out_name)
+        }
+    });
     finish(&mut reader, writer, result, &out_name)?;
     Ok(ExitCode::SUCCESS)
 }
@@ -812,13 +828,62 @@ fn write_one(
     rec: &mut Record,
     out_name: &str,
 ) -> anyhow::Result<()> {
-    match writer.write_record(header, rec) {
-        Ok(()) => Ok(()),
-        Err(WriteError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => {
-            Err(anyhow::Error::new(e))
-        }
-        Err(_) => bail!("[main_vcffilter] Error: cannot write to {out_name}"),
+    writer
+        .write_record(header, rec)
+        .map_err(|e| write_error(e, out_name))
+}
+
+/// bcftools filter's error for a record it cannot write.
+fn write_error(e: WriteError, out_name: &str) -> anyhow::Error {
+    match e {
+        WriteError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe => anyhow::Error::new(e),
+        _ => anyhow::anyhow!("[main_vcffilter] Error: cannot write to {out_name}"),
     }
+}
+
+/// Filters the records on worker threads when each can be handled on its own: a sequential
+/// input, an expression without state kept between records, and no mask, gap filters or
+/// changes to the genotypes. Otherwise nothing is read, and the caller filters the records.
+fn filter_on_workers(
+    reader: &mut SyncedReader,
+    writer: &mut Writer,
+    settings: &Settings,
+    has_gaps: bool,
+    opts: &Options<'_>,
+    out_name: &str,
+) -> Result<Streamed, FilterError> {
+    if opts.threads == 0 || has_gaps || settings.mask.is_some() || settings.set_gts.is_some() {
+        return Ok(Streamed::NoThreads);
+    }
+    let Some(stream_filter) = reader.stream_filter() else {
+        return Ok(Streamed::NoThreads);
+    };
+    let mut filter = match opts.filter_expr {
+        Some((expr, logic)) => {
+            // The expression compiled for the serial loop, so this reports nothing new.
+            let (filter, _) = log::capture(|| SiteFilter::init(reader.header(), expr));
+            let filter = filter?;
+            if !filter.is_record_local() {
+                return Ok(Streamed::NoThreads);
+            }
+            Some((filter, logic))
+        }
+        None => None,
+    };
+    pipeline::stream(
+        reader,
+        writer,
+        opts.threads,
+        stream_filter,
+        opts.filter_expr,
+        Some(settings.set_filter),
+        &mut filter,
+    )
+    .map_err(|e| match e {
+        ViewError::Synced(e) => FilterError::Synced(e),
+        ViewError::Write(e) => FilterError::Fatal(write_error(e, out_name)),
+        ViewError::Fatal(e) => FilterError::Fatal(e),
+    })
 }
 
 /// The main loop of bcftools filter.
@@ -854,20 +919,8 @@ fn filter_records(
             let mpass = m.mask.overlaps(chrom, beg, end) == m.negate;
             pass &= mpass;
         }
-        if !(s.soft_filter || s.set_gts.is_some() || pass) {
+        if !(s.set_filter.apply(&mut rec, pass) || s.set_gts.is_some()) {
             continue;
-        }
-        if pass {
-            rec.unpack(Unpack::FLT);
-            if s.annot.reset || rec.filters().is_empty() {
-                rec.add_filter(s.flt_pass);
-            }
-        } else if s.soft_filter {
-            if s.annot.add {
-                rec.add_filter(s.flt_fail);
-            } else {
-                rec.update_filter(&[s.flt_fail]);
-            }
         }
         if let Some(mode) = s.set_gts {
             set_genotypes(header, &mut rec, pass, smpl_pass, logic, mode, &mut gts)?;

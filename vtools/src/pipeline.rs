@@ -69,6 +69,9 @@ type WriteQuery<'a> = dyn FnMut(&[u8]) -> anyhow::Result<()> + 'a;
 
 enum Output<'a> {
     View(&'a mut Writer),
+    /// `filter`'s output. Records are written one at a time, as a run without threads writes
+    /// them, so that a run stopped by an error leaves the same output.
+    Filter(&'a mut Writer),
     Query {
         format: SiteFormat,
         write: &'a mut WriteQuery<'a>,
@@ -78,8 +81,8 @@ enum Output<'a> {
 impl Output<'_> {
     fn encoding(&self) -> Encoding {
         match self {
-            Self::View(writer) if writer.output_type().is_vcf() => Encoding::Vcf,
-            Self::View(_) => Encoding::Bcf,
+            Self::View(w) | Self::Filter(w) if w.output_type().is_vcf() => Encoding::Vcf,
+            Self::View(_) | Self::Filter(_) => Encoding::Bcf,
             Self::Query { format, .. } => Encoding::Query(format.clone()),
         }
     }
@@ -94,6 +97,17 @@ impl Output<'_> {
             Self::View(writer) => writer
                 .write_spans(header, data, spans)
                 .map_err(ViewError::Write),
+            Self::Filter(writer) => {
+                let mut rest = data;
+                for span in spans {
+                    let (record, after) = rest.split_at(span.len as usize);
+                    rest = after;
+                    writer
+                        .write_spans(header, record, std::slice::from_ref(span))
+                        .map_err(ViewError::Write)?;
+                }
+                Ok(())
+            }
             Self::Query { write, .. } => write(data).map_err(ViewError::Fatal),
         }
     }
@@ -105,7 +119,9 @@ impl Output<'_> {
         scratch: &mut Vec<u8>,
     ) -> Result<(), ViewError> {
         match self {
-            Self::View(writer) => writer.write_record(header, rec).map_err(ViewError::Write),
+            Self::View(writer) | Self::Filter(writer) => {
+                writer.write_record(header, rec).map_err(ViewError::Write)
+            }
             Self::Query { format, write } => {
                 scratch.clear();
                 format.append(header, rec, scratch);
@@ -256,33 +272,77 @@ pub enum Streamed {
 struct Selection {
     stream: StreamFilter,
     test: Option<(SiteFilter, FilterLogic)>,
+    set: Option<SetFilter>,
+}
+
+/// What `filter` does to the FILTER column with the result of its expression.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SetFilter {
+    /// Keep failing records, setting their FILTER to `fail` (`-s`).
+    pub(crate) soft: bool,
+    /// Add to the FILTER of failing records instead of replacing it (`-m +`).
+    pub(crate) add: bool,
+    /// Reset the FILTER of passing records (`-m x`).
+    pub(crate) reset: bool,
+    /// The IDs of `PASS` and of the soft filter.
+    pub(crate) pass: i32,
+    pub(crate) fail: i32,
+}
+
+impl SetFilter {
+    /// Sets FILTER on a record that passed or failed; `false` when the record is dropped.
+    pub(crate) fn apply(self, rec: &mut Record, pass: bool) -> bool {
+        if pass {
+            rec.unpack(Unpack::FLT);
+            if self.reset || rec.filters().is_empty() {
+                rec.add_filter(self.pass);
+            }
+        } else if self.soft {
+            if self.add {
+                rec.add_filter(self.fail);
+            } else {
+                rec.update_filter(&[self.fail]);
+            }
+        }
+        pass || self.soft
+    }
 }
 
 impl Selection {
+    /// Tests a record, and sets its FILTER for `filter`; `false` when it is not written.
     fn passes(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<bool> {
-        let Some((filter, logic)) = &mut self.test else {
-            return Ok(true);
+        let pass = match &mut self.test {
+            Some((filter, logic)) => filter.test(header, rec)? == (*logic == FilterLogic::Include),
+            None => true,
         };
-        Ok(filter.test(header, rec)? == (*logic == FilterLogic::Include))
+        Ok(self.set.map_or(pass, |set| set.apply(rec, pass)))
     }
 }
 
 /// Streams records using `threads` workers. The caller has ruled out subsetting,
-/// nonsequential inputs, and expressions with nonlocal state.
-pub fn stream(
+/// nonsequential inputs, and expressions with nonlocal state. `set` changes the FILTER of
+/// each record by the result of the expression.
+pub(crate) fn stream(
     reader: &mut SyncedReader,
     writer: &mut Writer,
     threads: usize,
     stream_filter: StreamFilter,
     expression: Option<(&str, FilterLogic)>,
+    set: Option<SetFilter>,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
+    let mut output = if set.is_some() {
+        Output::Filter(writer)
+    } else {
+        Output::View(writer)
+    };
     stream_to(
         reader,
-        &mut Output::View(writer),
+        &mut output,
         threads,
         stream_filter,
         expression,
+        set,
         filter,
     )
 }
@@ -300,7 +360,7 @@ pub(crate) fn stream_query(
         format,
         write: &mut write,
     };
-    let result = stream_to(reader, &mut output, threads, filter, None, &mut None);
+    let result = stream_to(reader, &mut output, threads, filter, None, None, &mut None);
     result.map_err(|error| match error {
         ViewError::Synced(e) => anyhow::anyhow!("Error: {e}"),
         ViewError::Write(e) => anyhow::Error::new(e),
@@ -314,6 +374,7 @@ fn stream_to(
     threads: usize,
     stream_filter: StreamFilter,
     expression: Option<(&str, FilterLogic)>,
+    set: Option<SetFilter>,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
     let formats = Formats {
@@ -346,6 +407,7 @@ fn stream_to(
             let selection = Selection {
                 stream: stream_filter.clone(),
                 test,
+                set,
             };
             let formats = formats.clone();
             move || worker(&job_rx, &done_tx, formats, selection)
@@ -362,6 +424,7 @@ fn stream_to(
         let selection = Selection {
             stream: stream_filter,
             test: filter.take(),
+            set,
         };
         drive(
             reader, writer, formats, &job_tx, &done_rx, capacity, selection,
@@ -1117,7 +1180,7 @@ mod tests {
         1\t4\tf\tC\tG\t70\tq10\tDP=70\tDP\t70\t.\n";
 
     #[test]
-    fn numeric_and_filter_selection_run_on_workers() -> anyhow::Result<()> {
+    fn local_selections_run_on_workers() -> anyhow::Result<()> {
         let dir = raw_input::TestDir::new("numeric-workers");
         let input = dir.join("marker.vcf");
         fs::write(
@@ -1125,16 +1188,17 @@ mod tests {
             FILTER_VCF.replace("\ta\t", &format!("\t{}\t", workers::PANIC_MARKER)),
         )?;
         let out = dir.join("out");
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            run_view(
-                &input,
-                &out,
-                &["-f", "PASS", "-i", "FMT/DP>40", "--threads", "2"],
-            )
-        }));
-        assert!(result.is_err(), "the numeric filter should reach a worker");
-        // Regexes and sample subsets still run through the ordinary view path.
-        run_view(&input, &out, &["-i", "ID~\"marker\"", "--threads", "2"])?;
+        for options in [
+            &["-f", "PASS", "-i", "FMT/DP>40"][..],
+            &["-i", "ID~\"marker\""],
+        ] {
+            let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                run_view(&input, &out, &[options, &["--threads", "2"]].concat())
+            }));
+            assert!(result.is_err(), "{options:?} should reach a worker");
+        }
+        // Functions and sample subsets still run through the ordinary view path.
+        run_view(&input, &out, &["-i", "MAX(FMT/DP)>40", "--threads", "2"])?;
         run_view(
             &input,
             &out,

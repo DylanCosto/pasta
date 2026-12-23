@@ -9,6 +9,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 - VCF lines with one sample parse faster: `vtools view` of long-read calls
   takes 15-26% less time.
+- `vtools filter --threads` evaluates expressions and sets FILTER on worker
+  threads for expressions that depend only on the record, and formats the
+  output there.
 
 ## [0.11.0] - 2026-12-22
 

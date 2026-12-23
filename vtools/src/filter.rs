@@ -176,32 +176,46 @@ impl Filter {
         parse::compile(header, expr, ErrorMode::Exit)
     }
 
-    /// A numeric expression that can be evaluated independently on each record.
-    /// Check the compiled tokens so sample files, regexes, external values, and
-    /// functions with cross-record state stay with the serial evaluator.
-    pub(crate) fn is_record_local_numeric(&self) -> bool {
-        use token::{Op, Setter};
+    /// Whether the expression can be evaluated on each record independently, and without
+    /// printing anything. Check the compiled tokens so sample files, external values,
+    /// functions, and allele counts, which can warn once per run, stay with the serial
+    /// evaluator.
+    pub(crate) fn is_record_local(&self) -> bool {
+        use token::{Comparator, Op, Setter};
 
         !self.expr.contains('@')
             && self.tokens.iter().all(|t| {
-                t.comparator.is_none()
-                    && t.iext == 0
-                    && !t.is_str
+                t.iext == 0
+                    && t.hash.is_none()
+                    && !matches!(t.comparator, Some(Comparator::StringHash))
                     && match t.op {
                         Op::Val => {
                             t.is_constant
+                                || t.key.is_some()
                                 || matches!(
                                     t.setter,
                                     Some(
                                         Setter::Qual
+                                            | Setter::Type
+                                            | Setter::Chrom
                                             | Setter::Pos
+                                            | Setter::RefString
+                                            | Setter::AltString
                                             | Setter::NAlt
+                                            | Setter::Ilen
                                             | Setter::Info
+                                            | Setter::InfoInt
+                                            | Setter::InfoFloat
+                                            | Setter::InfoString
                                             | Setter::InfoFlag
                                             | Setter::FormatInt
                                             | Setter::FormatFloat
+                                            | Setter::FormatString
+                                            | Setter::Genotype(_)
+                                            | Setter::GenotypeString
                                     )
                                 ) && t.idx != -3
+                                || matches!(t.comparator, Some(Comparator::Filter | Comparator::Id))
                         }
                         Op::Le
                         | Op::Lt
@@ -209,6 +223,12 @@ impl Filter {
                         | Op::Bt
                         | Op::Be
                         | Op::Ne
+                        | Op::Like
+                        | Op::NLike
+                        | Op::Add
+                        | Op::Sub
+                        | Op::Mult
+                        | Op::Div
                         | Op::And
                         | Op::Or
                         | Op::AndVec
