@@ -1220,6 +1220,11 @@ fn write_field(data: &[u8], dst: &mut Vec<u8>) -> io::Result<usize> {
 
             dst.extend_from_slice(&[b'B', b':', subtype]);
 
+            if subtype == b'C' {
+                pasta::sam::io::writer::write_u8_array(dst, &value[5..])?;
+                return Ok(len);
+            }
+
             for item in value[5..].chunks_exact(width) {
                 dst.push(b',');
 
@@ -1719,6 +1724,10 @@ mod tests {
         dst.clear();
         write_field(b"XBBc\x02\x00\x00\x00\x01\xfe", &mut dst)?;
         assert_eq!(dst, b"XB:B:c,1,-2");
+
+        dst.clear();
+        write_field(b"MLBC\x03\x00\x00\x00\x00\x2a\xff", &mut dst)?;
+        assert_eq!(dst, b"ML:B:C,0,42,255");
 
         Ok(())
     }

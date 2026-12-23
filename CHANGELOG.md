@@ -14,6 +14,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - Reading BAM with one BGZF worker is 4-9% faster on long reads, as one or two workers read up to
   16 blocks ahead. A thread that finds the job queue full runs a queued job rather than wait.
 - `ntools reset` reverse-complements two bases at a time and is up to 3.5 times as fast.
+- `ntools fastq -T` and `fasta -T` format byte arrays such as `ML` from a table, and are up to 4.6
+  times as fast on reads with base modifications.
+- pasta: `sam::io::writer::write_u8_array` writes the values of a `B:C` array.
 
 ## [0.11.0] - 2026-12-22
 
