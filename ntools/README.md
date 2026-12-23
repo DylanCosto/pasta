@@ -424,23 +424,60 @@ Intentional differences:
 
 ## Performance
 
-Measured on an Intel Xeon Gold 5418Y VM (24 vCPUs, 122 GB) against samtools/HTSlib 1.24, which
-compresses with libdeflate, as wall time. `-@ N` adds N threads in both tools. Corpus rows
-("short" is 1M synthetic 150 bp paired reads, "long" 9,784 nanopore reads with MM/ML tags) are
-medians of 5 warm runs of ntools 0.9.0 on 2026-11-07. Whole-genome rows (GIAB HG003 35x Illumina,
-HG002 PacBio Revio, HG003 ONT R10.4.1) are one run each, at `-@ 16`, of ntools 0.2.0 on
-2026-11-04, which compressed with libdeflate, except `view BAM->CRAM 3.1`, re-timed with ntools
-0.9.0 on 2026-11-08, with a warm cache. ntools now compresses with zflate
-([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)), which writes BAM faster.
+Against samtools/HTSlib 1.24, which compresses with libdeflate, as wall time on Intel CPUs. `-@ N`
+adds N threads in both tools.
+
+### Long reads
+
+17,077 Nanopore reads (307 MB BAM) and 15,634 PacBio HiFi reads (123 MB BAM), with BAM written at
+level 1 by both tools, on a CPU with AVX2. This is the source in this repository, ahead of release
+0.10.0. With `-@ 8`, medians of 7 runs:
+
+| Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `view -b` (BAM to BAM) | 0.66 s | 0.28 s | **2.34x** | 0.33 s | 0.14 s | **2.34x** |
+| `view -b` (CRAM to BAM) | 0.90 s | 0.54 s | **1.66x** | 0.41 s | 0.18 s | **2.24x** |
+| `view -C` (BAM to CRAM) | 6.45 s | 1.94 s | **3.32x** | 6.08 s | 1.62 s | **3.75x** |
+| `view` (BAM to SAM) | 0.27 s | 0.13 s | **2.04x** | 0.11 s | 0.072 s | **1.56x** |
+| `sort` | 0.84 s | 0.47 s | **1.81x** | 0.44 s | 0.26 s | **1.68x** |
+| `coverage` | 2.50 s | 1.10 s | **2.28x** | 1.75 s | 0.64 s | **2.75x** |
+| `flagstat` | 0.16 s | 0.12 s | **1.36x** | 0.078 s | 0.057 s | **1.37x** |
+| `view -c -q 30` | 0.16 s | 0.11 s | **1.42x** | 0.076 s | 0.054 s | **1.41x** |
+| `index` | 0.16 s | 0.12 s | **1.38x** | 0.079 s | 0.060 s | **1.32x** |
+| `depth` | 0.30 s | 0.22 s | **1.33x** | 0.22 s | 0.16 s | **1.39x** |
+
+On one core, medians of 3 runs:
+
+| Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `view -b` (BAM to BAM) | 4.46 s | 2.07 s | **2.15x** | 2.12 s | 1.00 s | **2.12x** |
+| `view -b` (CRAM to BAM) | 5.36 s | 2.59 s | **2.07x** | 2.32 s | 0.88 s | **2.63x** |
+| `view -C` (BAM to CRAM) | 11.94 s | 11.92 s | 1.00x | 8.49 s | 7.68 s | **1.11x** |
+| `view` (BAM to SAM) | 1.72 s | 0.94 s | **1.83x** | 0.59 s | 0.43 s | **1.35x** |
+| `sort` | 4.90 s | 2.39 s | **2.05x** | 2.29 s | 1.15 s | **1.99x** |
+| `coverage` | 2.59 s | 1.14 s | **2.27x** | 1.75 s | 0.63 s | **2.75x** |
+| `flagstat` | 1.11 s | 0.85 s | **1.30x** | 0.52 s | 0.40 s | **1.30x** |
+| `view -c -q 30` | 1.11 s | 0.85 s | **1.31x** | 0.52 s | 0.39 s | **1.33x** |
+| `index` | 1.21 s | 0.92 s | **1.32x** | 0.52 s | 0.40 s | **1.29x** |
+| `depth` | 1.28 s | 1.15 s | **1.11x** | 0.66 s | 0.63 s | 1.05x |
+
+BAM to CRAM includes checksumming the reference, which both tools do when the header has no `M5` tags.
+
+### Whole genomes and short reads
+
+Corpus rows ("short" is 1M synthetic 150 bp paired reads, "long" 9,784 nanopore reads with MM/ML
+tags) are medians of 5 warm runs of ntools 0.9.0. Whole-genome rows (GIAB HG003 35x Illumina, HG002
+PacBio Revio, HG003 ONT R10.4.1) are one run each, at `-@ 16`, of ntools 0.2.0, which compressed with
+libdeflate, except `view BAM->CRAM 3.1`, re-timed with ntools 0.9.0 with a warm cache. ntools now
+compresses with zflate
+([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)), which writes BAM
+faster.
 
 | Operation | samtools (s) | ntools (s) | Speedup |
 |---|---:|---:|---:|
-| view BAM->SAM, long | 2.120 | 1.560 | 1.36x |
-| view BAM->BAM, long, -@4 | 3.350 | 1.790 | 1.87x |
 | view CRAM->SAM, short | 0.870 | 0.930 | 0.94x |
 | view CRAM->SAM, long, -@8 | 0.550 | 0.330 | 1.67x |
 | sort, short, -@4 | 0.970 | 0.390 | 2.49x |
-| index, long, -@4 | 0.320 | 0.270 | 1.19x |
 | markdup, short | 3.800 | 1.260 | 3.02x |
 | stats, short | 1.650 | 1.010 | 1.63x |
 | mpileup -f (BAQ), short, -@8 (samtools mpileup has no threads) | 27.730 | 3.870 | 7.17x |
@@ -462,6 +499,7 @@ at `-@ 8`, at its default level 6, for a file 5% larger than HTSlib's default.
 
 ### Where samtools is faster
 
+- Writing CRAM 3.1 of Nanopore reads on one core is level with samtools (1.00x above).
 - Writing CRAM 3.0 (`view -C`) single-threaded is level with samtools: on the 35x short reads of
   chr20 (1.1 GB BAM), 57.0 s against 56.8 s (CRAM 3.1: 56.7 s against 63.9 s; at `-@ 16`, 4.0 s
   and 3.9 s against 12.2 s and 12.3 s).
