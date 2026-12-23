@@ -259,7 +259,12 @@ fn variants(seeds: &Seeds) -> Result {
         all.extend(data);
     }
 
-    seeds.put("bcf", "all", &[&all])
+    seeds.put("bcf", "all", &[&all])?;
+    seeds.put(
+        "bcf",
+        "file",
+        &[&variant::bcf::encode_header(&header), &all],
+    )
 }
 
 fn indexes(seeds: &Seeds) -> Result {

@@ -29,7 +29,9 @@ fuzz_target!(|src: &[u8]| {
     let mut writer = sam::io::Writer::new(Vec::new());
 
     // Reading a line takes off one carriage return, so more than one do not last.
-    let has_plain_lines = !src.windows(2).any(|pair| pair == b"\r\r");
+    let has_plain_lines = !src[..src.len() - body.len()]
+        .windows(2)
+        .any(|pair| pair == b"\r\r");
 
     if has_plain_lines && writer.write_header(&header).is_ok() {
         let text = writer.into_inner();

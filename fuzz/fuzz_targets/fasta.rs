@@ -25,10 +25,6 @@ fuzz_target!(|input: &[u8]| {
         !line.contains(&b'\r') && (line.starts_with(b">") || !line.contains(&b'>'))
     });
 
-    if !is_fasta {
-        return;
-    }
-
     let source = || BufReader::with_capacity(1 + usize::from(capacity), Cursor::new(src));
 
     let (records, _) = collect(fasta::io::Reader::new(source()).records());
@@ -53,7 +49,10 @@ fuzz_target!(|input: &[u8]| {
             break;
         };
         let sequence = record.sequence().as_ref();
-        assert_eq!(entry.length(), sequence.len() as u64, "indexed length");
+        assert!(
+            !is_fasta || entry.length() == sequence.len() as u64,
+            "indexed length"
+        );
 
         let len = sequence.len();
         let ranges = [(1, len), (len / 2, len), (len / 3, len / 2), (len, len)];
@@ -64,11 +63,15 @@ fuzz_target!(|input: &[u8]| {
             };
 
             let region = Region::new(entry.name().to_vec(), first..=last);
-            let part = reader.query(&index, &region).expect("an indexed region");
-            assert!(
-                part.sequence().as_ref() == &sequence[start - 1..end],
-                "{start}-{end}"
-            );
+            let part = reader.query(&index, &region);
+
+            if is_fasta {
+                assert!(
+                    part.expect("an indexed region").sequence().as_ref()
+                        == &sequence[start - 1..end],
+                    "{start}-{end}"
+                );
+            }
         }
     }
 });
