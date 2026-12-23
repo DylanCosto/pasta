@@ -91,8 +91,8 @@ is what bcftools uses its threads for, vtools parses VCF lines, decodes BCF reco
 or encodes output on the workers, while keeping the output (and stderr) identical to a serial
 run: a line that needs a header change (an undefined contig or tag) is handed back to the main
 thread, which updates the header as HTSlib does. `merge`, `isec`, `concat -a`, and `annotate -a`
-with a VCF go further: each worker opens the indexed inputs and does one part of the genome after another (not with
-regions, targets, or `merge -g`). A failed write (a full disk) stops the
+with a VCF go further: each worker opens the indexed inputs and does one part of the genome after
+another (not with regions, targets, or `merge -g`). A failed write (a full disk) stops the
 compression threads at once and is reported as bcftools reports it: with the command's error for
 a record it cannot write (`[main_vcfview] Error: cannot write to FILE`, exit status 255), also
 when the threads notice it only while the output is closed. Only a failure on the last block or

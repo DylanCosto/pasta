@@ -26,7 +26,7 @@ use pasta::{
 };
 
 use crate::{
-    commands::view::ViewError,
+    commands::view::{Subset, ViewError},
     filter::{FilterLogic, SiteFilter},
     workers::{self, ReportPanic},
 };
@@ -81,8 +81,9 @@ type WriteQuery<'a> = dyn FnMut(&[u8]) -> anyhow::Result<()> + 'a;
 
 enum Output<'a> {
     View(&'a mut Writer),
-    /// `filter`'s output. Records are written one at a time, as a run without threads writes
-    /// them, so that a run stopped by an error leaves the same output.
+    /// The output of `filter`, and of `view` when it selects or subsets. Records are written
+    /// one at a time, as a run without threads writes them, so that a run stopped by an error
+    /// leaves the same output.
     Filter(&'a mut Writer),
     Query {
         /// Prints on this thread, after a record the workers could not finish.
@@ -300,7 +301,18 @@ pub enum Streamed {
 struct Selection {
     stream: StreamFilter,
     test: Option<(SiteFilter, FilterLogic)>,
-    set: Option<SetFilter>,
+    change: Change,
+}
+
+/// What happens to the selected records.
+#[derive(Clone)]
+pub(crate) enum Change {
+    /// Nothing.
+    None,
+    /// `filter` sets FILTER by the result of the expression.
+    Filter(SetFilter),
+    /// `view` selects further, and subsets samples and alleles.
+    Subset(Subset),
 }
 
 /// What `filter` does to the FILTER column with the result of its expression.
@@ -337,32 +349,44 @@ impl SetFilter {
 }
 
 impl Selection {
-    /// Tests a record, and sets its FILTER for `filter`; `false` when it is not written.
+    /// Tests and changes a record; `false` when it is not written.
     fn passes(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<bool> {
+        if let Change::Subset(subset) = &mut self.change {
+            return subset.keep(header, rec, &mut self.test);
+        }
         let pass = match &mut self.test {
             Some((filter, logic)) => filter.test(header, rec)? == (*logic == FilterLogic::Include),
             None => true,
         };
-        Ok(self.set.map_or(pass, |set| set.apply(rec, pass)))
+        Ok(match &self.change {
+            Change::Filter(set) => set.apply(rec, pass),
+            _ => pass,
+        })
+    }
+
+    /// The header the records are written with, given the input's.
+    fn output_header<'a>(&'a self, header: &'a Header) -> &'a Header {
+        match &self.change {
+            Change::Subset(subset) => subset.output_header().unwrap_or(header),
+            _ => header,
+        }
     }
 }
 
-/// Streams records using `threads` workers. The caller has ruled out subsetting,
-/// nonsequential inputs, and expressions with nonlocal state. `set` changes the FILTER of
-/// each record by the result of the expression.
+/// Streams records using `threads` workers. The caller has ruled out nonsequential inputs
+/// and expressions with nonlocal state.
 pub(crate) fn stream(
     reader: &mut SyncedReader,
     writer: &mut Writer,
     threads: usize,
     stream_filter: StreamFilter,
     expression: Option<(&str, FilterLogic)>,
-    set: Option<SetFilter>,
+    change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
-    let mut output = if set.is_some() {
-        Output::Filter(writer)
-    } else {
-        Output::View(writer)
+    let mut output = match change {
+        Change::None => Output::View(writer),
+        Change::Filter(_) | Change::Subset(_) => Output::Filter(writer),
     };
     stream_to(
         reader,
@@ -370,7 +394,7 @@ pub(crate) fn stream(
         threads,
         stream_filter,
         expression,
-        set,
+        change,
         filter,
     )
 }
@@ -391,7 +415,15 @@ pub(crate) fn stream_query(
         new_print,
         write: &mut write,
     };
-    let result = stream_to(reader, &mut output, threads, filter, None, None, &mut None);
+    let result = stream_to(
+        reader,
+        &mut output,
+        threads,
+        filter,
+        None,
+        Change::None,
+        &mut None,
+    );
     result.map_err(|error| match error {
         ViewError::Synced(e) => anyhow::anyhow!("Error: {e}"),
         ViewError::Write(e) => anyhow::Error::new(e),
@@ -405,7 +437,7 @@ fn stream_to(
     threads: usize,
     stream_filter: StreamFilter,
     expression: Option<(&str, FilterLogic)>,
-    set: Option<SetFilter>,
+    change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
     let source = Source {
@@ -437,7 +469,7 @@ fn stream_to(
             let selection = Selection {
                 stream: stream_filter.clone(),
                 test,
-                set,
+                change: change.clone(),
             };
             let (encoding, _) = log::capture(|| writer.encoding(reader.header()));
             let encoding = encoding.unwrap_or_else(|_| {
@@ -458,7 +490,7 @@ fn stream_to(
         let selection = Selection {
             stream: stream_filter,
             test: filter.take(),
-            set,
+            change,
         };
         drive(
             reader, writer, source, &job_tx, &done_rx, capacity, selection,
@@ -811,6 +843,7 @@ fn emit(
             rlen: rec.rlen(),
         }));
     }
+    let header = selection.output_header(header);
     if !matches!(encoding, Encoding::Query(_)) && bcf::check_sample_count(header, rec).is_err() {
         return Err(StopKind::Retry);
     }
@@ -1045,7 +1078,8 @@ fn serial_tail(
             }
             Entry::Parsed(mut rec) => {
                 if selection.passes(reader.header(), &mut rec)? {
-                    writer.write_record(reader.header(), &mut rec, &mut scratch)?;
+                    let header = selection.output_header(reader.header());
+                    writer.write_record(header, &mut rec, &mut scratch)?;
                 }
                 spare = Some(rec);
             }
@@ -1223,19 +1257,15 @@ mod tests {
         for options in [
             &["-f", "PASS", "-i", "FMT/DP>40"][..],
             &["-i", "ID~\"marker\""],
+            &["-s", "A", "-i", "FMT/DP>40"],
         ] {
             let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 run_view(&input, &out, &[options, &["--threads", "2"]].concat())
             }));
             assert!(result.is_err(), "{options:?} should reach a worker");
         }
-        // Functions and sample subsets still run through the ordinary view path.
+        // Functions still run through the ordinary view path.
         run_view(&input, &out, &["-i", "MAX(FMT/DP)>40", "--threads", "2"])?;
-        run_view(
-            &input,
-            &out,
-            &["-s", "A", "-i", "FMT/DP>40", "--threads", "2"],
-        )?;
         Ok(())
     }
 

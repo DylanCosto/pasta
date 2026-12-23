@@ -12,6 +12,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `vtools filter --threads` evaluates expressions and sets FILTER on worker
   threads for expressions that depend only on the record, and formats the
   output there.
+- `vtools view --threads` selects and subsets records on worker threads:
+  `-s`, `-G`, `-v`, `-m`, `-c`, `-g` and the other options of that kind ran on
+  one thread.
 - `vtools query --threads` prints every kind of field, and evaluates
   expressions that depend only on the record, on worker threads.
 - `vtools norm` reads less of the reference around records that are far

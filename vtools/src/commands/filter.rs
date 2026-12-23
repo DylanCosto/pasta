@@ -876,7 +876,7 @@ fn filter_on_workers(
         opts.threads,
         stream_filter,
         opts.filter_expr,
-        Some(settings.set_filter),
+        pipeline::Change::Filter(settings.set_filter),
         &mut filter,
     )
     .map_err(|e| match e {

@@ -67,6 +67,12 @@ fn vcf() -> String {
     s
 }
 
+/// The records of [`vcf`] with no genotype that names an allele the record lacks. Subsetting
+/// counts the alleles, which stops at one.
+fn countable_vcf() -> String {
+    vcf().replace("\tA\t.\t", "\tA\tC\t")
+}
+
 fn run(args: &[&str], input: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vtools"))
         .args(args)
@@ -154,6 +160,61 @@ fn threads_do_not_change_the_filtered_records() {
             }
         }
         same(&["view", "--no-version", "-i", expr], &input);
+    }
+}
+
+#[test]
+fn threads_do_not_change_what_view_selects() {
+    let input = countable_vcf();
+    let one_alt = input.replace(",<DEL>\t", "\t");
+    for selection in [
+        &["-v", "snps", "-m2", "-M2"][..],
+        &["-V", "indels", "-n"],
+        &["-k"],
+        &["-s", "A"],
+        &["-s", "^A", "-c1", "-i", "QUAL>20"],
+        &["-s", "B,A", "-a"],
+        &["-s", "A", "-x"],
+        &["-s", "B", "-I", "-U"],
+        &["-G", "-e", "FILTER=\"PASS\""],
+        &["-g", "hom", "-p"],
+        &["-C", "1:minor", "-q", "0.2"],
+        &["-A"],
+    ] {
+        let args = [&["view", "--no-version"], selection].concat();
+        // Trimming alleles needs a value of AF for each.
+        let input = if selection.contains(&"-a") {
+            &one_alt
+        } else {
+            &input
+        };
+        let lines = same(&args, input);
+        assert!(!lines.is_empty(), "{args:?}");
+        for output in ["-Ob", "-Oz", "-Ou"] {
+            let (serial, parallel) = run_both(&[&args[..], &[output]].concat(), input);
+            assert!(serial.status.success(), "{args:?}");
+            assert!(parallel.stdout == serial.stdout, "{args:?} {output}");
+        }
+    }
+}
+
+#[test]
+fn view_stops_alike_at_a_record_it_cannot_subset() {
+    for (line, code) in [
+        // An undeclared tag, which subsetting does not take.
+        ("chr1\t9\t.\tA\tC\t9\t.\tNEW=1\tGT\t0/1\t1/1\n", 255),
+        // A genotype with an allele the record lacks.
+        ("chr1\t9\t.\tA\tC\t9\t.\t.\tGT\t0/1\t7/1\n", 1),
+    ] {
+        let mut input = countable_vcf();
+        let at = input.len() / 2;
+        let next = at + input[at..].find('\n').expect("a line") + 1;
+        input.insert_str(next, line);
+        let args = ["view", "--no-version", "-s", "B"];
+        let (serial, parallel) = run_both(&args, &input);
+        assert_eq!(serial.status.code(), Some(code));
+        assert!(!serial.stdout.is_empty());
+        assert!(parallel.stdout == serial.stdout, "{line}");
     }
 }
 
