@@ -259,7 +259,14 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-            prev_alignment_start + alignment_start_or_delta
+            prev_alignment_start
+                .checked_add(alignment_start_or_delta)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "alignment start is out of range",
+                    )
+                })?
         } else {
             alignment_start_or_delta
         };
@@ -477,11 +484,33 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             record.features.reserve(feature_count);
 
             let mut prev_position = 0;
+            // The first position after the bases of the features so far.
+            let mut read_end = 1;
+            let mut is_ordered = true;
 
             for _ in 0..feature_count {
                 let feature = self.read_feature(prev_position)?;
                 prev_position = usize::from(feature.position());
+
+                if let Some(len) = feature.read_len() {
+                    is_ordered &= read_end <= prev_position;
+                    read_end = prev_position + len;
+                }
+
                 record.features.push(feature);
+            }
+
+            // The sequence is rebuilt from the features and the bases between them. The read
+            // length can be 0 for a missing sequence, or when it is not read.
+            let read_length = record.read_length;
+
+            if (!is_ordered && (read_length > 0 || !record.cram_flags.sequence_is_missing()))
+                || (read_length > 0 && read_end - 1 > read_length)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "read features overlap or run past the end of the read",
+                ));
             }
         }
 

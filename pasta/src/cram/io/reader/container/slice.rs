@@ -349,6 +349,10 @@ impl<'c> Slice<'c> {
         }
 
         for record in &mut records {
+            if reads_reference_sequences && needs_reference_sequence(record) {
+                validate_reference(record)?;
+            }
+
             crate::cram::record::md_nm::add_missing_md_nm(record, md_nm);
         }
 
@@ -982,6 +986,54 @@ fn reference_span(record: &Record<'_>) -> Option<(Position, usize)> {
     (read_end <= record.read_length + 1).then_some((alignment_start, alignment_span))
 }
 
+/// Checks that the record's sequence can be rebuilt: that it starts within its reference
+/// sequence, or without one, that its features hold every base.
+fn validate_reference(record: &Record<'_>) -> io::Result<()> {
+    let is_valid = match &record.reference_sequence {
+        Some(
+            ReferenceSequence::Embedded {
+                reference_start, ..
+            }
+            | ReferenceSequence::ExternalRange {
+                reference_start, ..
+            },
+        ) => record
+            .alignment_start
+            .is_some_and(|start| *reference_start <= start),
+        Some(ReferenceSequence::External { .. }) => record.alignment_start.is_some(),
+        None => features_hold_every_base(record),
+    };
+
+    if is_valid {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record has bases without a reference sequence",
+        ))
+    }
+}
+
+fn features_hold_every_base(record: &Record<'_>) -> bool {
+    let mut read_end = 1;
+
+    for feature in &record.features {
+        let Some(len) = feature.read_len() else {
+            continue;
+        };
+
+        if matches!(feature, Feature::Substitution { .. })
+            || usize::from(feature.position()) != read_end
+        {
+            return false;
+        }
+
+        read_end += len;
+    }
+
+    read_end == record.read_length + 1
+}
+
 /// Returns whether reconstructing the record's sequence reads only reference positions in the
 /// `len` positions from `reference_start`.
 fn reads_reference_within(record: &Record<'_>, reference_start: Position, len: usize) -> bool {
@@ -1487,20 +1539,23 @@ mod tests {
             .external_reference_sequence_is_required = false;
         let slice = container.slices().next().unwrap()?;
         let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
-        let records = slice.records(
+        let result = slice.records(
             repository,
             &header,
             &compression_header,
             &core_data_src,
             &external_data_srcs,
-        )?;
+        );
 
         // As in slices with one reference sequence (and HTSlib), records get no external
-        // reference sequence when it is not required: their bases are stored verbatim.
-        assert_eq!(records.len(), 2);
-        for record in records {
-            assert!(record.reference_sequence.is_none());
-        }
+        // reference sequence when it is not required: their bases are stored verbatim. These are
+        // not, as the slice was written against the reference sequences.
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            e.to_string(),
+            "record has bases without a reference sequence"
+        );
 
         Ok(())
     }

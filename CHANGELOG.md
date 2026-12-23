@@ -20,6 +20,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `variant::index::Index::parse` rejects a CSI index whose levels or minimum shift overflow a bin or
   a position. Queries of one could take minutes or panic.
 - Debug-printing a BAM or SAM record with malformed auxiliary data no longer panics.
+- A malformed CRAM record whose read features overlap or run past its end, or whose bases need a
+  reference sequence that it does not have, is an error. Its bases or CIGAR could panic or be wrong.
 
 ## [0.11.0] - 2026-12-22
 
