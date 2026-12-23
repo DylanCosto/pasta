@@ -37,6 +37,11 @@ const INITIAL_BLOCKS: usize = 8;
 /// Blocks in flight per worker.
 const BLOCKS_PER_WORKER: usize = 4;
 
+/// One or two workers read twice as far ahead, up to this many blocks: the calling thread and the
+/// reader thread decompress too, and would run out of blocks. A larger window makes four workers
+/// slower at writing BAM on the same pool, and 12 or more slower at reading.
+const SMALL_POOL_BLOCKS: usize = 16;
+
 /// The most blocks one job decompresses. On 64-bit Arm, zflate's batch decoder decodes two
 /// blocks at a time on one thread, overlapping their work (on an Apple M4 Pro, long-read BAMs
 /// inflate about 25% faster, and batches of 8 do as well as larger ones); elsewhere a job takes
@@ -44,9 +49,14 @@ const BLOCKS_PER_WORKER: usize = 4;
 /// slower than decompression (see [`spawn_reader`]).
 const MAX_BATCH: usize = if cfg!(target_arch = "aarch64") { 8 } else { 1 };
 
-/// The blocks in flight: enough for a batch per worker.
-fn buffer_count(worker_count: usize, max_batch: usize) -> usize {
-    worker_count * BLOCKS_PER_WORKER.max(max_batch) + NON_WORKER_COUNT
+/// The blocks in flight: enough for a batch per worker. After a seek, when a query may need only a
+/// few blocks, small pools read no further ahead than others.
+fn buffer_count(worker_count: usize, max_batch: usize, after_seek: bool) -> usize {
+    let mut blocks = worker_count * BLOCKS_PER_WORKER.max(max_batch);
+    if !after_seek {
+        blocks = blocks.max((worker_count * 2 * BLOCKS_PER_WORKER).min(SMALL_POOL_BLOCKS));
+    }
+    blocks + NON_WORKER_COUNT
 }
 
 enum State<R> {
@@ -440,7 +450,11 @@ where
             },
         };
         let helpers = mem::take(&mut self.next_helpers);
-        let buffer_count = buffer_count(self.worker_count.get() + helpers, self.max_batch);
+        let buffer_count = buffer_count(
+            self.worker_count.get() + helpers,
+            self.max_batch,
+            self.expand_after != 0,
+        );
         self.expand_after = self.expand_after.min(buffer_count);
 
         let (read_tx, read_rx) = crossbeam_channel::bounded(buffer_count);
@@ -1098,6 +1112,25 @@ mod tests {
     fn paired_work() -> (Work, BufferedRx) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         ((Buffer::default(), Reply::new(&tx)), rx)
+    }
+
+    #[test]
+    fn only_small_pools_read_further_ahead() {
+        for (workers, stream, seek) in [
+            (1, 8, 4),
+            (2, 16, 8),
+            (3, 16, 12),
+            (4, 16, 16),
+            (16, 64, 64),
+        ] {
+            let blocks = |after_seek| buffer_count(workers, 1, after_seek) - NON_WORKER_COUNT;
+            assert_eq!(
+                (blocks(false), blocks(true)),
+                (stream, seek),
+                "{workers} workers"
+            );
+        }
+        assert_eq!(buffer_count(1, 8, false), buffer_count(1, 8, true));
     }
 
     #[test]

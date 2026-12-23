@@ -52,6 +52,7 @@ impl Byte {
             }
             Self::Huffman(decoder) => {
                 if let &[symbol] = decoder.alphabet() {
+                    external_data_readers.add_generated_bytes(len)?;
                     Ok(Cow::from(vec![symbol as u8; len]))
                 } else {
                     (0..len)
@@ -63,10 +64,16 @@ impl Byte {
             Self::Beta {
                 offset,
                 len: bit_len,
-            } => (0..len)
-                .map(|_| decode_beta(core_data_reader, *offset, *bit_len).map(|i| i as u8))
-                .collect::<io::Result<Vec<_>>>()
-                .map(Cow::from),
+            } => {
+                if *bit_len == 0 {
+                    external_data_readers.add_generated_bytes(len)?;
+                }
+
+                (0..len)
+                    .map(|_| decode_beta(core_data_reader, *offset, *bit_len).map(|i| i as u8))
+                    .collect::<io::Result<Vec<_>>>()
+                    .map(Cow::from)
+            }
         }
     }
 
@@ -213,6 +220,29 @@ mod tests {
             &[0x44, 0x4e, 0x4e, 0x4e],
         )?;
         t(&Byte::Beta { offset: 0, len: 2 }, 4, &[2, 0, 0, 0])?;
+
+        Ok(())
+    }
+
+    /// Bytes that take no data are counted, against a limit for the slice.
+    #[test]
+    fn test_decode_take_from_constant_encodings() -> io::Result<()> {
+        let mut external_data_readers = ExternalDataReaders::new();
+        external_data_readers.add_generated_bytes((1 << 28) - 2)?;
+
+        for codec in [
+            Byte::Huffman(CanonicalHuffmanDecoder::constant(0x4e)),
+            Byte::Beta { offset: 0, len: 0 },
+        ] {
+            let mut core_data_reader = BitReader::new(&[]);
+            let mut decode =
+                |len| codec.decode_take(&mut core_data_reader, &mut external_data_readers, len);
+            assert_eq!(decode(1)?.len(), 1);
+            assert!(decode(2).is_err());
+            // What failed was counted too.
+            external_data_readers = ExternalDataReaders::new();
+            external_data_readers.add_generated_bytes((1 << 28) - 2)?;
+        }
 
         Ok(())
     }

@@ -8,7 +8,7 @@ use super::INT8_VECTOR_END;
 pub(super) fn biallelic(data: &[u8], width: usize) -> Option<[i32; 2]> {
     let (high, counts) = {
         #[cfg(target_arch = "x86_64")]
-        if data.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+        if data.len() >= 128 && is_x86_feature_detected!("avx2") {
             // SAFETY: the only required CPU feature is checked above.
             unsafe { count_bytes_avx2(data) }
         } else {
@@ -177,7 +177,7 @@ mod tests {
         let check = |data: &[u8], width| {
             let mut counts = [0, 0];
             #[cfg(target_arch = "x86_64")]
-            if std::arch::is_x86_feature_detected!("avx2") {
+            if is_x86_feature_detected!("avx2") {
                 // SAFETY: runtime detection established AVX2 support.
                 let vectorized = unsafe { count_bytes_avx2(data) };
                 assert_eq!(count_bytes(data), vectorized);

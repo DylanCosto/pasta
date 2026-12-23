@@ -123,8 +123,14 @@ where
 
             match self.reader.read_container(&mut container) {
                 Ok(0) => self.is_done = true,
-                // A container without slices is passed over on the next pass.
-                Ok(_) => self.container = Some((Arc::new(container), 0)),
+                Ok(_) => match check_compression_header(&container) {
+                    // A container without slices is passed over on the next pass.
+                    Ok(()) => self.container = Some((Arc::new(container), 0)),
+                    Err(e) => {
+                        self.is_done = true;
+                        self.in_flight.push_back(ready(Ok(Err(e))));
+                    }
+                },
                 Err(e) => {
                     self.is_done = true;
                     self.in_flight.push_back(ready(Ok(Err(e))));
@@ -286,6 +292,18 @@ impl Decoder {
     }
 }
 
+/// Checks the compression header of a container without slices, which no job reads, as
+/// [`Reader::records`] would.
+///
+/// That it has no records was checked when it was read.
+fn check_compression_header(container: &Container) -> io::Result<()> {
+    if container.slice_count() == 0 {
+        container.compression_header()?;
+    }
+
+    Ok(())
+}
+
 /// Returns a channel that already holds `decoded`.
 fn ready(decoded: Decoded) -> Receiver<Decoded> {
     let (tx, rx) = crossbeam_channel::bounded(1);
@@ -298,7 +316,7 @@ fn ready(decoded: Decoded) -> Receiver<Decoded> {
 mod tests {
     use super::*;
     use crate::bgzf::io::worker::{MARKER_PANIC, PANIC_MARKER, assert_panics_with, within_timeout};
-    use crate::cram::io::writer::compression::Options;
+    use crate::cram::io::writer::{compression::Options, container::write_header};
     use crate::sam::alignment::{io::Write as _, record::Flags};
 
     /// Unmapped records, 2 per slice, one of which is named with the test panic marker.
@@ -331,6 +349,42 @@ mod tests {
 
         writer.try_finish(&header)?;
         Ok(writer.into_inner())
+    }
+
+    #[test]
+    fn the_compression_header_of_a_container_without_slices_is_checked() -> io::Result<()> {
+        let data = marked_data()?;
+        let mut reader = Reader::new(&data[..]);
+        let header = reader.read_header()?;
+        let mut container = Container::default();
+        reader.read_container(&mut container)?;
+
+        container.header.landmarks.clear();
+        container.header.record_count = 0;
+
+        // The file ends without an EOF container, which is found only after a valid header.
+        for (mask, expected) in [
+            (0x00, io::ErrorKind::UnexpectedEof),
+            (0xff, io::ErrorKind::InvalidData),
+        ] {
+            let mut blocks = container.src().to_vec();
+            blocks[8] ^= mask;
+
+            let mut src = Vec::new();
+            write_header(&mut src, container.header(), blocks.len())?;
+            src.extend(blocks);
+
+            let mut reader = Reader::new(&src[..]);
+            let e = reader.records(&header).next().unwrap().unwrap_err();
+            assert_eq!(e.kind(), expected);
+
+            let mut reader = Reader::new(&src[..]);
+            let mut records = reader.multithreaded_records(&header, NonZero::<usize>::MIN);
+            let e = records.next().unwrap().unwrap_err();
+            assert_eq!(e.kind(), expected);
+        }
+
+        Ok(())
     }
 
     #[test]

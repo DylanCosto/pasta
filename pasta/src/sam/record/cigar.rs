@@ -36,7 +36,7 @@ impl<'a> Cigar<'a> {
         self.0.is_empty()
     }
 
-    /// Returns an iterator over CIGAR operations.
+    /// Returns an iterator over CIGAR operations. It ends after an error.
     ///
     /// # Examples
     ///
@@ -65,7 +65,7 @@ impl<'a> Cigar<'a> {
             if src.is_empty() {
                 None
             } else {
-                Some(parse_op(&mut src))
+                Some(parse_op(&mut src).inspect_err(|_| src = &[]))
             }
         })
     }
@@ -124,6 +124,15 @@ impl<'a> TryFrom<Cigar<'a>> for crate::sam::alignment::record_buf::Cigar {
 mod tests {
     use super::*;
     use crate::sam::alignment::record::Cigar as _;
+
+    #[test]
+    fn test_iter_ends_after_an_error() {
+        for src in [&b"8M99999999999999999999M1D"[..], b"8M1", b"8M1?2M"] {
+            let results: Vec<_> = Cigar::new(src).iter().take(10).collect();
+            assert!(results.len() < 10, "{results:?}");
+            assert!(results.iter().any(Result::is_err), "{results:?}");
+        }
+    }
 
     #[test]
     fn test_len() {

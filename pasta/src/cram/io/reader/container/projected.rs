@@ -8,8 +8,8 @@ use super::{
     block::{read_block_header, validate_content_type},
     checked_slices,
     header::read_header,
-    read_compression_header, read_slice,
-    slice::{Slice, records::Selection},
+    read_compression_header,
+    slice::{Slice, read_slice_header, records::Selection},
 };
 use crate::cram::{
     container::{
@@ -89,7 +89,7 @@ impl Selected {
                 ContentType::SliceHeader,
                 |_| true,
             )?;
-            let mut h = read_slice(&mut &src[offset..])?.into_header();
+            let mut h = read_slice_header(&mut &src[offset..], end - start)?;
             src.truncate(offset);
             let embedded = h
                 .embedded_reference_bases_block_content_id()

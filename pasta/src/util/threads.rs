@@ -416,10 +416,23 @@ impl<J: Job> Workers<J> {
 
     /// Runs `job` on a thread of the pool. A job that panics aborts the process, as on a rayon
     /// pool, so jobs catch their own panics.
-    pub(crate) fn submit(&self, job: J) {
-        self.jobs
-            .send(job)
-            .expect("the pool's threads wait for jobs while it exists");
+    ///
+    /// While the queue is full, this thread runs queued jobs itself rather than sleep: a reader
+    /// and a writer sharing a small pool can fill it with more work than its threads keep up with.
+    pub(crate) fn submit(&self, mut job: J) {
+        use crossbeam_channel::TrySendError;
+
+        loop {
+            job = match self.jobs.try_send(job) {
+                Ok(()) => return,
+                Err(TrySendError::Full(job)) => job,
+                Err(TrySendError::Disconnected(_)) => {
+                    unreachable!("the pool's threads wait for jobs while it exists")
+                }
+            };
+
+            self.try_run();
+        }
     }
 }
 
@@ -594,6 +607,31 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), thread::current().id());
         assert!(!ready.try_run());
         drop(release);
+    }
+
+    #[test]
+    fn submitting_to_a_full_queue_runs_queued_jobs() {
+        crate::bgzf::io::worker::within_timeout(|| {
+            let workers = job_pool::<Task>(NonZero::<usize>::MIN, Some(1)).unwrap();
+            let (started, busy) = crossbeam_channel::bounded(1);
+            let (release, wait) = crossbeam_channel::bounded::<()>(0);
+            workers.submit(Box::new(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            }));
+            busy.recv().unwrap();
+
+            // The only worker is held, so this thread has to make room in the queue.
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for i in 0..100 {
+                let tx = tx.clone();
+                workers.submit(Box::new(move || tx.send(i).unwrap()));
+            }
+            assert!(rx.len() >= 90, "{} jobs ran", rx.len());
+
+            drop((release, tx));
+            assert_eq!(rx.iter().collect::<Vec<_>>(), (0..100).collect::<Vec<_>>());
+        });
     }
 
     #[test]

@@ -10,7 +10,7 @@ use super::{
     CIGAR_MATCH, CIGAR_PAD, CIGAR_SEQUENCE_MATCH, CIGAR_SEQUENCE_MISMATCH, CIGAR_SKIP,
     CIGAR_SOFT_CLIP, GC_IN_BYTE, INWARD, Info, OTHER, OUTWARD, PAIR_MAX, PENDING_BASES, Pair,
     QUALITY_BINS, Stats,
-    cycles::{BaseCounts, PendingRead, Segment, count_cycles},
+    cycles::{BaseCounts, PendingRead, Segment},
     record::{
         Bam, READ_ORDER_FIRST, READ_ORDER_LAST, consumes_reference, integer_field, string_value,
     },
@@ -336,25 +336,20 @@ impl Stats {
                 Segment::Other
             };
 
-            if self.workers == 0 {
-                let mut tables = self.cycle_tables();
-                count_cycles(bam.seq, bam.qual, strand, segment, &mut tables);
-            } else {
-                let pending = &mut self.pending;
-                let start = pending.data.len();
-                pending.data.extend_from_slice(bam.seq);
-                pending.data.extend_from_slice(bam.qual);
-                pending.reads.push(PendingRead {
-                    start,
-                    len: seq_len,
-                    strand,
-                    segment,
-                });
-                pending.max_len = pending.max_len.max(seq_len);
+            let pending = &mut self.pending;
+            let start = pending.data.len();
+            pending.data.extend_from_slice(bam.seq);
+            pending.data.extend_from_slice(bam.qual);
+            pending.reads.push(PendingRead {
+                start,
+                len: seq_len,
+                strand,
+                segment,
+            });
+            pending.max_len = pending.max_len.max(seq_len);
 
-                if pending.data.len() >= PENDING_BASES {
-                    self.flush_cycles();
-                }
+            if pending.data.len() >= PENDING_BASES {
+                self.flush_cycles();
             }
         }
 

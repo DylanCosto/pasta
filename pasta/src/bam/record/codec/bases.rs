@@ -25,7 +25,7 @@ pub(crate) fn pack_bases(l: u8, r: u8) -> u8 {
 
 pub(crate) fn append_packed(dst: &mut Vec<u8>, src: &[u8]) {
     #[cfg(target_arch = "x86_64")]
-    let src = if src.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+    let src = if src.len() >= 128 && is_x86_feature_detected!("avx2") {
         let (blocks, remainder) = src.as_chunks::<64>();
         dst.reserve(src.len().div_ceil(2));
         // SAFETY: AVX2 is available.
@@ -48,7 +48,7 @@ pub(crate) fn pack_bases_in_place(buf: &mut [u8]) {
     #[cfg(not(target_arch = "x86_64"))]
     let start = 0;
     #[cfg(target_arch = "x86_64")]
-    let start = if buf.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+    let start = if buf.len() >= 128 && is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 is available.
         unsafe { avx2::in_place(buf) }
     } else {

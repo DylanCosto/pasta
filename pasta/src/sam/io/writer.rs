@@ -11,7 +11,7 @@ use self::header::write_header;
 pub(crate) use self::record::write_record;
 pub use self::{
     builder::Builder,
-    num::{write_f32, write_f64},
+    num::{write_f32, write_f64, write_u8_array},
 };
 use crate::sam::{Header, Record};
 

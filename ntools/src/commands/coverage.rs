@@ -5,6 +5,7 @@ mod histogram;
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
+    ops::Range,
     path::{Path, PathBuf},
     thread,
 };
@@ -15,7 +16,10 @@ use pasta::sam::{self as sam, alignment::record::Flags};
 
 use crate::{
     alignment::{AlignmentIndex, AlignmentReader, ReadOptions, Rec},
-    depth::{Cell, CountOptions, DEFAULT_EXCLUDE_FLAGS, DepthWindow, cigar_query_length, format_g},
+    depth::{
+        Cell, CountOptions, DEFAULT_EXCLUDE_FLAGS, DepthWindow, QualityTotal, cigar_query_length,
+        format_g,
+    },
     file_list, flags, hts_region, output,
 };
 
@@ -250,6 +254,9 @@ struct Scan {
     max_count: Option<usize>,
     region: Option<String>,
     reference_count: usize,
+    /// The 1-based positions counted on each reference sequence, if base qualities are summed by
+    /// read rather than by position.
+    quality_ranges: Option<Vec<Range<usize>>>,
 }
 
 /// Per-reference read counts from one input.
@@ -260,6 +267,8 @@ struct ReadCounts {
     /// Reads that pass the filters.
     selected: u64,
     mapping_quality_sum: u64,
+    /// The base qualities summed by read.
+    quality: QualityTotal,
 }
 
 pub fn run(args: Args) -> anyhow::Result<()> {
@@ -308,6 +317,12 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         n => Some(usize::try_from(n).unwrap_or(usize::MAX)),
     };
 
+    let mut summary = Summary::new(&header, region, mode, args.min_depth);
+
+    // Without thresholds on the depth or the base quality, every aligned base counts.
+    let quality_ranges =
+        (summary.min_depth == 1 && args.min_base_quality == 0).then(|| summary.position_ranges());
+
     let scan = Scan {
         filter: ReadFilter {
             exclude: args.exclude_flags.unwrap_or(DEFAULT_EXCLUDE_FLAGS),
@@ -318,15 +333,14 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         count_options: CountOptions {
             min_base_quality: args.min_base_quality,
             include_deletions: false,
-            track_quality: true,
+            track_quality: quality_ranges.is_none(),
             include_skips: false,
         },
         max_count,
         region: args.region.clone(),
         reference_count: header.reference_sequences().len(),
+        quality_ranges,
     };
-
-    let mut summary = Summary::new(&header, region, mode, args.min_depth);
 
     let counts = if let [(reader, path, input_header)] = inputs.as_mut_slice() {
         scan_input(
@@ -585,7 +599,21 @@ where
 
         last_id = id;
 
-        window.add(&record, header, emit)?;
+        let range = scan
+            .quality_ranges
+            .as_ref()
+            .and_then(|ranges| ranges.get(id));
+
+        match (range, counts.get_mut(id)) {
+            (Some(range), Some(c)) => {
+                let total = window.add_with_quality_total(&record, header, range.clone(), emit)?;
+                c.quality.sum += total.sum;
+                c.quality.missing += total.missing;
+            }
+            _ => {
+                window.add(&record, header, emit)?;
+            }
+        }
 
         Ok(())
     };
@@ -706,6 +734,15 @@ impl Summary {
         }
     }
 
+    /// The 1-based positions counted on each reference sequence.
+    fn position_ranges(&self) -> Vec<Range<usize>> {
+        let position = |n: i64| usize::try_from(n).unwrap_or(0) + 1;
+        self.tallies
+            .iter()
+            .map(|tally| position(tally.start)..position(tally.end))
+            .collect()
+    }
+
     /// Adds a position some read piles up on (1-based), with the inputs' cells summed.
     #[inline]
     fn add(&mut self, id: usize, position: usize, cell: &Cell) {
@@ -759,6 +796,11 @@ impl Summary {
             tally.counts.reads += c.reads;
             tally.counts.selected += c.selected;
             tally.counts.mapping_quality_sum += c.mapping_quality_sum;
+
+            // The bases without a quality are among those counted by position.
+            tally.quality_sum += c.quality.sum;
+            tally.quality_count -= c.quality.missing;
+            self.missing_quality |= c.quality.missing > 0;
         }
     }
 

@@ -17,7 +17,7 @@ use anyhow::{Context, bail};
 use crate::global_args::{IgnoredWriteIndex, InputFormatOptions, Verbosity};
 use crate::{
     alignment::{AlignmentReader, RawEncoder, ReadOptions},
-    bam_raw::{BASES, Record, field},
+    bam_raw::{Record, field},
     commands::flags,
     sanitize::{Sanitize, sanitize_raw},
     sequence::Strand,
@@ -386,11 +386,8 @@ fn checksum(
     };
 
     reader.for_each_while(&header, |rec| {
-        record.clear();
-
-        record.extend_from_slice(rec.encode_raw(&header, &mut encoder)?);
-
-        let flags = Record::new(&record)?.flags();
+        let raw: &[u8] = rec.encode_raw(&header, &mut encoder)?;
+        let flags = Record::new(raw)?.flags();
 
         if flags & options.exclude_flags != 0
             || flags & options.require_flags != options.require_flags
@@ -398,11 +395,16 @@ fn checksum(
             return Ok(true);
         }
 
-        if options.sanitize.0 != 0 {
+        let raw = if options.sanitize.0 == 0 {
+            raw
+        } else {
+            record.clear();
+            record.extend_from_slice(raw);
             sanitize_raw(&mut record, &lengths, options.sanitize)?;
-        }
+            &record
+        };
 
-        let r = Record::new(&record)?;
+        let r = Record::new(raw)?;
         let flags = r.flags();
         let (crcs, read_group) = read_crcs(&r, options, selection, &tag_index, &mut buffers)?;
 
@@ -598,37 +600,46 @@ fn fill_seq_qual(r: &Record<'_>, strand: Strand, seq: &mut Vec<u8>, qual: &mut V
     seq.clear();
     qual.clear();
 
-    // Each packed byte holds two bases; a last odd one is dropped by the truncation.
-    let pairs = match strand {
-        Strand::Reverse => &COMPLEMENT_PAIRS,
-        Strand::Forward => &BASE_PAIRS,
-    };
-    seq.extend(packed.iter().flat_map(|&b| pairs[usize::from(b)]));
-    seq.truncate(len);
-
     if strand == Strand::Reverse {
-        seq.reverse();
+        seq.resize(len, 0);
+        // An odd last base is written first.
+        let (first, pairs) = seq.split_at_mut(len % 2);
+
+        if let [first] = first {
+            *first = SEQ_NT16_COMPLEMENT_STR[usize::from(packed[len / 2] >> 4)];
+        }
+
+        for (pair, &b) in pairs
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(packed[..len / 2].iter().rev())
+        {
+            *pair = REVERSE_COMPLEMENT_PAIRS[usize::from(b)];
+        }
+
         qual.extend(quals.iter().rev().map(|q| q.wrapping_add(33)));
     } else {
+        r.decode_sequence(seq);
         qual.extend(quals.iter().map(|q| q.wrapping_add(33)));
     }
 }
 
-/// The two bases of each packed sequence byte, as `table` spells the 4-bit codes.
-const fn base_pairs(table: &[u8; 16]) -> [[u8; 2]; 256] {
+/// The reverse complement of the two bases of each packed sequence byte.
+static REVERSE_COMPLEMENT_PAIRS: [[u8; 2]; 256] = {
     let mut pairs = [[0; 2]; 256];
     let mut i = 0;
 
     while i < 256 {
-        pairs[i] = [table[i >> 4], table[i & 0x0f]];
+        pairs[i] = [
+            SEQ_NT16_COMPLEMENT_STR[i & 0x0f],
+            SEQ_NT16_COMPLEMENT_STR[i >> 4],
+        ];
         i += 1;
     }
 
     pairs
-}
-
-static BASE_PAIRS: [[u8; 2]; 256] = base_pairs(BASES);
-static COMPLEMENT_PAIRS: [[u8; 2]; 256] = base_pairs(SEQ_NT16_COMPLEMENT_STR);
+};
 
 fn is_tag_char(c: u8) -> bool {
     (b'0'..=b'z').contains(&c)
@@ -1339,6 +1350,40 @@ mod tests {
         let short = crcs("70000M")?;
         let fields = |c: Crcs| [c.seq, c.name, c.qual, c.aux, c.pos, c.cigar, c.mate];
         assert_eq!(fields(long), fields(short));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_fill_seq_qual() -> io::Result<()> {
+        for len in 0..20u8 {
+            let codes: Vec<u8> = (0..len).map(|i| (i * 7 + 3) % 16).collect();
+            let quals: Vec<u8> = (0..len).collect();
+            let mut raw = vec![0; field::NAME];
+            raw[8] = 2;
+            raw[16] = len;
+            raw.extend_from_slice(b"r\0");
+            raw.extend(
+                codes
+                    .chunks(2)
+                    .map(|c| (c[0] << 4) | c.get(1).copied().unwrap_or(0)),
+            );
+            raw.extend_from_slice(&quals);
+            let r = Record::new(&raw)?;
+            let (mut seq, mut qual) = (Vec::new(), Vec::new());
+
+            fill_seq_qual(&r, Strand::Forward, &mut seq, &mut qual);
+            let base = |table: &[u8; 16], c: u8| table[usize::from(c)];
+            let forward = codes.iter().map(|&c| base(b"=ACMGRSVTWYHKDBN", c));
+            assert!(seq.iter().copied().eq(forward));
+            assert!(qual.iter().copied().eq(quals.iter().map(|q| q + 33)));
+
+            fill_seq_qual(&r, Strand::Reverse, &mut seq, &mut qual);
+            let reverse = codes.iter().rev();
+            let reverse = reverse.map(|&c| base(SEQ_NT16_COMPLEMENT_STR, c));
+            assert!(seq.iter().copied().eq(reverse));
+            assert!(qual.iter().copied().eq(quals.iter().rev().map(|q| q + 33)));
+        }
 
         Ok(())
     }

@@ -43,10 +43,6 @@ impl<'c> Slice<'c> {
         Self { header, src }
     }
 
-    pub(super) fn into_header(self) -> Header {
-        self.header
-    }
-
     pub(crate) fn header(&self) -> &Header {
         &self.header
     }
@@ -247,6 +243,7 @@ impl<'c> Slice<'c> {
         selection: &Selection,
     ) -> io::Result<Records<'c, 'ch>> {
         let mut sources = ExternalDataReaders::new();
+        sources.add_size(core.len());
         for (id, src) in external {
             sources.insert(*id, src);
         }
@@ -352,6 +349,10 @@ impl<'c> Slice<'c> {
         }
 
         for record in &mut records {
+            if reads_reference_sequences && needs_reference_sequence(record) {
+                validate_reference(record)?;
+            }
+
             crate::cram::record::md_nm::add_missing_md_nm(record, md_nm);
         }
 
@@ -398,8 +399,29 @@ impl<'c> Slice<'c> {
 }
 
 pub fn read_slice<'c>(src: &mut &'c [u8]) -> io::Result<Slice<'c>> {
-    let header = read_header(src)?;
+    let size = src.len();
+    let header = read_slice_header(src, size)?;
     Ok(Slice { header, src })
+}
+
+/// Reads the header of a slice of `size` bytes, which `src` may hold only the start of.
+///
+/// A record whose every value is a constant takes no data, so without a limit on their number, a
+/// slice of a few bytes could hold billions.
+pub(super) fn read_slice_header(src: &mut &[u8], size: usize) -> io::Result<Header> {
+    // Far more than HTSlib writes in a slice (10,000 by default).
+    const MIN_LIMIT: usize = 1 << 20;
+
+    let header = read_header(src)?;
+
+    if header.record_count() > MIN_LIMIT.max(size.saturating_mul(8)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "slice has too many records for its size",
+        ));
+    }
+
+    Ok(header)
 }
 
 /// Where read names come from.
@@ -964,6 +986,54 @@ fn reference_span(record: &Record<'_>) -> Option<(Position, usize)> {
     (read_end <= record.read_length + 1).then_some((alignment_start, alignment_span))
 }
 
+/// Checks that the record's sequence can be rebuilt: that it starts within its reference
+/// sequence, or without one, that its features hold every base.
+fn validate_reference(record: &Record<'_>) -> io::Result<()> {
+    let is_valid = match &record.reference_sequence {
+        Some(
+            ReferenceSequence::Embedded {
+                reference_start, ..
+            }
+            | ReferenceSequence::ExternalRange {
+                reference_start, ..
+            },
+        ) => record
+            .alignment_start
+            .is_some_and(|start| *reference_start <= start),
+        Some(ReferenceSequence::External { .. }) => record.alignment_start.is_some(),
+        None => features_hold_every_base(record),
+    };
+
+    if is_valid {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record has bases without a reference sequence",
+        ))
+    }
+}
+
+fn features_hold_every_base(record: &Record<'_>) -> bool {
+    let mut read_end = 1;
+
+    for feature in &record.features {
+        let Some(len) = feature.read_len() else {
+            continue;
+        };
+
+        if matches!(feature, Feature::Substitution { .. })
+            || usize::from(feature.position()) != read_end
+        {
+            return false;
+        }
+
+        read_end += len;
+    }
+
+    read_end == record.read_length + 1
+}
+
 /// Returns whether reconstructing the record's sequence reads only reference positions in the
 /// `len` positions from `reference_start`.
 fn reads_reference_within(record: &Record<'_>, reference_start: Position, len: usize) -> bool {
@@ -1195,6 +1265,42 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_record_count_is_bounded_by_the_size() {
+        fn is_valid(record_count: u32, size: usize) -> bool {
+            // No reference sequence, then the record count as five bytes of ITF8, the record
+            // counter, one block, no block content IDs, no embedded reference and no checksum.
+            let n = record_count;
+            let mut header = vec![0xff, 0xff, 0xff, 0xff, 0x0f, 0, 0];
+            header.extend([0xf0 | (n >> 28) as u8, (n >> 20) as u8, (n >> 12) as u8]);
+            header.extend([(n >> 4) as u8, n as u8 & 0x0f, 0, 1, 0]);
+            header.extend([0xff, 0xff, 0xff, 0xff, 0x0f]);
+            header.extend([0; 16]);
+
+            let len = header.len() as u8;
+            let mut src = vec![0, 2, 0, len, len];
+            src.extend(header);
+            src.extend(zflate::crc32(0, &src).to_le_bytes());
+
+            match read_slice_header(&mut &src[..], size) {
+                Ok(header) => {
+                    assert_eq!(header.record_count(), n as usize);
+                    true
+                }
+                Err(e) => {
+                    assert_eq!(e.to_string(), "slice has too many records for its size");
+                    false
+                }
+            }
+        }
+
+        assert!(is_valid(1 << 20, 100));
+        assert!(!is_valid((1 << 20) + 1, 100));
+        assert!(!is_valid(i32::MAX as u32, 1 << 20));
+        assert!(is_valid(1 << 23, 1 << 20));
+        assert!(!is_valid((1 << 23) + 1, 1 << 20));
     }
 
     #[test]
@@ -1433,20 +1539,23 @@ mod tests {
             .external_reference_sequence_is_required = false;
         let slice = container.slices().next().unwrap()?;
         let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
-        let records = slice.records(
+        let result = slice.records(
             repository,
             &header,
             &compression_header,
             &core_data_src,
             &external_data_srcs,
-        )?;
+        );
 
         // As in slices with one reference sequence (and HTSlib), records get no external
-        // reference sequence when it is not required: their bases are stored verbatim.
-        assert_eq!(records.len(), 2);
-        for record in records {
-            assert!(record.reference_sequence.is_none());
-        }
+        // reference sequence when it is not required: their bases are stored verbatim. These are
+        // not, as the slice was written against the reference sequences.
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            e.to_string(),
+            "record has bases without a reference sequence"
+        );
 
         Ok(())
     }
