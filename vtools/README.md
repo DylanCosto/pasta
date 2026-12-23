@@ -1127,7 +1127,8 @@ option). Deliberate differences, where bcftools has bugs:
 Wall time of vtools 0.11.0 against bcftools/HTSlib 1.24, which compresses with libdeflate, on an
 Intel CPU: medians of 3 to 5 alternating runs with the input in the file cache. Compressed output is
 written at level 5 by both tools, and the outputs are the same as VCF text. Commands are
-single-threaded unless the row says `--threads`. `ONT` is a whole genome of one-sample small variants
+single-threaded unless the row says `--threads`. Rows marked † were timed with the changes made after
+0.11.0. `ONT` is a whole genome of one-sample small variants
 called from Nanopore reads, in Clair3's format (5.8 M records, VCF.gz), `kg` is 1000 Genomes chr22
 with 500 samples (1.1 M records), `giab` the one-sample GIAB HG002 calls (4.0 M records), and the
 cohort rows use the first 200,000 records of chr22 of the 3,202-sample 1000 Genomes 30x panel. vtools
@@ -1136,16 +1137,21 @@ writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than bcftool
 
 | Operation | bcftools (s) | vtools (s) | Speedup |
 |---|---:|---:|---:|
-| view VCF.gz to VCF, ONT | 3.50 | 3.79 | 0.92x |
-| view VCF.gz to VCF, ONT, --threads 4 | 3.21 | 0.917 | 3.50x |
-| view VCF.gz to BCF, ONT, --threads 4 | 2.35 | 0.859 | 2.73x |
-| query -f '%CHROM %POS %REF %ALT %QUAL[ %GT %DP %AF]', ONT | 3.54 | 3.62 | 0.98x |
-| filter -s LowQ -e 'QUAL<20 \|\| FMT/DP<10' -Oz, ONT | 6.86 | 6.84 | 1.00x |
-| norm -f -Oz, ONT | 8.84 | 8.17 | 1.08x |
-| norm -f -Oz, ONT, --threads 4 | 5.93 | 3.54 | 1.68x |
-| merge 3 samples -Oz, ONT, --threads 4 | 21.49 | 21.85 | 0.98x |
-| stats, ONT, --threads 4 | 1.52 | 0.295 | 5.17x |
-| sort -Ob, ONT | 8.22 | 5.32 | 1.55x |
+| view VCF.gz to VCF, ONT † | 3.50 | 2.82 | 1.24x |
+| view VCF.gz to VCF, ONT, --threads 4 † | 3.21 | 0.678 | 4.74x |
+| view VCF.gz to BCF, ONT, --threads 4 † | 2.35 | 0.771 | 3.05x |
+| query -f '%CHROM %POS %REF %ALT %QUAL[ %GT %DP %AF]', ONT † | 3.54 | 2.78 | 1.27x |
+| the same, --threads 4 (bcftools query has no threads) † | 3.52 | 0.676 | 5.20x |
+| filter -s LowQ -e 'QUAL<20 \|\| FMT/DP<10' -Oz, ONT † | 6.86 | 5.87 | 1.17x |
+| the same, --threads 4 † | 3.90 | 1.02 | 3.84x |
+| norm -f -Oz, ONT † | 8.84 | 7.28 | 1.21x |
+| norm -f -Oz, ONT, --threads 4 † | 5.93 | 3.65 | 1.63x |
+| norm -f, 30,000 structural variants of one sample † | 0.481 | 0.390 | 1.23x |
+| merge 3 samples -Oz, ONT, --threads 4 † | 21.49 | 5.87 | 3.66x |
+| annotate -a giab, ONT, --threads 4 † | 10.63 | 2.73 | 3.89x |
+| stats, ONT, --threads 4 † | 1.52 | 0.277 | 5.50x |
+| sort -Ob, ONT † | 8.22 | 4.43 | 1.85x |
+| sort -Ob, ONT, --threads 4 (bcftools sort has no threads) † | 8.25 | 2.26 | 3.66x |
 | mpileup -f -a AD,DP, ONT reads, 600 kb, --threads 4 | 2.27 | 0.596 | 3.82x |
 | mpileup -f -a AD,DP, HiFi reads, 600 kb, --threads 4 | 1.61 | 0.490 | 3.28x |
 | mpileup -f -a AD,DP, short reads, 600 kb, --threads 4 | 2.05 | 0.634 | 3.23x |
@@ -1163,20 +1169,20 @@ writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than bcftool
 | stats -s -, kg vcf.gz, --threads 4 | 8.58 | 0.579 | 14.82x |
 | call -m, one-sample mpileup | 1.07 | 0.919 | 1.17x |
 | view VCF.gz to BCF, cohort, --threads 4 | 6.42 | 0.785 | 8.19x |
-| merge sample halves -Ob, cohort, --threads 4 | 6.97 | 3.38 | 2.06x |
+| merge sample halves -Ob, cohort, --threads 4 † | 6.97 | 2.38 | 2.93x |
 
 Concatenating two overlapping chunks of the full cohort chr22 with `concat --ligate -Ob` took 66.8 s
 against 89.1 s (1.33x) in vtools 0.9.0; it has not been timed since.
 
 ### Where bcftools is faster
 
-- One-sample VCF.gz whose FORMAT has a Float or String field, as Clair3 and most long-read callers
-  write it. On one thread: `view` to VCF (0.92x), `stats -s -` (0.97x), `query` with
-  FORMAT fields (0.98x) and `annotate -x` (0.99x); `filter` is level (1.00x). With
-  `--threads 4`: `view -r` of two whole chromosomes (0.91x), `filter` (0.92x) and
-  `merge` of three files (0.98x).
-- `norm -f` of 30,000 structural variants from one sample (0.77x).
-- Memory: `annotate -x --threads 4` on the ONT calls takes 2.8 GB against 22 MB.
+- No command in the table above. Four short commands, each timed only once and with 0.11.0, were level or a
+  little behind: `reheader` (0.92x), and on structural variants `stats -s -` (0.94x), `view -i`
+  (0.98x) and `stats` of two files (0.99x).
+- Memory: with `--threads 4`, commands that read parts of the genome at the same time take several times
+  bcftools': `merge` of the three ONT files 369 MB against 73 MB, `annotate -a` 290 MB against 56 MB,
+  `isec -w1` 284 MB against 50 MB, and `view -r` of two whole chromosomes 212 MB against 36 MB. `merge`
+  of the cohort takes 630 MB against 17 MB. `annotate -x` on the ONT calls takes 137 MB against 22 MB.
 - Memory: `csq` takes about twice bcftools' (287 MB against 139 MB; 748 MB against 460 MB with
   `-Ot`). `norm -m-any`, `annotate -a` with a tab file, `roh -s` with one sample,
   `query -f '%LINE'` on giab, and `mpileup -f` take 7 to 17 MB more. With `--threads`, memory
