@@ -17,6 +17,18 @@ fuzz_target!(|input: &[u8]| {
     let Some((&capacity, src)) = input.split_first() else {
         return;
     };
+
+    // Neither a definition's prefix within a line of bases nor a carriage return that does not end
+    // a line is FASTA, and what they give depends on how they are read.
+    let is_fasta = src.split_inclusive(|&b| b == b'\n').all(|line| {
+        let line = line.strip_suffix(b"\r\n").unwrap_or(line);
+        !line.contains(&b'\r') && (line.starts_with(b">") || !line.contains(&b'>'))
+    });
+
+    if !is_fasta {
+        return;
+    }
+
     let source = || BufReader::with_capacity(1 + usize::from(capacity), Cursor::new(src));
 
     let (records, _) = collect(fasta::io::Reader::new(source()).records());

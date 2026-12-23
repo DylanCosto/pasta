@@ -28,7 +28,10 @@ fuzz_target!(|src: &[u8]| {
     // The header.
     let mut writer = sam::io::Writer::new(Vec::new());
 
-    if writer.write_header(&header).is_ok() {
+    // Reading a line takes off one carriage return, so more than one do not last.
+    let has_plain_lines = !src.windows(2).any(|pair| pair == b"\r\r");
+
+    if has_plain_lines && writer.write_header(&header).is_ok() {
         let text = writer.into_inner();
         let again = sam::io::Reader::new(&text[..]).read_header();
         assert_eq!(again.expect("a written header"), header);

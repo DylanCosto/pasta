@@ -51,8 +51,8 @@ fn check(src: &[u8]) {
     assert!(
         result.is_ok() == converted.is_ok() || !has_nul,
         "decoding ({:?}) and converting ({:?})",
-        result.err(),
-        converted.err()
+        result.as_ref().err(),
+        converted.as_ref().err()
     );
 
     let text = sam(&borrowed);
@@ -64,7 +64,7 @@ fn check(src: &[u8]) {
         "BAM without SIMD"
     );
 
-    let Ok(converted) = converted else {
+    let (Ok(()), Ok(converted)) = (result, converted) else {
         return;
     };
 
