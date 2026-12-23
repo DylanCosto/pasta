@@ -970,7 +970,7 @@ fn strcasecmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 
 /// Whether two alleles are equal ignoring case (`!strcasecmp`).
 fn eq_nocase(a: &[u8], b: &[u8]) -> bool {
-    a.eq_ignore_ascii_case(b)
+    a == b || a.eq_ignore_ascii_case(b)
 }
 
 impl Normalizer {

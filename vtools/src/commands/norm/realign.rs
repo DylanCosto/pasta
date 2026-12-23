@@ -35,9 +35,23 @@ fn iupac2first(c: u8) -> u8 {
     }
 }
 
+/// Whether a sequence has only the bases ACGTN, in either case.
+fn is_acgtn(seq: &[u8]) -> bool {
+    // Whole chunks without an early exit compile to SIMD code.
+    seq.chunks(256).all(|chunk| {
+        chunk.iter().fold(true, |all, &c| {
+            let c = c & !0x20;
+            all & ((c == b'A') | (c == b'C') | (c == b'G') | (c == b'T') | (c == b'N'))
+        })
+    })
+}
+
 /// Replaces IUPAC ambiguity codes with their first base; returns how many changed (bcftools'
 /// `replace_iupac_codes`).
 fn replace_iupac_codes(seq: &mut [u8]) -> usize {
+    if is_acgtn(seq) {
+        return 0;
+    }
     let mut n = 0;
     for c in seq {
         let f = iupac2first(*c);
@@ -51,9 +65,11 @@ fn replace_iupac_codes(seq: &mut [u8]) -> usize {
 
 /// Whether a sequence has characters other than ACGTN (bcftools' `has_non_acgtn`).
 fn has_non_acgtn(seq: &[u8]) -> bool {
-    seq.iter()
-        .take_while(|&&c| c != 0)
-        .any(|&c| iupac2first(c) != c)
+    !is_acgtn(seq)
+        && seq
+            .iter()
+            .take_while(|&&c| c != 0)
+            .any(|&c| iupac2first(c) != c)
 }
 
 /// bcftools' `nt_to_upper`.
@@ -63,6 +79,95 @@ fn nt_to_upper(seq: &mut [u8]) {
             *c -= 32;
         }
     }
+}
+
+/// The loops of bcftools' `realign_left`: moves alleles at `pos` to the left while their last
+/// bases are the same, then removes the first bases they share, all but one. `fetch` gives the
+/// reference bases `beg..=end`, read `aln_win` at a time. Returns the new position.
+///
+/// bcftools puts the bases read in front of every allele and takes the last base off. The
+/// alleles of structural variants are long, so the bases read are kept apart here, in one copy
+/// for all alleles, and the alleles are changed once, at the end.
+fn align_left(
+    als: &mut [Vec<u8>],
+    pos: i64,
+    aln_win: i64,
+    window: &mut Vec<u8>,
+    mut fetch: impl FnMut(i64, i64, &mut Vec<u8>) -> anyhow::Result<()>,
+) -> anyhow::Result<i64> {
+    // The bases in front of the alleles, last first.
+    let mut left: Vec<u8> = Vec::new();
+    // How many bases are gone from the end of each allele.
+    let mut gone = 0;
+    let mut new_pos = pos;
+    let shortest = als.iter().map(Vec::len).min().unwrap_or(0);
+    let base = |a: &[u8], left: &[u8], gone: usize| {
+        let c = match a.len().checked_sub(gone + 1) {
+            Some(i) => a[i],
+            None => left[gone - a.len()],
+        };
+        c.to_ascii_uppercase()
+    };
+    if shortest == 0 {
+        return Ok(pos);
+    }
+    loop {
+        // Is the rightmost base identical in all alleles?
+        let last = base(&als[0], &left, gone);
+        if als[1..].iter().any(|a| base(a, &left, gone) != last) {
+            break;
+        }
+        let len = left.len() + shortest - gone;
+        if len <= 1 && new_pos == 0 {
+            break;
+        }
+        gone += 1;
+        if len == 1 {
+            // Extend all alleles to the left by aln_win bases (unless close to the start);
+            // the extra bases are trimmed below.
+            let npad = new_pos.min(aln_win);
+            fetch(new_pos - npad, new_pos - 1, window)?;
+            left.extend(window.iter().rev());
+            new_pos -= npad;
+        }
+    }
+
+    // Trim from the left: first the bases in front, which are the same in all alleles.
+    let ntrim = left.len().min(left.len() + shortest - gone - 1);
+    let kept = left.len() - ntrim;
+    for a in als.iter_mut() {
+        if gone > a.len() {
+            let own = gone - a.len();
+            a.clear();
+            a.extend(left[own..kept].iter().rev());
+        } else {
+            a.truncate(a.len() - gone);
+            a.splice(0..0, left[..kept].iter().rev().copied());
+        }
+    }
+    let first = &als[0];
+    let mut more = 0;
+    loop {
+        let mut min_len = first.len() - more;
+        let mut same = true;
+        for a in &als[1..] {
+            if !first[more].eq_ignore_ascii_case(&a[more]) {
+                same = false;
+                break;
+            }
+            min_len = min_len.min(a.len() - more);
+        }
+        if !same || min_len <= 1 {
+            break;
+        }
+        more += 1;
+    }
+    if more > 0 {
+        for a in als.iter_mut() {
+            a.drain(..more);
+        }
+    }
+    Ok(new_pos + (ntrim + more) as i64)
 }
 
 impl Normalizer {
@@ -519,81 +624,21 @@ impl Normalizer {
     /// Trims identical bases on the right, padding from the reference on the left, then on the
     /// left (bcftools' `realign_left`). Returns the new position.
     fn realign_left(&mut self, hdr: &Header, line: &Record, n: usize) -> anyhow::Result<i64> {
-        let mut new_pos = line.pos();
         let aln_win = self.opts.aln_win;
-        loop {
-            // Is the rightmost base identical in all alleles?
-            let als = &self.seqs.als;
-            let last0 = als[0].last().map(u8::to_ascii_uppercase);
-            let mut min_len = als[0].len();
-            let mut same = true;
-            for a in als.iter().take(n).skip(1) {
-                if a.last().map(u8::to_ascii_uppercase) != last0 {
-                    same = false;
-                    break;
-                }
-                min_len = min_len.min(a.len());
+        let fai = self.fai.as_mut().expect("realignment needs a reference");
+        let name = hdr.contig_name(line.rid()).unwrap_or(b"(unknown)");
+        let Seqs { als, pad, .. } = &mut self.seqs;
+        align_left(&mut als[..n], line.pos(), aln_win, pad, |beg, end, out| {
+            if !fai.fetch(name, beg, end, out)? {
+                bail!(
+                    "faidx_fetch_seq64 failed at {}:{}",
+                    String::from_utf8_lossy(line.chrom_safe(hdr)),
+                    beg + 1
+                );
             }
-            if !same || last0.is_none() {
-                break;
-            }
-            if min_len <= 1 && new_pos == 0 {
-                break;
-            }
-            let mut pad_from_left = false;
-            for a in self.seqs.als.iter_mut().take(n) {
-                a.pop();
-                if a.is_empty() {
-                    pad_from_left = true;
-                }
-            }
-            if pad_from_left {
-                // Extend all alleles to the left by aln_win bases (unless close to the start);
-                // the extra bases are trimmed below.
-                let npad = new_pos.min(aln_win);
-                let fai = self.fai.as_mut().expect("realignment needs a reference");
-                let name = hdr.contig_name(line.rid()).unwrap_or(b"(unknown)");
-                if !fai.fetch(name, new_pos - npad, new_pos - 1, &mut self.seqs.pad)? {
-                    bail!(
-                        "faidx_fetch_seq64 failed at {}:{}",
-                        String::from_utf8_lossy(line.chrom_safe(hdr)),
-                        new_pos - npad + 1
-                    );
-                }
-                replace_iupac_codes(&mut self.seqs.pad);
-                let pad = &self.seqs.pad;
-                for a in self.seqs.als.iter_mut().take(n) {
-                    a.splice(0..0, pad.iter().copied());
-                }
-                new_pos -= npad;
-            }
-        }
-
-        // Trim from the left.
-        let als = &mut self.seqs.als;
-        let mut ntrim = 0;
-        loop {
-            let mut min_len = als[0].len() - ntrim;
-            let mut same = true;
-            for a in als.iter().take(n).skip(1) {
-                if !als[0][ntrim].eq_ignore_ascii_case(&a[ntrim]) {
-                    same = false;
-                    break;
-                }
-                min_len = min_len.min(a.len() - ntrim);
-            }
-            if !same || min_len <= 1 {
-                break;
-            }
-            ntrim += 1;
-        }
-        if ntrim > 0 {
-            for a in als.iter_mut().take(n) {
-                a.drain(..ntrim);
-            }
-            new_pos += ntrim as i64;
-        }
-        Ok(new_pos)
+            replace_iupac_codes(out);
+            Ok(())
+        })
     }
 
     /// Trims identical bases on the left, padding from the reference on the right, then on the
@@ -699,6 +744,88 @@ mod tests {
         let mut s = b"ACGTNRYSWKMBDHVrykx*".to_vec();
         assert_eq!(replace_iupac_codes(&mut s), 13);
         assert_eq!(s, b"ACGTNACCAGACAAAacgx*");
+    }
+
+    /// bcftools' `realign_left` as written, with every allele extended.
+    fn align_left_plainly(als: &mut [Vec<u8>], pos: i64, aln_win: i64, reference: &[u8]) -> i64 {
+        let mut new_pos = pos;
+        loop {
+            let min_len = als.iter().map(Vec::len).min().unwrap();
+            let last = als[0].last().copied();
+            if als.iter().any(|a| a.last().copied() != last) || (min_len <= 1 && new_pos == 0) {
+                break;
+            }
+            for a in als.iter_mut() {
+                a.pop();
+            }
+            if min_len == 1 {
+                let beg = (new_pos - aln_win).max(0);
+                for a in als.iter_mut() {
+                    a.splice(0..0, reference[beg as usize..new_pos as usize].to_vec());
+                }
+                new_pos = beg;
+            }
+        }
+        while als.iter().all(|a| a.len() > 1 && a[0] == als[0][0]) {
+            for a in als.iter_mut() {
+                a.remove(0);
+            }
+            new_pos += 1;
+        }
+        new_pos
+    }
+
+    #[test]
+    fn alignment_to_the_left_matches_the_plain_loops() {
+        let mut seed = 7u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % below
+        };
+        let mut moved = 0;
+        for round in 0..20_000 {
+            // Few different bases and repeats, so that variants move far.
+            let unit: Vec<u8> = (0..1 + random(4)).map(|_| b"ACGT"[random(4)]).collect();
+            let reference: Vec<u8> = (0..60)
+                .map(|i| match random(25) {
+                    0 => b"ACGT"[random(4)],
+                    _ => unit[i % unit.len()],
+                })
+                .collect();
+            let pos = random(50);
+            let mut als = vec![reference[pos..pos + 1 + random(10)].to_vec()];
+            for _ in 0..1 + random(3) {
+                let len = 1 + random(12);
+                let mut alt: Vec<u8> = (pos..pos + len).map(|i| reference[i % 60]).collect();
+                if random(4) == 0 {
+                    alt[random(len)] = b"ACGT"[random(4)];
+                }
+                als.push(alt);
+            }
+            // Alleles that are all the same are never aligned.
+            if als[1..].iter().all(|a| *a == als[0]) {
+                continue;
+            }
+            let aln_win = [1, 3, 100][round % 3];
+            let mut expected = als.clone();
+            let expected_pos = align_left_plainly(&mut expected, pos as i64, aln_win, &reference);
+            let new_pos = align_left(
+                &mut als,
+                pos as i64,
+                aln_win,
+                &mut Vec::new(),
+                |b, e, out| {
+                    out.clear();
+                    out.extend_from_slice(&reference[b as usize..=e as usize]);
+                    Ok(())
+                },
+            );
+            assert_eq!((new_pos.unwrap(), &als), (expected_pos, &expected));
+            moved += usize::from(expected_pos < pos as i64);
+        }
+        assert!(moved > 1_000);
     }
 
     #[test]
