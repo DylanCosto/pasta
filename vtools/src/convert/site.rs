@@ -11,8 +11,6 @@ use super::{
 #[derive(Clone, Debug)]
 pub(crate) struct SiteFormat {
     columns: Arc<[Column]>,
-    // VCF may stop early even if none of the parsed alleles need unpacking.
-    pub(crate) max_unpack: Unpack,
     unpack: Unpack,
 }
 
@@ -33,7 +31,6 @@ impl Convert {
             .collect::<Option<Vec<_>>>()?;
         Some(SiteFormat {
             columns: columns.into(),
-            max_unpack: self.max_unpack(),
             unpack: self.line_unpack(),
         })
     }

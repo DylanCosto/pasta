@@ -748,6 +748,14 @@ impl Convert {
         }
     }
 
+    /// Whether each record is formatted without regard to the others, so that several copies
+    /// of the format can share the records. Filter expressions stay with a single copy.
+    pub(crate) fn is_record_local(&self) -> bool {
+        self.fields
+            .iter()
+            .all(|f| !matches!(f.extra, Extra::Npass(_) | Extra::FilterExpr { .. }))
+    }
+
     /// Whether the format reads an INFO tag (an `INFO/...` entry of bcftools'
     /// `convert_list_used_tags`).
     #[must_use]
@@ -857,6 +865,19 @@ impl Convert {
         smpl_pass: Option<&[bool]>,
         out: &mut Vec<u8>,
     ) -> anyhow::Result<()> {
+        out.clear();
+        self.append_line(header, rec, smpl_pass, out)
+    }
+
+    /// Formats a record as [`Self::line`] does, adding to `out`. After an error, `out` can
+    /// end with a part of the line.
+    pub(crate) fn append_line(
+        &mut self,
+        header: &Header,
+        rec: &mut Record,
+        smpl_pass: Option<&[bool]>,
+        out: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
         if !self.state.allow_undef_tags
             && let Some(tag) = &self.state.undef_info_tag
         {
@@ -871,7 +892,6 @@ impl Convert {
             bail!("{msg}");
         }
         rec.unpack(self.line_unpack());
-        out.clear();
         let n = self.fields.len();
         let mut i = 0;
         while i < n {

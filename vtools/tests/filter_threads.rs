@@ -1,5 +1,6 @@
-//! `filter` and `view` evaluate expressions on worker threads with `--threads`. The output,
-//! the messages and the exit status must be those of the run without threads.
+//! `filter`, `view` and `query` evaluate expressions, and `query` prints, on worker threads
+//! with `--threads`. The output, the messages and the exit status must be those of the run
+//! without threads.
 
 use std::{
     io::Write as _,
@@ -97,7 +98,8 @@ fn run_both(args: &[&str], input: &str) -> (Output, Output) {
     (serial, parallel)
 }
 
-/// Runs a command without and with threads, and returns the lines both printed.
+/// Runs a command that must succeed without and with threads, and returns the lines both
+/// printed, without the header.
 fn same(args: &[&str], input: &str) -> Vec<String> {
     let (serial, parallel) = run_both(args, input);
     assert!(serial.status.success(), "{args:?}");
@@ -152,6 +154,76 @@ fn threads_do_not_change_the_filtered_records() {
             }
         }
         same(&["view", "--no-version", "-i", expr], &input);
+    }
+}
+
+#[test]
+fn threads_do_not_change_what_query_prints() {
+    let input = vcf();
+    let formats = [
+        "%CHROM\t%POS[\t%GT]\n",
+        "[%SAMPLE %GT:%GQ:%AF{0} ]\n",
+        "[%CHROM %POS %SAMPLE %TGT %IUPACGT\n]",
+        "%INFO/DP %SVTYPE %AF %TYPE %INFO %FORMAT\n",
+        "%LINE",
+        "%ID\t%REF\t%ALT\t%QUAL\t%FILTER\n",
+        // An expression in the format keeps the run on one thread.
+        "%POS %N_PASS(GQ>20)[ %GQ]\n",
+    ];
+    for format in formats {
+        let lines = same(&["query", "-f", format], &input);
+        assert!(lines.len() >= RECORDS, "{format}");
+        for expr in EXPRESSIONS {
+            for logic in ["-i", "-e"] {
+                let args = ["query", "-H", "-f", format, logic, expr];
+                let lines = same(&args, &input);
+                assert!(!lines.is_empty(), "{args:?}");
+                same(&[&args[..], &["-F", "-"]].concat(), &input);
+            }
+        }
+    }
+    // Neither do the options that keep the records on one thread.
+    for args in [
+        &["-s", "B"][..],
+        &["-t", "chr1:1-5000"],
+        &["-i", "N_PASS(GQ>20)>0"],
+    ] {
+        same(&[&["query", "-f", formats[0]], args].concat(), &input);
+    }
+}
+
+#[test]
+fn query_reports_problems_alike() {
+    let mut input = vcf();
+    let mid = |s: &str| s.len() / 2 + s[s.len() / 2..].find('\n').expect("a line") + 1;
+    // A warning for each of many records, in order: there is no third allele.
+    input = input.replace("\t1|1:", "\t3|1:");
+    let (serial, parallel) = run_both(&["query", "-f", "%POS[ %TGT]\n"], &input);
+    assert!(serial.status.success());
+    assert!(parallel.stdout == serial.stdout);
+    assert!(serial.stderr.iter().filter(|&&b| b == b'\n').count() > 100);
+
+    // The header grows at an undeclared contig and tag.
+    input.insert_str(
+        mid(&input),
+        "new\t5\t.\tA\tC\t9\tq\tNEW=1\tGT:NW\t0/1:2\t1/1:3\n",
+    );
+    let args = ["query", "-f", "%CHROM %INFO[ %GT]\n", "-i", "QUAL<20"];
+    let lines = same(&args, &input);
+    assert!(lines.iter().any(|l| l == "new NEW=1 0/1 1/1"));
+
+    // An unknown tag stops at the first record, and a bad record where it is.
+    for (args, stdout) in [
+        (&["query", "-f", "%NOTAG\n"][..], false),
+        (&["query", "-f", "%POS[ %NOTAG]\n"], false),
+        (&["query", "-f", "%POS[ %GT]\n"], true),
+    ] {
+        let mut input = input.clone();
+        input.insert_str(mid(&input), "chr1\tnot a record\n");
+        let (serial, parallel) = run_both(args, &input);
+        assert!(!serial.status.success(), "{args:?}");
+        assert!(parallel.stdout == serial.stdout, "{args:?}");
+        assert_eq!(!serial.stdout.is_empty(), stdout, "{args:?}");
     }
 }
 

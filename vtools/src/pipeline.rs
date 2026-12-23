@@ -27,7 +27,6 @@ use pasta::{
 
 use crate::{
     commands::view::ViewError,
-    convert::SiteFormat,
     filter::{FilterLogic, SiteFilter},
     workers::{self, ReportPanic},
 };
@@ -48,19 +47,32 @@ enum Input {
     Bcf(Vec<u8>),
 }
 
-/// The caller owns the writer, and each worker gets a copy of this encoding.
-#[derive(Clone)]
+/// The text `query` prints for a record. Every thread has its own copy.
+pub(crate) trait Print: Send {
+    /// How much of each record is read.
+    fn max_unpack(&self) -> Unpack;
+
+    /// Adds the text of a record to `out`: nothing when the record is not selected. After an
+    /// error, `out` can end with a part of the text.
+    fn print(&mut self, header: &Header, rec: &mut Record, out: &mut Vec<u8>)
+    -> anyhow::Result<()>;
+}
+
+/// Makes another copy of what `query` prints with, for a worker.
+type NewPrint<'a> = dyn Fn(&Header) -> anyhow::Result<Box<dyn Print>> + 'a;
+
+/// The caller owns the writer, and each worker gets its own encoding.
 enum Encoding {
     Vcf,
     Bcf,
-    Query(SiteFormat),
+    Query(Box<dyn Print>),
 }
 
 impl Encoding {
     fn max_unpack(&self) -> Unpack {
         match self {
             Self::Vcf | Self::Bcf => Unpack::empty(),
-            Self::Query(format) => format.max_unpack,
+            Self::Query(print) => print.max_unpack(),
         }
     }
 }
@@ -73,17 +85,29 @@ enum Output<'a> {
     /// them, so that a run stopped by an error leaves the same output.
     Filter(&'a mut Writer),
     Query {
-        format: SiteFormat,
+        /// Prints on this thread, after a record the workers could not finish.
+        print: &'a mut dyn Print,
+        /// Makes the workers' copies.
+        new_print: &'a NewPrint<'a>,
         write: &'a mut WriteQuery<'a>,
     },
 }
 
 impl Output<'_> {
-    fn encoding(&self) -> Encoding {
-        match self {
+    /// Makes the encoding of a worker.
+    fn encoding(&self, header: &Header) -> anyhow::Result<Encoding> {
+        Ok(match self {
             Self::View(w) | Self::Filter(w) if w.output_type().is_vcf() => Encoding::Vcf,
             Self::View(_) | Self::Filter(_) => Encoding::Bcf,
-            Self::Query { format, .. } => Encoding::Query(format.clone()),
+            Self::Query { new_print, .. } => Encoding::Query(new_print(header)?),
+        })
+    }
+
+    /// How much of each record is read besides what the filter reads.
+    fn max_unpack(&self) -> Unpack {
+        match self {
+            Self::View(_) | Self::Filter(_) => Unpack::empty(),
+            Self::Query { print, .. } => print.max_unpack(),
         }
     }
 
@@ -122,22 +146,26 @@ impl Output<'_> {
             Self::View(writer) | Self::Filter(writer) => {
                 writer.write_record(header, rec).map_err(ViewError::Write)
             }
-            Self::Query { format, write } => {
+            Self::Query { print, write, .. } => {
                 scratch.clear();
-                format.append(header, rec, scratch);
+                print
+                    .print(header, rec, scratch)
+                    .map_err(ViewError::Fatal)?;
+                if scratch.is_empty() {
+                    return Ok(());
+                }
                 write(scratch).map_err(ViewError::Fatal)
             }
         }
     }
 }
 
-/// The input and output formats of a run.
-#[derive(Clone)]
-struct Formats {
-    input: InputFormat,
+/// The input format of a run.
+#[derive(Clone, Copy)]
+struct Source {
+    format: InputFormat,
     /// What happens to a `\r` ending the last line (see [`next_line`]).
     last_line_cr: LastLineCr,
-    output: Encoding,
 }
 
 #[derive(Default)]
@@ -347,17 +375,20 @@ pub(crate) fn stream(
     )
 }
 
-/// Print fixed site columns with the same ordered lookahead and serial
-/// fallback on undefined contigs or tags as view.
+/// Prints records with the same ordered lookahead and serial fallback on undefined contigs
+/// or tags as view. The caller has ruled out formats and filters whose copies would not each
+/// do the same with a record.
 pub(crate) fn stream_query(
     reader: &mut SyncedReader,
     threads: usize,
-    format: SiteFormat,
+    print: &mut dyn Print,
+    new_print: &NewPrint<'_>,
     mut write: impl FnMut(&[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Streamed> {
     let filter = reader.stream_filter().expect("the input is a plain stream");
     let mut output = Output::Query {
-        format,
+        print,
+        new_print,
         write: &mut write,
     };
     let result = stream_to(reader, &mut output, threads, filter, None, None, &mut None);
@@ -377,10 +408,9 @@ fn stream_to(
     set: Option<SetFilter>,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
-    let formats = Formats {
-        input: reader.reader_mut().format(),
+    let source = Source {
+        format: reader.reader_mut().format(),
         last_line_cr: LastLineCr::of(reader.reader_mut().compression()),
-        output: writer.encoding(),
     };
     // Fewer workers when the system cannot start `threads`.
     let n = NonZero::new(threads).unwrap_or(NonZero::<usize>::MIN);
@@ -409,8 +439,12 @@ fn stream_to(
                 test,
                 set,
             };
-            let formats = formats.clone();
-            move || worker(&job_rx, &done_tx, formats, selection)
+            let (encoding, _) = log::capture(|| writer.encoding(reader.header()));
+            let encoding = encoding.unwrap_or_else(|_| {
+                failed = true;
+                Encoding::Vcf
+            });
+            move || worker(&job_rx, &done_tx, source, encoding, selection)
         })?;
         Ok((workers, job_tx, done_rx, failed))
     });
@@ -427,7 +461,7 @@ fn stream_to(
             set,
         };
         drive(
-            reader, writer, formats, &job_tx, &done_rx, capacity, selection,
+            reader, writer, source, &job_tx, &done_rx, capacity, selection,
         )
         .map(|()| Streamed::Done)
     };
@@ -445,7 +479,7 @@ fn stream_to(
 fn drive(
     reader: &mut SyncedReader,
     writer: &mut Output<'_>,
-    formats: Formats,
+    source: Source,
     job_tx: &Sender<Job>,
     done_rx: &Receiver<Reply>,
     capacity: usize,
@@ -466,7 +500,7 @@ fn drive(
                 data,
                 spans,
             } = recycled.pop().unwrap_or_default();
-            let input = match formats.input {
+            let input = match source.format {
                 InputFormat::Vcf => {
                     match reader.reader_mut().read_vcf_batch(&mut buf, BATCH_BYTES) {
                         Ok(more) => eof = !more,
@@ -528,8 +562,8 @@ fn drive(
             }
             let source = TailSource {
                 chunks,
-                format: formats.input,
-                last_line_cr: formats.last_line_cr,
+                format: source.format,
+                last_line_cr: source.last_line_cr,
                 line: Vec::new(),
                 read_failed,
             };
@@ -670,12 +704,13 @@ pub(crate) fn next_line<'a>(
 fn worker(
     job_rx: &Receiver<Job>,
     done_tx: &Sender<Reply>,
-    formats: Formats,
+    source: Source,
+    mut encoding: Encoding,
     mut selection: Selection,
 ) {
     let _guard = ReportPanic::new(done_tx, || Reply::Panicked);
     let mut rec = Record::new();
-    rec.set_max_unpack(formats.output.max_unpack());
+    rec.set_max_unpack(encoding.max_unpack());
     let mut line = Vec::new();
     while let Ok(job) = job_rx.recv() {
         let (Input::Vcf(input) | Input::Bcf(input)) = &job.input;
@@ -690,7 +725,7 @@ fn worker(
             let start = pos;
             let outcome = match &job.input {
                 Input::Vcf(input) => {
-                    let Some(l) = next_line(input, &mut pos, formats.last_line_cr) else {
+                    let Some(l) = next_line(input, &mut pos, source.last_line_cr) else {
                         break;
                     };
                     line.clear();
@@ -698,7 +733,7 @@ fn worker(
                     let (result, msgs) =
                         log::capture(|| match vcf::parse_shared(header, &mut line, &mut rec) {
                             Ok(()) => {
-                                emit(header, &mut rec, &mut data, &formats.output, &mut selection)
+                                emit(header, &mut rec, &mut data, &mut encoding, &mut selection)
                             }
                             Err(ParseError::HeaderUpdateNeeded) => Err(StopKind::HeaderUpdate),
                             Err(_) => Err(StopKind::Parse),
@@ -719,7 +754,7 @@ fn worker(
                         if bcf::check_record(Some(header), &mut rec).is_err() {
                             return Err(StopKind::Bcf);
                         }
-                        emit(header, &mut rec, &mut data, &formats.output, &mut selection)
+                        emit(header, &mut rec, &mut data, &mut encoding, &mut selection)
                     });
                     pos += before - slice.len();
                     (result, msgs)
@@ -761,7 +796,7 @@ fn emit(
     header: &Header,
     rec: &mut Record,
     data: &mut Vec<u8>,
-    encoding: &Encoding,
+    encoding: &mut Encoding,
     selection: &mut Selection,
 ) -> Result<Option<RecordSpan>, StopKind> {
     if !selection.stream.matches(rec) {
@@ -783,10 +818,7 @@ fn emit(
     let ok = match encoding {
         Encoding::Vcf => vcf::format_record(header, rec, data).is_ok(),
         Encoding::Bcf => bcf::encode_record(header, rec, data).is_ok(),
-        Encoding::Query(format) => {
-            format.append(header, rec, data);
-            true
-        }
+        Encoding::Query(print) => print.print(header, rec, data).is_ok(),
     };
     if !ok || data.len() - before > u32::MAX as usize {
         data.truncate(before);
@@ -970,7 +1002,7 @@ fn serial_tail(
     // An undeclared contig or tag may force a serial tail from the
     // first line. Reuse the record released by the previous write.
     let mut spare: Option<Box<Record>> = None;
-    let max_unpack = writer.encoding().max_unpack();
+    let max_unpack = writer.max_unpack();
     let mut scratch = Vec::new();
     let mut off = 0usize;
     for span in held.spans {

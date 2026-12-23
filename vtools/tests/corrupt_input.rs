@@ -936,6 +936,7 @@ fn threaded_site_queries_keep_groups_and_serial_fallback_in_order() {
         for format in [
             "%CHROM:%POS:%ID:%ALT{1}\\n",
             "%CHROM:%POS:%END:%QUAL:%FILTER\\n",
+            "%CHROM:%POS:%INFO/END[:%SAMPLE=%GT]\\n",
         ] {
             let run = |n| vtools(dir, &["query", "--threads", n, "-f", format, name]);
             let serial = run("0");

@@ -12,11 +12,14 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `vtools filter --threads` evaluates expressions and sets FILTER on worker
   threads for expressions that depend only on the record, and formats the
   output there.
+- `vtools query --threads` prints every kind of field, and evaluates
+  expressions that depend only on the record, on worker threads.
 - `vtools norm` reads less of the reference around records that are far
   apart, and aligns long alleles (structural variants) without moving them
   once for every 100 bases.
 - `vtools merge`, `isec`, `concat -a`, and `annotate -a` with a VCF read
-  parts of the genome at the same time with `--threads`. The output is that of a run without threads.
+  parts of the genome at the same time with `--threads`. The output is that of a
+  run without threads.
 
 ### Fixed
 

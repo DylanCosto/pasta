@@ -26,7 +26,7 @@ cargo install --locked --path vtools
 | `filter` | `filter` | `-i/-e` with bcftools' whole expression language (no Perl): INFO and FORMAT tags with vector and sample subscripts (`TAG[1]`, `TAG[0,2-]`, `FMT/AD[0:1]`, `AD[*:GT]`, `GT[@samples.txt]`), GT classes (`het`, `hom`, `hap`, `mis`, `ref`, `alt`, `RR`, `RA`, `AA`, `aA`, `R`, `A`) and genotype strings, `QUAL`, `FILTER` (`=`, `!=`, `~`, `!~`), `ID` (also `@file`), `CHROM`, `POS`, `REF`, `ALT`, `TYPE`, `ILEN`, `N_ALT`, `N_SAMPLES`, `N_MISSING`, `F_MISSING`, computed `AC`, `AN`, `AF`, `MAC`, `MAF`, functions `MAX`, `MIN`, `AVG/MEAN`, `MEDIAN`, `STDEV`, `SUM`, `ABS`, `COUNT`, `STRLEN`, `PHRED`, `binom`, `fisher`, `N_PASS`, `F_PASS`, `SMPL_*`/`s*`, arithmetic (`+ - * / %`), regexes (`~`, `!~`, `/i`), `&`/`&&` and `\|`/`\|\|` per-sample logic, `"."` as missing; `-s/--soft-filter` (`+` for `FilterN`), `-m/--mode +x`, `-g/--SnpGap INT[:TYPE]`, `-G/--IndelGap`, `--mask`, `-M/--mask-file` (`^`, `--mask-overlap`), `-S/--set-GTs .\|0`; `-r`, `-R`, positional regions, `--regions-overlap`, `-t`, `-T`, `--targets-overlap`; `-o`, `-O`, `--threads`, `-W/--write-index`, `--no-version`, `-v/--verbosity` |
 | `head` | `head` | `-h/--headers`, `-n/--records`, `-s/--samples` (the later of `-n` and `-s` sets the count), `-v/--verbosity`; numbers as `strtoull` reads them (`0x10`, `010`, `-1`) |
 | `annotate` | `annotate` | Annotations from a VCF/BCF (read in step through the indexes, `--pair-logic`/`--collapse snps\|indels\|both\|all\|any\|some\|exact\|none\|id`) or a tab-delimited file (tabix-indexed and streamed, or held in memory when it has END/TO columns, plain or bgzipped, BED by extension; `--min-overlap`, `--single-overlaps`); `-c` with every column form (`CHROM`, `POS`, `FROM`/`BEG`, `TO`/`END`, `REF`, `ALT`, `ID`, `QUAL`, `FILTER`, `INFO`, `FORMAT`, `[INFO/]TAG`, `FMT/TAG`, `-` to skip, `^` exclusions, `+`/`-`/`=`/`.` modes, `~ID`, `~INFO/END`, `~TAG`, `-POS`, `NEW:=OLD`, `ID:=TAG`, `INFO/TAG:=ID\|FILTER`, sample columns), `-C`, `-l` (`first`, `append`, `append-missing`, `unique`, `sum`, `avg`, `min`, `max`), `-x` (`ID`, `QUAL`, `FILTER`, `INFO`, `FORMAT`, `INFO/TAG`, `FMT/TAG`, `FILTER/NAME`, `^` keep lists, `##key` and structured header lines), `-k`, `-h`, `-H`, `-I [+]FORMAT`, `-m [+-]TAG`, `-i/-e` with `{}` values from the annotation line, `-s/-S`, `--rename-chrs`, `--rename-annots`, `--force`, `-r/-R/--regions-overlap`, `-o/-O/--threads/-W/--no-version/-v`. With `--threads`, a single VCF input is parsed and the output formatted or encoded on worker threads |
-| `query` | `query` | `-f` with every field of bcftools' format strings (`%CHROM`, `%POS`, `%POS0`, `%END`, `%END0`, `%ID`, `%REF`, `%ALT{N}`, `%FIRST_ALT`, `%QUAL`, `%FILTER`, `%TYPE`, `%IS_TS`, `%MASK`, `%LINE`, `%INFO`, `%INFO/TAG{N}`, `%TAG`, `%FORMAT`, and in `[ ]` `%SAMPLE`, `%GT`, `%TGT`, `%IUPACGT`, `%TAG{N}`, `%PBINOM(TAG)`, `%TBCSQ`; `%N_PASS(EXPR)` and filter functions such as `%MAX(FMT/DP)`; the hidden `%VKX`, `%RSX`, `%_CHROM_POS_ID`), `\n`/`\t` escapes; `-H/-HH`; `-i/-e` with per-sample results and `-F`; `-l`; `-s/-S` (`^`, `--force-samples`); `-r/-R/-t/-T`, `--regions-overlap`, `--targets-overlap`; `-u`; `-N`; `-o`; `-v`; several input files; the hidden `-a`; `--verbosity`; `--threads` (decompression and eligible site queries, a vtools addition) |
+| `query` | `query` | `-f` with every field of bcftools' format strings (`%CHROM`, `%POS`, `%POS0`, `%END`, `%END0`, `%ID`, `%REF`, `%ALT{N}`, `%FIRST_ALT`, `%QUAL`, `%FILTER`, `%TYPE`, `%IS_TS`, `%MASK`, `%LINE`, `%INFO`, `%INFO/TAG{N}`, `%TAG`, `%FORMAT`, and in `[ ]` `%SAMPLE`, `%GT`, `%TGT`, `%IUPACGT`, `%TAG{N}`, `%PBINOM(TAG)`, `%TBCSQ`; `%N_PASS(EXPR)` and filter functions such as `%MAX(FMT/DP)`; the hidden `%VKX`, `%RSX`, `%_CHROM_POS_ID`), `\n`/`\t` escapes; `-H/-HH`; `-i/-e` with per-sample results and `-F`; `-l`; `-s/-S` (`^`, `--force-samples`); `-r/-R/-t/-T`, `--regions-overlap`, `--targets-overlap`; `-u`; `-N`; `-o`; `-v`; several input files; the hidden `-a`; `--verbosity`; `--threads` (a vtools addition) |
 | `convert` | `convert` | VCF/BCF output (`-O`, `-o`, `--threads`, `-W`, `--no-version`); `-i/-e`, `-s/-S`, `-r/-R/-t/-T` and overlap options; `--gvcf2vcf -f`; `-g/--gensample` (`--tag GT\|PL\|GP`, `--3N6`, `--vcf-ids`, `--sex`, `--keep-duplicates`) and `-G/--gensample2vcf`; `-h/--haplegendsample` and `-H/--haplegendsample2vcf`; `--hapsample` and `--hapsample2vcf` (`--haploid2diploid`, `--vcf-ids`, `--sex`); `--tsv2vcf -f` with `-c` columns (`ID`, `CHROM`, `POS`, `AA`, `REF`, `ALT`, `-`) and `-s/-S`; `-v/--verbosity` |
 | `index` | `index` | CSI (`-c`, default, `-m` min shift) for BCF and bgzipped VCF, TBI (`-t`) for VCF (`-c`, `-t`, and `-m` apply in command-line order, as in bcftools: `-t -c` still writes TBI); `-o/--output-file`, `-f`, `--threads`, `-v`; the BGZF and EOF-marker checks on standard input (a pipe cannot be checked); `-n`, `-s`, `-a` statistics from an existing index (`FILE##idx##INDEX` names it, or a `.csi`/`.tbi` name alone) |
 | `isec` | `isec` | Two or more bgzipped and indexed files (`-l` file list); `-n [+-=~]N` (`~` bitmask), `-C`, and the four-way split of two files; `-p DIR` (`0000.*` files, `sites.txt`, `README.txt`, the indexes bcftools makes) with `-w LIST`, or one file's records with `-w N` (`-o`, `-O v\|z\|b\|u[0-9]`, `-W[=csi\|tbi]`), or the sites list; `-c none\|snps\|indels\|both\|all\|any\|some\|id` (cumulative); `-f`; `-r`, `-R`, `--regions-overlap`, `-t`, `-T` (`^`), `--targets-overlap`; `--threads`, `--no-version`, `-v`. `-i/-e` (one, or one per file, `-` for none) |
@@ -108,14 +108,14 @@ alignment inputs. Options that need an index (`-r`, `merge` without `--no-index`
 as in bcftools, and commands that read an input twice (`concat`, `annotate -a`) read a pipe on
 from where the first reading left it, as bcftools does.
 
-### Parallel site queries
+### Parallel queries
 
-`vtools query --threads 4 -f '%CHROM\t%POS\t%REF\t%ALT\n' calls.bcf`
-can decode and format batches in parallel for a single sequential input.
-Batches are written in file order. The same path supports ID, QUAL, FILTER
-and other fixed site fields. Sample expressions, record filters and indexed
-queries use the general reader. The worker setting applies separately to
-decompression and record processing.
+`vtools query --threads 4 -f '%CHROM\t%POS[\t%GT]\n' calls.bcf`
+decodes, filters and prints batches of records on worker threads for a single
+sequential input, and writes them in file order. Formats and `-i`/`-e`
+expressions with functions (such as `N_PASS`), sample lists (`-s`, `-S`),
+regions and targets use the general reader on one thread. The worker setting
+applies separately to decompression and record processing.
 
 For very wide VCF inputs, a query that needs only fields through QUAL can
 skip copying the sample columns. It uses the streaming reader while BGZF
@@ -145,7 +145,8 @@ Intentional differences:
 - `%MASK` prints nothing, as in bcftools, which never gives the format engine its readers.
   (`query` with several input files reads them in step through their indexes and prints the
   first file's records, ordered as bcftools' synced reader pairs them.)
-- `query --threads` decompresses on worker threads; bcftools query has no such option.
+- `query --threads` decompresses and prints on worker threads; bcftools query has no such
+  option.
 - Positions from 2^31 on (possible in VCF text): `query` (`%POS`, `%POS0`, `%END`, `%END0`) and
   `convert -g/--hapsample` (the position and the `CHROM:POS_REF_ALT` IDs) print them as they
   are; bcftools prints them through 32-bit integers, as negative or wrapped numbers.
