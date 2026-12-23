@@ -5,6 +5,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
 ### Added
 
 - `fuzz/` has fuzz targets for the readers. See [CONTRIBUTING.md](CONTRIBUTING.md#fuzzing).

@@ -23,12 +23,12 @@ binaries, with SHA-256 checksums, for Linux x86_64 (`x86_64-linux`; glibc 2.28 o
 Ubuntu 18.10 and later) and macOS on Apple silicon (`aarch64-macos`):
 
 ```sh
-tar -xzf pasta-v0.11.0-x86_64-linux.tar.gz
-pasta-v0.11.0-x86_64-linux/ntools --version
+tar -xzf pasta-v0.12.0-x86_64-linux.tar.gz
+pasta-v0.12.0-x86_64-linux/ntools --version
 ```
 
 The macOS binaries are not signed: after downloading the archive with a browser, run
-`xattr -d com.apple.quarantine pasta-v0.11.0-aarch64-macos.tar.gz` before unpacking it.
+`xattr -d com.apple.quarantine pasta-v0.12.0-aarch64-macos.tar.gz` before unpacking it.
 
 Install [ntools](https://crates.io/crates/ntools) and [vtools](https://crates.io/crates/vtools)
 from crates.io with Rust 1.91 or newer.
@@ -255,14 +255,14 @@ The [pasta-hts package](https://crates.io/crates/pasta-hts) exports the Rust lib
 
 ```toml
 [dependencies]
-pasta = { package = "pasta-hts", version = "0.11.0" }
+pasta = { package = "pasta-hts", version = "0.12.0" }
 ```
 
 For Git or path dependencies that follow the current source, add
 `package = "pasta-hts"` to the existing `pasta` dependency. Imports stay `pasta::`.
 Older revisions such as the v0.9.1 Git tag still use the package name `pasta`.
 
-See the [API documentation](https://docs.rs/pasta-hts/0.11.0/pasta/) and the
+See the [API documentation](https://docs.rs/pasta-hts/0.12.0/pasta/) and the
 [library README](pasta/README.md). The [changelog](CHANGELOG.md#unreleased)
 lists changes on the default branch that are pending release.
 

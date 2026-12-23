@@ -12,7 +12,7 @@ for byte.
 
 ```sh
 # From crates.io
-cargo install --locked vtools --version 0.11.0
+cargo install --locked vtools --version 0.12.0
 
 # Or from the root of this repository
 cargo install --locked --path vtools
@@ -1124,11 +1124,11 @@ option). Deliberate differences, where bcftools has bugs:
 
 ## Performance
 
-Wall time of vtools 0.11.0 against bcftools/HTSlib 1.24, which compresses with libdeflate, on an
+Wall time of vtools against bcftools/HTSlib 1.24, which compresses with libdeflate, on an
 Intel CPU: medians of 3 to 5 alternating runs with the input in the file cache. Compressed output is
 written at level 5 by both tools, and the outputs are the same as VCF text. Commands are
-single-threaded unless the row says `--threads`. Rows marked † were timed with the changes made after
-0.11.0. `ONT` is a whole genome of one-sample small variants
+single-threaded unless the row says `--threads`. Rows marked † were timed with the changes in
+0.12.0, the others with 0.11.0. `ONT` is a whole genome of one-sample small variants
 called from Nanopore reads, in Clair3's format (5.8 M records, VCF.gz), `kg` is 1000 Genomes chr22
 with 500 samples (1.1 M records), `giab` the one-sample GIAB HG002 calls (4.0 M records), and the
 cohort rows use the first 200,000 records of chr22 of the 3,202-sample 1000 Genomes 30x panel. vtools
