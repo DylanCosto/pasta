@@ -12,6 +12,7 @@ use std::{io::BufReader, num::NonZero, sync::LazyLock};
 use libfuzzer_sys::fuzz_target;
 use pasta::{
     bam::{self, RecordRef},
+    core::Position,
     fuzzing::without_simd,
     sam::{
         self, Header,
@@ -45,11 +46,14 @@ fn check(src: &[u8]) {
     let mut decoded = RecordBuf::default();
     let result = borrowed.decode_into(&mut decoded);
     let converted = RecordBuf::try_from_alignment_record(&HEADER, &borrowed);
-    // Only the decoder needs the NUL at the end of the name. HTSlib adds a missing one.
-    let name_len = usize::from(src[8]);
-    let has_nul = name_len > 0 && src.get(31 + name_len) == Some(&0);
+    // Only the decoder needs the NUL at the end of the name, which HTSlib adds when it is missing,
+    // and rejects a second field of the same tag.
+    let is_stricter = result.as_ref().is_err_and(|e| {
+        let e = format!("{e:?}");
+        e.contains("MissingNulTerminator") || e.contains("DuplicateTag")
+    });
     assert!(
-        result.is_ok() == converted.is_ok() || !has_nul,
+        result.is_ok() == converted.is_ok() || is_stricter,
         "decoding ({:?}) and converting ({:?})",
         result.as_ref().err(),
         converted.as_ref().err()
@@ -81,7 +85,17 @@ fn check(src: &[u8]) {
         assert_eq!(format!("{dst:?}"), format!("{decoded:?}"), "a round trip");
     }
 
-    if let Some(text) = text {
+    // As in HTSlib, a mapped record without a position or CIGAR, or a mate without a
+    // position, is read from SAM as unmapped.
+    let is_placed = |id: Option<usize>, start: Option<Position>| id.is_some() && start.is_some();
+    let is_normal = (decoded.flags().is_unmapped()
+        || (is_placed(decoded.reference_sequence_id(), decoded.alignment_start())
+            && !decoded.cigar().as_ref().is_empty()))
+        && decoded.reference_sequence_id().is_some() == decoded.alignment_start().is_some()
+        && decoded.mate_reference_sequence_id().is_some()
+            == decoded.mate_alignment_start().is_some();
+
+    if let Some(text) = text.filter(|_| is_normal) {
         let mut reader = sam::io::Reader::new(&text[..]);
         let mut dst = RecordBuf::default();
 

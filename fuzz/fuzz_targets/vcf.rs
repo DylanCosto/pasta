@@ -64,6 +64,11 @@ fuzz_target!(|src: &[u8]| {
         "a header written again"
     );
 
+    // Genotypes that the header declares as another type are read as that, but written as genotypes.
+    let has_odd_genotypes = text
+        .lines()
+        .any(|line| line.starts_with(b"##FORMAT=<ID=GT,") && !line.contains_str(b"Type=String"));
+
     let mut record = Record::new();
 
     for line in src[end..].split(|&b| b == b'\n') {
@@ -100,7 +105,15 @@ fuzz_target!(|src: &[u8]| {
         let mut again = Record::new();
         let mut line = text.strip_suffix(b"\n").unwrap_or(&text).to_vec();
 
-        if parse(&mut header, &mut line, &mut again).is_ok() {
+        // An empty value, or one that starts with a NUL, reads as a missing one. As in HTSlib.
+        let is_plain = !has_odd_genotypes
+            && !line.contains(&0)
+            && !line.ends_with(b":")
+            && ![&b"\t\t"[..], b"\t:", b"::", b":\t"]
+                .iter()
+                .any(|empty| line.contains_str(empty));
+
+        if is_plain && parse(&mut header, &mut line, &mut again).is_ok() {
             again.unpack(Unpack::ALL);
             let again = format(&header, &again).expect("formatted once already");
             assert_eq!(again.as_bstr(), text.as_bstr(), "a line written again");
