@@ -139,7 +139,7 @@ pub fn line(args: fmt::Arguments<'_>) {
     emit_text(format!("{args}\n"));
 }
 
-/// Emits a line as it stands ([`line`]) only the first time `flag` is seen unset.
+/// Emits a line as it stands ([`line()`]) only the first time `flag` is seen unset.
 pub fn line_once(flag: &'static AtomicBool, args: fmt::Arguments<'_>) {
     emit_once(flag, format!("{args}\n"));
 }
