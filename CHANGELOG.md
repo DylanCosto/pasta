@@ -9,6 +9,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 - `ntools coverage`, `depth` and `bedcov` count a read by the ends of its CIGAR operations when no
   threshold needs the quality of each base, not base by base.
+- `ntools stats` counts bases and qualities by cycle over many reads at a time, a block of cycles
+  after another, which keeps the tables of long reads in the CPU cache.
 
 ## [0.11.0] - 2026-12-22
 

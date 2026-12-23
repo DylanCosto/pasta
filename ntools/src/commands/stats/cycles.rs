@@ -1,4 +1,4 @@
-//! Per-cycle base and quality counts, gathered in batches and counted on worker threads.
+//! Per-cycle base and quality counts, gathered in batches and counted a block of cycles at a time.
 
 use crate::sequence::Strand;
 
@@ -48,8 +48,8 @@ pub(super) enum Segment {
     Other,
 }
 
-/// Reads whose per-cycle counts are deferred so that worker threads can count them together,
-/// each over its own range of cycles. The counts are sums, so this gives the same tables as
+/// Reads whose per-cycle counts are deferred so that they can be counted together, by each worker
+/// thread over its own range of cycles. The counts are sums, so this gives the same tables as
 /// counting each read as it is read.
 #[derive(Default)]
 pub(super) struct PendingCycles {
@@ -69,46 +69,96 @@ pub(super) struct CycleTables<'a> {
     pub(super) rows: usize,
 }
 
-/// Counts the bases and qualities of one first or last read at the cycles `tables` covers
-/// (`collect_orig_read_stats`). Cycle `c` holds base `c` of the read as sequenced: from the end of
-/// the stored sequence for a reverse-strand read.
-pub(super) fn count_cycles(
-    seq: &[u8],
-    qual: &[u8],
-    strand: Strand,
-    segment: Segment,
-    tables: &mut CycleTables<'_>,
-) {
-    let len = qual.len();
-    let lo = tables.lo;
-    let hi = (lo + tables.revcomp.len()).min(len);
+/// The cycles counted at a time. The tables of one cycle take over 1 KB, so those of a whole long
+/// read do not fit in the cache: every base would miss it.
+const BLOCK_LEN: usize = 128;
 
-    if lo >= hi {
-        return;
-    }
+/// Base counts by cycle for a block of cycles, for one strand of one segment.
+type BlockCounts = [[u32; 16]; BLOCK_LEN];
 
-    let (cycles, quals) = match segment {
-        Segment::First => (&mut *tables.first, &mut *tables.quals_first),
-        Segment::Other => (&mut *tables.last, &mut *tables.quals_last),
-    };
-
-    let reverse = strand == Strand::Reverse;
-    let complement: [u8; 16] = if reverse {
-        COMPLEMENT
-    } else {
-        std::array::from_fn(|i| i as u8)
-    };
-
+/// Counts the bases and qualities of `reads`, whose sequences and qualities are in `data`, at the
+/// cycles `tables` covers (`collect_orig_read_stats`), a block of cycles at a time over all reads.
+fn count_cycles(reads: &[PendingRead], data: &[u8], tables: &mut CycleTables<'_>) {
     let rows = tables.rows;
+    let end = tables.lo + tables.revcomp.len();
+    // By segment, then strand.
+    let mut counts = Box::new([[[[0; 16]; BLOCK_LEN]; 2]; 2]);
 
-    for cycle in lo..hi {
-        let i = if reverse { len - cycle - 1 } else { cycle };
-        let code = usize::from((seq[i / 2] >> ((!i & 1) << 2)) & 0xf);
-        let j = cycle - lo;
+    for lo in (tables.lo..end).step_by(BLOCK_LEN) {
+        let len = BLOCK_LEN.min(end - lo);
+        let block = lo - tables.lo..lo - tables.lo + len;
+        let mut used = [[false; 2]; 2];
 
-        cycles[j][code] += 1;
-        tables.revcomp[j][usize::from(complement[code])] += 1;
-        quals[j * rows + usize::from(qual[i])] += 1;
+        for read in reads {
+            if read.len <= lo {
+                continue;
+            }
+
+            let quals = match read.segment {
+                Segment::First => &mut *tables.quals_first,
+                Segment::Other => &mut *tables.quals_last,
+            };
+            let quals = &mut quals[block.start * rows..block.end * rows];
+            let (i, j) = (read.segment as usize, read.strand as usize);
+            used[i][j] = true;
+            count_block(read, data, lo, &mut counts[i][j], quals, rows);
+        }
+
+        let segments = [&mut *tables.first, &mut *tables.last];
+
+        for ((by_strand, used), cycles) in counts.iter_mut().zip(used).zip(segments) {
+            for ((counts, used), complement) in
+                by_strand.iter_mut().zip(used).zip([None, Some(COMPLEMENT)])
+            {
+                if !used {
+                    continue;
+                }
+
+                for ((counts, cycle), revcomp) in counts
+                    .iter_mut()
+                    .zip(&mut cycles[block.clone()])
+                    .zip(&mut tables.revcomp[block.clone()])
+                {
+                    for (code, n) in counts.iter_mut().enumerate() {
+                        let n = u64::from(std::mem::take(n));
+                        cycle[code] += n;
+                        revcomp[complement.map_or(code, |c| usize::from(c[code]))] += n;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Counts one read at the cycles from `lo` on that `quals`, with `rows` counts for each, covers.
+/// Cycle `c` holds base `c` of the read as sequenced: from the end of the stored sequence for a
+/// reverse-strand read.
+fn count_block(
+    read: &PendingRead,
+    data: &[u8],
+    lo: usize,
+    counts: &mut BlockCounts,
+    quals: &mut [u64],
+    rows: usize,
+) {
+    let (seq, qual) = data[read.start..].split_at(read.len.div_ceil(2));
+    let qual = &qual[..read.len];
+    let base = |i: usize| usize::from((seq[i / 2] >> ((!i & 1) << 2)) & 0xf);
+    let cycles = counts.iter_mut().zip(quals.chunks_exact_mut(rows));
+
+    match read.strand {
+        Strand::Forward => {
+            for ((i, &q), (counts, quals)) in qual.iter().enumerate().skip(lo).zip(cycles) {
+                counts[base(i)] += 1;
+                quals[usize::from(q)] += 1;
+            }
+        }
+        Strand::Reverse => {
+            for ((i, &q), (counts, quals)) in qual.iter().enumerate().rev().skip(lo).zip(cycles) {
+                counts[base(i)] += 1;
+                quals[usize::from(q)] += 1;
+            }
+        }
     }
 }
 
@@ -144,19 +194,6 @@ pub(super) fn balanced_bounds(reads: &[PendingRead], max_len: usize, workers: us
 }
 
 impl Stats {
-    /// The per-cycle tables for every cycle.
-    pub(super) fn cycle_tables(&mut self) -> CycleTables<'_> {
-        CycleTables {
-            lo: 0,
-            first: &mut self.acgtno_cycles_1st,
-            last: &mut self.acgtno_cycles_2nd,
-            revcomp: &mut self.acgtno_revcomp,
-            quals_first: &mut self.quals_1st,
-            quals_last: &mut self.quals_2nd,
-            rows: self.quals_rows,
-        }
-    }
-
     /// Counts the pending reads on `workers` threads, splitting the cycles among them.
     pub(super) fn flush_cycles(&mut self) {
         let pending = std::mem::take(&mut self.pending);
@@ -209,18 +246,15 @@ impl Stats {
         let reads = &pending.reads;
         let data = &pending.data;
 
-        std::thread::scope(|scope| {
-            for mut tables in parts {
-                scope.spawn(move || {
-                    for read in reads {
-                        let seq_end = read.start + read.len.div_ceil(2);
-                        let seq = &data[read.start..seq_end];
-                        let qual = &data[seq_end..seq_end + read.len];
-                        count_cycles(seq, qual, read.strand, read.segment, &mut tables);
-                    }
-                });
-            }
-        });
+        if let [tables] = &mut parts[..] {
+            count_cycles(reads, data, tables);
+        } else {
+            std::thread::scope(|scope| {
+                for mut tables in parts {
+                    scope.spawn(move || count_cycles(reads, data, &mut tables));
+                }
+            });
+        }
 
         let mut pending = pending;
         pending.data.clear();
