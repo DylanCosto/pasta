@@ -437,6 +437,8 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             .get(tag_set_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing tag set"))?;
 
+        self.external_data_readers.add_tags(tag_set.tags.len())?;
+
         let regenerate =
             !record.bam_flags.is_unmapped() && !record.cram_flags.sequence_is_missing();
         let extra = if regenerate { tag_set.generated } else { 0 };
@@ -471,6 +473,7 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
     fn read_mapped_read(&mut self, record: &mut Record<'c>) -> io::Result<()> {
         if self.reads(DataSeries::FeatureCounts) {
             let feature_count = self.read_feature_count()?;
+            self.external_data_readers.add_features(feature_count)?;
             record.features.reserve(feature_count);
 
             let mut prev_position = 0;

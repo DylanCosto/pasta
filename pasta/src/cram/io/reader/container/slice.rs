@@ -43,10 +43,6 @@ impl<'c> Slice<'c> {
         Self { header, src }
     }
 
-    pub(super) fn into_header(self) -> Header {
-        self.header
-    }
-
     pub(crate) fn header(&self) -> &Header {
         &self.header
     }
@@ -247,6 +243,7 @@ impl<'c> Slice<'c> {
         selection: &Selection,
     ) -> io::Result<Records<'c, 'ch>> {
         let mut sources = ExternalDataReaders::new();
+        sources.add_size(core.len());
         for (id, src) in external {
             sources.insert(*id, src);
         }
@@ -398,8 +395,29 @@ impl<'c> Slice<'c> {
 }
 
 pub fn read_slice<'c>(src: &mut &'c [u8]) -> io::Result<Slice<'c>> {
-    let header = read_header(src)?;
+    let size = src.len();
+    let header = read_slice_header(src, size)?;
     Ok(Slice { header, src })
+}
+
+/// Reads the header of a slice of `size` bytes, which `src` may hold only the start of.
+///
+/// A record whose every value is a constant takes no data, so without a limit on their number, a
+/// slice of a few bytes could hold billions.
+pub(super) fn read_slice_header(src: &mut &[u8], size: usize) -> io::Result<Header> {
+    // Far more than HTSlib writes in a slice (10,000 by default).
+    const MIN_LIMIT: usize = 1 << 20;
+
+    let header = read_header(src)?;
+
+    if header.record_count() > MIN_LIMIT.max(size.saturating_mul(8)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "slice has too many records for its size",
+        ));
+    }
+
+    Ok(header)
 }
 
 /// Where read names come from.
@@ -1195,6 +1213,42 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_record_count_is_bounded_by_the_size() {
+        fn is_valid(record_count: u32, size: usize) -> bool {
+            // No reference sequence, then the record count as five bytes of ITF8, the record
+            // counter, one block, no block content IDs, no embedded reference and no checksum.
+            let n = record_count;
+            let mut header = vec![0xff, 0xff, 0xff, 0xff, 0x0f, 0, 0];
+            header.extend([0xf0 | (n >> 28) as u8, (n >> 20) as u8, (n >> 12) as u8]);
+            header.extend([(n >> 4) as u8, n as u8 & 0x0f, 0, 1, 0]);
+            header.extend([0xff, 0xff, 0xff, 0xff, 0x0f]);
+            header.extend([0; 16]);
+
+            let len = header.len() as u8;
+            let mut src = vec![0, 2, 0, len, len];
+            src.extend(header);
+            src.extend(zflate::crc32(0, &src).to_le_bytes());
+
+            match read_slice_header(&mut &src[..], size) {
+                Ok(header) => {
+                    assert_eq!(header.record_count(), n as usize);
+                    true
+                }
+                Err(e) => {
+                    assert_eq!(e.to_string(), "slice has too many records for its size");
+                    false
+                }
+            }
+        }
+
+        assert!(is_valid(1 << 20, 100));
+        assert!(!is_valid((1 << 20) + 1, 100));
+        assert!(!is_valid(i32::MAX as u32, 1 << 20));
+        assert!(is_valid(1 << 23, 1 << 20));
+        assert!(!is_valid((1 << 23) + 1, 1 << 20));
     }
 
     #[test]

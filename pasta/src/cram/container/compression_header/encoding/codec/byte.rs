@@ -52,6 +52,7 @@ impl Byte {
             }
             Self::Huffman(decoder) => {
                 if let &[symbol] = decoder.alphabet() {
+                    external_data_readers.add_generated_bytes(len)?;
                     Ok(Cow::from(vec![symbol as u8; len]))
                 } else {
                     (0..len)
@@ -63,10 +64,16 @@ impl Byte {
             Self::Beta {
                 offset,
                 len: bit_len,
-            } => (0..len)
-                .map(|_| decode_beta(core_data_reader, *offset, *bit_len).map(|i| i as u8))
-                .collect::<io::Result<Vec<_>>>()
-                .map(Cow::from),
+            } => {
+                if *bit_len == 0 {
+                    external_data_readers.add_generated_bytes(len)?;
+                }
+
+                (0..len)
+                    .map(|_| decode_beta(core_data_reader, *offset, *bit_len).map(|i| i as u8))
+                    .collect::<io::Result<Vec<_>>>()
+                    .map(Cow::from)
+            }
         }
     }
 

@@ -11,6 +11,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   in its header. The size that rANS, arithmetic-coded, fqzcomp, and name-tokenized data declares
   must be that of its block, chunks of striped data must have their share of it, and striped data
   cannot be nested.
+- A small malformed CRAM slice can no longer declare billions of records, read features, or constant
+  bases and quality scores, which ended in running out of memory.
 
 ## [0.11.0] - 2026-12-22
 
