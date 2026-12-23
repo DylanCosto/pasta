@@ -243,7 +243,7 @@ fn cohort_calls_match_the_general_parser_and_round_trip() {
 }
 
 #[test]
-fn single_sample_integer_fields_match_the_general_parser() {
+fn single_sample_fields_match_the_general_parser() {
     use pasta::variant::readlist::ListSource;
     let header_text = b"##fileformat=VCFv4.4\n##contig=<ID=1>\n\
         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
@@ -275,8 +275,49 @@ fn single_sample_integer_fields_match_the_general_parser() {
             rows.push(format!("GT:DP:AD:GQ\t{gt}:{dp}:.,0,12,128:99"));
         }
     }
+    for value in [
+        "0.9559",
+        "0",
+        "1",
+        ".",
+        ".5",
+        "-0.5",
+        "+0.5",
+        "0.5,.,1e-5",
+        ".,0.25",
+        "nan",
+        "inf",
+        "1e400",
+        "0x10",
+        "x",
+        "0.5x",
+        "",
+        ",",
+        "0.1,",
+        "123456789012345678",
+        "0.30000001",
+        "0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8",
+        "0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9",
+    ] {
+        for text in [
+            ".",
+            "",
+            "PASS",
+            "a,b|c/d",
+            "a longer text than fifteen bytes",
+        ] {
+            rows.push(format!("GT:AF:T:AD\t0|1:{value}:{text}:39,20"));
+            rows.push(format!("T:AF\t{text}:{value}"));
+            rows.push(format!("AF:T\t{value}:{text}"));
+        }
+    }
     rows.extend(
         [
+            "T:T\ta:b",
+            "T:GT\ta:0/1:x",
+            "T:DP\ta\t1",
+            "T:DP\ta\0b:1",
+            "GT:T\t0/1:a\0b",
             "DP:AD\t0:1,2,3,4,5,6,7,8",
             "DP:AD\t0:1,2,3,4,5,6,7,8,9",
             "GT:DP:AD\t1/0:12",
@@ -292,11 +333,20 @@ fn single_sample_integer_fields_match_the_general_parser() {
     );
     for row in rows {
         let line = format!("1\t1\t.\tA\tC\t.\tPASS\t.\t{row}");
-        let actual = parse_all(&mut header, &[&line]).remove(0);
-        let expected = parse_all(&mut general, &[&line]).remove(0);
-        assert_eq!(actual.indiv_bytes(), expected.indiv_bytes(), "{line}");
-        assert_eq!(actual.sample_count(), expected.sample_count(), "{line}");
+        let parse = |header: &mut Header| {
+            let mut rec = Record::new();
+            let mut buf = line.as_bytes().to_vec();
+            let (ok, _) = log::capture(|| vcf::parse(header, &mut buf, &mut rec).is_ok());
+            (ok, rec)
+        };
+        let (ok, actual) = parse(&mut header);
+        let (general_ok, expected) = parse(&mut general);
+        assert_eq!(ok, general_ok, "{line}");
         assert_eq!(actual.errors(), expected.errors(), "{line}");
+        if ok {
+            assert_eq!(actual.indiv_bytes(), expected.indiv_bytes(), "{line}");
+            assert_eq!(actual.sample_count(), expected.sample_count(), "{line}");
+        }
     }
 }
 

@@ -5,6 +5,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- VCF lines with one sample parse faster: `vtools view` of long-read calls
+  takes 15-26% less time.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added
