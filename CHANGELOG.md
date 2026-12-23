@@ -22,6 +22,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - Debug-printing a BAM or SAM record with malformed auxiliary data no longer panics.
 - A malformed CRAM record whose read features overlap or run past its end, or whose bases need a
   reference sequence that it does not have, is an error. Reading its bases could panic.
+- A mapped CRAM record with a read length of 0 has no sequence, as in HTSlib, even if its read features
+  hold bases. These were read as its sequence.
 - `cram::io::Reader::multithreaded_records` reports a damaged compression header in a container without
   records, as `records` does.
 - `variant::utils::calc_ac` no longer panics on an incorrect allele in a BCF record with more samples

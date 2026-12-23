@@ -121,3 +121,29 @@ fn test_features_that_overlap_or_run_past_the_end() -> Result<(), Box<dyn Error>
 
     Ok(())
 }
+
+/// A read length of 0 means a missing sequence, as in HTSlib, though the features hold bases.
+#[test]
+fn test_features_of_an_empty_read() -> Result<(), Box<dyn Error>> {
+    const SERIES: DataSeries = DataSeries::ReadLengths;
+
+    let mut src = write_cram(SERIES, &[("2S1M1S", "CCAC")])?;
+    replace(&mut src, SERIES, &[4], &[0])?;
+
+    let records = read_cram(&src)?;
+    assert_eq!(records.len(), 1);
+    assert!(records[0].sequence().is_empty());
+
+    let mut reader = cram::io::reader::Builder::default()
+        .set_reference_sequence_repository(repository())
+        .build_from_reader(&src[..]);
+    let header = reader.read_header()?;
+    let mut text = Vec::new();
+    reader.for_each_record(&header, |record| {
+        record.append_sam_record(&header, &mut text)
+    })?;
+    let fields: Vec<_> = std::str::from_utf8(&text)?.split('\t').collect();
+    assert_eq!((fields[5], fields[9]), ("2S1M1S", "*"));
+
+    Ok(())
+}

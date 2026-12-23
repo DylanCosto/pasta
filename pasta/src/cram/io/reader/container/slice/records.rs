@@ -524,6 +524,11 @@ impl<'c, 'ch: 'c> Records<'c, 'ch> {
             record.quality_scores = self.read_quality_scores(record.read_length)?;
         }
 
+        // As in HTSlib, there is no sequence, whatever the features hold. They still give the CIGAR.
+        if record.read_length == 0 && self.reads(DataSeries::ReadLengths) {
+            record.cram_flags.insert(Flags::SEQUENCE_IS_MISSING);
+        }
+
         Ok(())
     }
 
