@@ -62,6 +62,35 @@ fn parse_row(text: &[u8], packed: &mut [u8]) -> bool {
     invalid | bad == 0
 }
 
+/// Whether text is the sample columns of a line with only GT: `samples` unprefixed diploid
+/// calls of one-digit or missing alleles.
+pub(super) fn is_row(text: &[u8], samples: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if samples >= 32 && is_x86_feature_detected!("avx2") {
+        // SAFETY: checked the only additional CPU feature above.
+        return unsafe { is_row_avx2(text, samples) };
+    }
+    is_row_of(text, samples)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn is_row_avx2(text: &[u8], samples: usize) -> bool {
+    is_row_of(text, samples)
+}
+
+#[inline(always)]
+fn is_row_of(text: &[u8], samples: usize) -> bool {
+    let (calls, &[a, sep, b]) = text.as_chunks::<4>() else {
+        return false;
+    };
+    let mut invalid = encode(a, sep, b).1;
+    for &[a, sep, b, tab] in calls {
+        invalid |= encode(a, sep, b).1 | (tab ^ b'\t');
+    }
+    calls.len() + 1 == samples && invalid == 0
+}
+
 #[inline]
 pub(super) fn format(packed: &[u8], text: &mut [u8], version: i32) -> bool {
     #[cfg(target_arch = "x86_64")]

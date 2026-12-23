@@ -987,7 +987,7 @@ fn write_records(
         hsub: hsub.map(Arc::new),
         hnull: hnull.map(Arc::new),
     };
-    let streamed = if threads > 0 && filter.as_ref().is_none_or(|(f, _)| f.is_record_local()) {
+    let streamed = if filter.as_ref().is_none_or(|(f, _)| f.is_record_local()) {
         pipeline::stream(
             reader,
             writer,
