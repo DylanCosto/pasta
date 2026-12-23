@@ -176,7 +176,9 @@ pub fn calc_ac(
         };
         let n = gt.n();
         let incorrect_allele = |i: usize, allele: i32| {
-            let sample = String::from_utf8_lossy(&header.samples()[i]).into_owned();
+            // A BCF record can have more samples than the header.
+            let sample = header.samples().get(i).map_or(&b"(null)"[..], |s| s);
+            let sample = String::from_utf8_lossy(sample).into_owned();
             log::error(
                 "bcf_calc_ac",
                 format_args!(
@@ -346,6 +348,24 @@ pub fn gt_field(header: &Header, rec: &mut Record) -> Option<FormatField> {
 mod tests {
     use super::*;
     use crate::variant::vcf;
+
+    #[test]
+    fn an_incorrect_allele_of_a_sample_that_is_not_in_the_header() {
+        let header = |samples: &str| {
+            let text = format!(
+                "##fileformat=VCFv4.3\n##contig=<ID=1>\n\
+                ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+                #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{samples}\n"
+            );
+            Header::parse(text.as_bytes()).unwrap()
+        };
+        let mut record = Record::new();
+        let mut line = b"1\t1\t.\tC\tT\t.\t.\t.\tGT\t0/0\t5/5".to_vec();
+        vcf::parse(&mut header("A\tB"), &mut line, &mut record).unwrap();
+
+        let mut counts = Vec::new();
+        assert!(calc_ac(&header("A"), &mut record, &mut counts, AcSource::Genotypes).is_err());
+    }
 
     #[test]
     fn count_updated_wide_fields_padding_and_deletions() {

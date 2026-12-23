@@ -76,6 +76,22 @@ impl Feature<'_> {
             Self::HardClip { position, .. } => *position,
         }
     }
+
+    /// The number of the read's bases that the feature stands for, or `None` for quality scores,
+    /// which can be anywhere.
+    pub(crate) fn read_len(&self) -> Option<usize> {
+        match self {
+            Self::Bases { bases, .. }
+            | Self::Insertion { bases, .. }
+            | Self::SoftClip { bases, .. } => Some(bases.len()),
+            Self::ReadBase { .. } | Self::Substitution { .. } | Self::InsertBase { .. } => Some(1),
+            Self::Deletion { .. }
+            | Self::ReferenceSkip { .. }
+            | Self::Padding { .. }
+            | Self::HardClip { .. } => Some(0),
+            Self::Scores { .. } | Self::QualityScore { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]

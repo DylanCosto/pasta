@@ -22,6 +22,14 @@ pub fn read_context<'a>(
     let mapping_table = split_off(src, symbol_count.get())?;
     let len = read_uint7_as(src)?;
 
+    // Packing never adds bytes.
+    if len > uncompressed_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bit-packed size",
+        ));
+    }
+
     let context = Context {
         symbol_count,
         mapping_table,

@@ -655,7 +655,7 @@ mod tests {
 
         for level in 1..=9 {
             let encoded = super::encode(&src, level)?;
-            let decoded = super::super::decode(&encoded)?;
+            let decoded = super::super::decode(&encoded, src.len())?;
             assert_eq!(decoded, src, "level {level}");
         }
 
@@ -716,7 +716,11 @@ mod tests {
 
         for level in [1, 5] {
             let encoded = super::encode(&src, level)?;
-            assert_eq!(super::super::decode(&encoded)?, src, "level {level}");
+            assert_eq!(
+                super::super::decode(&encoded, src.len())?,
+                src,
+                "level {level}"
+            );
             assert!(
                 encoded.len() < 64_000,
                 "level {level}: {} bytes",
@@ -763,7 +767,7 @@ mod tests {
             let actual = super::encode(src, level)?;
             assert_eq!(actual, expected, "{names} names, level {level}");
             assert_eq!(
-                super::super::decode(&actual)?,
+                super::super::decode(&actual, src.len())?,
                 src,
                 "{names} names, level {level}"
             );
@@ -803,7 +807,7 @@ mod tests {
         }
 
         let encoded = super::encode(&src, 3)?;
-        assert_eq!(super::super::decode(&encoded)?, src);
+        assert_eq!(super::super::decode(&encoded, src.len())?, src);
 
         // 32 random hexadecimal digits are 16 bytes; the rest is tables.
         assert!(encoded.len() < NAMES * 16 + 4000, "{} bytes", encoded.len());
@@ -889,7 +893,7 @@ mod tests {
 
         let src = name(63) + &name(63);
         let encoded = super::encode(src.as_bytes(), 3)?;
-        assert_eq!(super::super::decode(&encoded)?, src.as_bytes());
+        assert_eq!(super::super::decode(&encoded, src.len())?, src.as_bytes());
 
         Ok(())
     }

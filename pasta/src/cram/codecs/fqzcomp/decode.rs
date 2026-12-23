@@ -9,8 +9,19 @@ use crate::cram::{codecs::aac::RangeCoder, io::reader::num::read_uint7_as};
 /// The contexts: the quality models are chosen by the low 16 bits.
 const CONTEXT_MASK: u32 = 0xffff;
 
-pub fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
+/// Decodes a stream of `expected_size` scores.
+///
+/// A few bytes can declare any size and decode to it, so nothing is allocated for one that is
+/// not the size expected.
+pub fn decode(mut src: &[u8], expected_size: usize) -> io::Result<Vec<u8>> {
     let uncompressed_size = read_uncompressed_size(&mut src)?;
+
+    if uncompressed_size != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fqzcomp size mismatch",
+        ));
+    }
 
     let params = fqz_decode_params(&mut src)?;
 
@@ -218,7 +229,7 @@ mod tests {
             0xea, 0xca, 0x71, 0x6f, 0x22, 0xcd, 0xd8, 0x40,
         ];
 
-        let actual = decode(&src)?;
+        let actual = decode(&src, 25)?;
 
         let expected = [
             0, 0, 0, 1, 1, 2, 1, 1, 0, 0, // 1
@@ -284,14 +295,15 @@ mod tests {
             fqz_decode_params(&mut payload)?;
             let start = stream.len() - payload.len();
 
-            assert_eq!(decode(stream)?.len(), len);
+            assert_eq!(decode(stream, len)?.len(), len);
+            assert!(decode(stream, len + 1).is_err());
 
             for i in (start..stream.len()).step_by(11).take(64) {
                 for mask in [0x01, 0x80, 0xff] {
                     let mut corrupt = stream.to_vec();
                     corrupt[i] ^= mask;
 
-                    if let Ok(scores) = decode(&corrupt) {
+                    if let Ok(scores) = decode(&corrupt, len) {
                         assert_eq!(scores.len(), len);
                     }
                 }
@@ -299,7 +311,11 @@ mod tests {
 
             // The payload ends early.
             for end in (start..stream.len()).step_by(97) {
-                assert!(decode(&stream[..end]).is_err(), "{end} of {}", stream.len());
+                assert!(
+                    decode(&stream[..end], len).is_err(),
+                    "{end} of {}",
+                    stream.len()
+                );
             }
         }
 

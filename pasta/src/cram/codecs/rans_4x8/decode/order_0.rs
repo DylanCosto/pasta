@@ -224,7 +224,7 @@ mod tests {
             ] {
                 let data = &data[..len];
                 let encoded = rans_4x8::encode(Order::Zero, data)?;
-                assert_eq!(rans_4x8::decode(&encoded)?, data, "len = {len}");
+                assert_eq!(rans_4x8::decode(&encoded, len)?, data, "len = {len}");
             }
         }
 

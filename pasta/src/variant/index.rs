@@ -48,6 +48,9 @@ pub(crate) const TBI_MIN_SHIFT: u32 = 14;
 /// The number of levels of every TBI index.
 pub(crate) const TBI_N_LVLS: u32 = 5;
 
+/// The most levels of a CSI index: with more, bin numbers would not fit in 32 bits.
+const MAX_N_LVLS: u32 = 9;
+
 /// The length of the tabix configuration that starts a TBI index's metadata: seven
 /// little-endian 32-bit integers, the last one the length of the sequence names that follow.
 pub(crate) const TBX_CONF_LEN: usize = 28;
@@ -142,7 +145,6 @@ pub fn reg2bin(beg: i64, end: i64, min_shift: u32, n_lvls: u32) -> u32 {
 /// Adjusts the CSI levels (or min shift) so the longest contig fits (HTSlib's
 /// `hts_adjust_csi_settings`).
 pub fn adjust_csi_settings(max_len_in: i64, min_shift: &mut u32, n_lvls: &mut u32) {
-    const MAX_N_LVLS: u32 = 9;
     let max_len = max_len_in + 256;
     if max_len <= bin_maxpos(*min_shift, MAX_N_LVLS) {
         let mut maxpos = bin_maxpos(*min_shift, *n_lvls);
@@ -842,6 +844,10 @@ impl Index {
             b"CSI\x01" => {
                 let min_shift = c.u32().ok_or_else(bad)?;
                 let n_lvls = c.u32().ok_or_else(bad)?;
+                // Bin numbers have 32 bits, and positions 63.
+                if n_lvls > MAX_N_LVLS || min_shift > 62 - 3 * n_lvls {
+                    return Err(bad());
+                }
                 let l_meta = c.u32().ok_or_else(bad)? as usize;
                 let meta = c.take(l_meta).ok_or_else(bad)?.to_vec();
                 let n = c.u32().ok_or_else(bad)?;
@@ -1362,6 +1368,25 @@ pub fn locate(path: &str, fmt: IndexFormat) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binning_scheme_that_overflows_is_an_error() {
+        let parse = |min_shift: u32, n_lvls: u32| {
+            let mut data = b"CSI\x01".to_vec();
+            data.extend(min_shift.to_le_bytes());
+            data.extend(n_lvls.to_le_bytes());
+            data.extend([0; 16]);
+            Index::parse(&data)
+        };
+
+        for (min_shift, n_lvls) in [(14, 5), (0, 0), (62, 0), (35, 9)] {
+            let index = parse(min_shift, n_lvls).expect("a valid scheme");
+            assert!(index.query(0, 0, i64::MAX).is_some());
+        }
+        for (min_shift, n_lvls) in [(14, 10), (14, u32::MAX), (63, 0), (36, 9), (u32::MAX, 5)] {
+            assert!(parse(min_shift, n_lvls).is_err(), "{min_shift}, {n_lvls}");
+        }
+    }
 
     #[test]
     fn checking_ahead_fails_on_the_record_push_fails_on() {

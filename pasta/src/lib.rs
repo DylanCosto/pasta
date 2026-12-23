@@ -5,6 +5,12 @@
 //! It began as a copy of the [noodles](https://github.com/zaeleus/noodles) crates that `ntools`
 //! used, with that project's changes, and is developed independently from there.
 
+// First, so that its macro is in scope in the modules after it.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+#[macro_use]
+pub mod fuzzing;
+
 pub mod bam;
 pub mod bgzf;
 pub mod core;

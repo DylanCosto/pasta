@@ -774,7 +774,7 @@ mod tests {
         ];
 
         assert_eq!(actual, expected);
-        assert_eq!(decode(&actual)?, src);
+        assert_eq!(decode(&actual, src.len())?, src);
 
         Ok(())
     }
@@ -799,7 +799,7 @@ mod tests {
         ];
 
         assert_eq!(actual, expected);
-        assert_eq!(decode(&actual)?, src);
+        assert_eq!(decode(&actual, src.len())?, src);
 
         Ok(())
     }
@@ -814,7 +814,11 @@ mod tests {
             for (strategy, output) in STRATEGIES.into_iter().zip(outputs) {
                 let actual = encode_with(strategy, &lens, &src)?;
                 assert_eq!(actual, output, "{name} records, {strategy:?}");
-                assert_eq!(decode(&actual)?, src, "{name} records, {strategy:?}");
+                assert_eq!(
+                    decode(&actual, src.len())?,
+                    src,
+                    "{name} records, {strategy:?}"
+                );
             }
 
             Ok(())
@@ -901,7 +905,7 @@ mod tests {
             for strategy in STRATEGIES {
                 let encoded = encode_with(strategy, lens, src)?;
                 assert_eq!(
-                    decode(&encoded)?,
+                    decode(&encoded, src.len())?,
                     *src,
                     "{} records, {strategy:?}",
                     lens.len()

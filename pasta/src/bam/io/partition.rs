@@ -13,7 +13,7 @@ use crate::{
 
 // Amortize a seek, the shared BGZF block at each split, and any read-ahead
 // past the end. Leave enough work units to balance long, variable records.
-const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const MIN_CHUNK_BYTES: u64 = if cfg!(fuzzing) { 1 } else { 4 * 1024 * 1024 };
 
 /// How many balanced ranges each worker gets on average. The last ones to finish leave workers
 /// idle, for longer if they are large or on a CPU with slow and fast cores.

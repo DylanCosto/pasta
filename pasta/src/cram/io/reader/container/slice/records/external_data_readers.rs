@@ -1,3 +1,5 @@
+use std::io;
+
 use crate::cram::container::block;
 
 const LOW_READER_COUNT: usize = 64;
@@ -8,6 +10,12 @@ pub struct ExternalDataReaders<'c> {
     // Sorted by content ID. Tag blocks use large content IDs (e.g., 5063770 for `MD:Z`), and a
     // binary search over a slice's few such blocks is much cheaper than hashing on every read.
     high_readers: Vec<(block::ContentId, &'c [u8])>,
+    /// The bytes of the slice's data.
+    size: usize,
+    /// The bytes that constant encodings gave, and the features and tags read.
+    generated_byte_count: usize,
+    feature_count: usize,
+    tag_count: usize,
 }
 
 impl<'c> ExternalDataReaders<'c> {
@@ -15,10 +23,16 @@ impl<'c> ExternalDataReaders<'c> {
         Self {
             low_readers: [None; LOW_READER_COUNT],
             high_readers: Vec::new(),
+            size: 0,
+            generated_byte_count: 0,
+            feature_count: 0,
+            tag_count: 0,
         }
     }
 
     pub fn insert(&mut self, id: block::ContentId, reader: &'c [u8]) {
+        self.add_size(reader.len());
+
         match id {
             i @ 0..LOW_READER_COUNT_I32 => {
                 self.low_readers[i as usize] = Some(reader);
@@ -44,6 +58,50 @@ impl<'c> ExternalDataReaders<'c> {
             .binary_search_by_key(id, |(i, _)| *i)
             .ok()?;
         Some(&mut self.high_readers[i].1)
+    }
+}
+
+// Limits on what takes no data. The value of a constant encoding is known from the compression
+// header, so a slice of a few bytes could otherwise fill any amount of memory with them.
+impl ExternalDataReaders<'_> {
+    /// Adds to the size of the slice's data, which [`Self::insert`] does for external data.
+    pub(crate) fn add_size(&mut self, len: usize) {
+        self.size = self.size.saturating_add(len);
+    }
+
+    /// Counts `len` bytes from a constant encoding.
+    pub(crate) fn add_generated_bytes(&mut self, len: usize) -> io::Result<()> {
+        const MIN_LIMIT: usize = 1 << 28;
+        self.generated_byte_count = self.generated_byte_count.saturating_add(len);
+        self.check_count(self.generated_byte_count, MIN_LIMIT)
+    }
+
+    /// Counts the features of a record.
+    #[inline]
+    pub(crate) fn add_features(&mut self, count: usize) -> io::Result<()> {
+        const MIN_LIMIT: usize = 1 << 20;
+        self.feature_count = self.feature_count.saturating_add(count);
+        self.check_count(self.feature_count, MIN_LIMIT)
+    }
+
+    /// Counts the tags of a record.
+    #[inline]
+    pub(crate) fn add_tags(&mut self, count: usize) -> io::Result<()> {
+        const MIN_LIMIT: usize = 1 << 24;
+        self.tag_count = self.tag_count.saturating_add(count);
+        self.check_count(self.tag_count, MIN_LIMIT)
+    }
+
+    #[inline]
+    fn check_count(&self, count: usize, min_limit: usize) -> io::Result<()> {
+        if count > min_limit.max(self.size.saturating_mul(8)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "slice declares more than its data holds",
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -85,6 +143,27 @@ mod tests {
         let readers = ExternalDataReaders::new();
         assert!(readers.low_readers.iter().all(|reader| reader.is_none()));
         assert!(readers.high_readers.is_empty());
+    }
+
+    #[test]
+    fn test_counts_are_bounded_by_the_size() {
+        let mut readers = ExternalDataReaders::new();
+        assert!(readers.add_features(1 << 19).is_ok());
+        assert!(readers.add_features(1 << 19).is_ok());
+        assert!(readers.add_features(1).is_err());
+        assert!(readers.add_features(usize::MAX).is_err());
+
+        let src = vec![0; 1 << 20];
+        let mut readers = ExternalDataReaders::new();
+        readers.insert(0, &src);
+        assert!(readers.add_features(1 << 23).is_ok());
+        assert!(readers.add_features(1).is_err());
+
+        assert!(readers.add_generated_bytes(1 << 28).is_ok());
+        assert!(readers.add_generated_bytes(1).is_err());
+
+        assert!(readers.add_tags(1 << 24).is_ok());
+        assert!(readers.add_tags(1).is_err());
     }
 
     #[test]

@@ -11,21 +11,25 @@ use crate::cram::{
 
 const NUL: u8 = 0x00;
 
-pub fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
+/// Decodes the names of a block of `expected_size` bytes.
+///
+/// The sizes that a stream declares cost it nothing, and tokens and streams can repeat earlier
+/// ones for next to nothing. All that is allocated is therefore bounded by the expected size.
+pub fn decode(mut src: &[u8], expected_size: usize) -> io::Result<Vec<u8>> {
     // Bounds up-front reservations; the declared sizes are not trusted for allocation.
     const MAX_INITIAL_CAPACITY: usize = 1 << 20;
 
     let (uncompressed_size, name_count, compression_method) = read_header(&mut src)?;
 
-    // As in htscodecs, a block holds at least one name.
-    if name_count == 0 {
+    // As in htscodecs, a block holds at least one name. Each has at least its NUL.
+    if name_count == 0 || name_count > expected_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid tok3 name count",
         ));
     }
 
-    let mut b = decode_token_byte_streams(&mut src, compression_method, name_count)?;
+    let mut b = decode_token_byte_streams(&mut src, compression_method, name_count, expected_size)?;
 
     // Each non-duplicate name reads a four-byte distance from Diff.
     // Position 0 holds that distance and the final position holds End.
@@ -37,13 +41,22 @@ pub fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
         .min(name_count)
         .saturating_mul(b.len().saturating_sub(2));
     let mut decoder = NameDecoder {
-        dst: Vec::with_capacity(uncompressed_size.min(MAX_INITIAL_CAPACITY)),
+        expected_size,
+        dst: Vec::with_capacity(
+            uncompressed_size
+                .min(expected_size)
+                .min(MAX_INITIAL_CAPACITY),
+        ),
         names: Vec::with_capacity(name_count.min(MAX_INITIAL_CAPACITY)),
         tokens: Vec::with_capacity(tokens.min(1 << 17)),
     };
 
     for n in 0..name_count {
         decoder.decode_name(&mut b, n)?;
+    }
+
+    if decoder.dst.len() != expected_size {
+        return Err(invalid_size());
     }
 
     Ok(decoder.dst)
@@ -70,6 +83,8 @@ struct Name {
 }
 
 struct NameDecoder {
+    /// The size of all names.
+    expected_size: usize,
     dst: Vec<u8>,
     names: Vec<Name>,
     tokens: Vec<Token>,
@@ -105,7 +120,9 @@ impl NameDecoder {
                 let i = prev_tokens.start + t - 1;
                 let prev_token = (i < prev_tokens.end).then(|| self.tokens[i]);
 
-                let Some(token) = streams.read_token(prev_token, &mut self.dst)? else {
+                let token = streams.read_token(prev_token, &mut self.dst, self.expected_size)?;
+
+                let Some(token) = token else {
                     break;
                 };
 
@@ -126,6 +143,13 @@ impl NameDecoder {
         });
 
         self.dst.push(NUL);
+
+        // Every token but a `Nop` writes at least a byte, save for the odd empty string.
+        if self.dst.len() > self.expected_size
+            || self.tokens.len() > 4 * self.expected_size + b.len()
+        {
+            return Err(invalid_data("tok3 names are larger than their block"));
+        }
 
         Ok(())
     }
@@ -247,6 +271,7 @@ impl TokenReader {
         &mut self,
         prev_token: Option<Token>,
         dst: &mut Vec<u8>,
+        expected_size: usize,
     ) -> io::Result<Option<Token>> {
         let token = match self.read_type()? {
             Type::Char => Token::Char(self.stream(Type::Char).read_u8()?),
@@ -289,7 +314,14 @@ impl TokenReader {
 
         match token {
             Token::Char(c) => dst.push(c),
-            Token::String(start, end) => dst.extend_from_within(start..end),
+            Token::String(start, end) => {
+                // The other tokens are bounded by the streams.
+                if dst.len() + (end - start) > expected_size {
+                    return Err(invalid_data("tok3 string is larger than its block"));
+                }
+
+                dst.extend_from_within(start..end);
+            }
             Token::Digits(d) => write_digits(dst, d, 0),
             Token::PaddedDigits(d, width) => write_digits(dst, d, usize::from(width)),
             Token::Nop => {}
@@ -327,8 +359,13 @@ fn decode_token_byte_streams(
     src: &mut &[u8],
     compression_method: CompressionMethod,
     n_names: usize,
+    expected_size: usize,
 ) -> io::Result<Vec<TokenReader>> {
     let mut b: Vec<TokenReader> = Vec::new();
+
+    // The bytes that streams may still take. A token takes at most five and the type of the
+    // next, for at least one byte of output, and a name, five and a type.
+    let mut remaining = expected_size.saturating_mul(16);
 
     while !src.is_empty() {
         let ttype = read_u8(src)?;
@@ -358,13 +395,17 @@ fn decode_token_byte_streams(
 
             let dup_type = read_u8(src).and_then(|n| Type::try_from(n).map_err(invalid_data))?;
 
-            let mut stream = b
+            let stream = b
                 .get_mut(dup_pos)
                 .ok_or_else(|| invalid_data("invalid duplicate token stream position"))?
-                .get_mut(dup_type)?
-                .clone();
+                .get_mut(dup_type)?;
+
+            if stream.len > remaining {
+                return Err(invalid_data("tok3 streams are too large"));
+            }
 
             // The duplicate can be read as any type, so an implicit stream is materialized.
+            let mut stream = stream.clone();
             stream.buf.resize(stream.len, stream.fill);
 
             stream
@@ -373,10 +414,12 @@ fn decode_token_byte_streams(
             let buf = split_off(src, compressed_size)?;
 
             Stream::new(match compression_method {
-                CompressionMethod::RansNx16 => rans_nx16::decode(buf, 0)?,
-                CompressionMethod::AdaptiveArithmeticCoder => aac::decode(buf, 0)?,
+                CompressionMethod::RansNx16 => rans_nx16::decode_at_most(buf, remaining)?,
+                CompressionMethod::AdaptiveArithmeticCoder => aac::decode_at_most(buf, remaining)?,
             })
         };
+
+        remaining -= stream.len;
 
         *b.last_mut()
             .ok_or_else(|| invalid_data("token stream before first token position"))?
@@ -400,6 +443,10 @@ where
 
 fn invalid_previous_token(prev_token: Option<Token>) -> io::Error {
     invalid_data(format!("invalid previous token: {prev_token:?}"))
+}
+
+fn invalid_size() -> io::Error {
+    invalid_data("tok3 size mismatch")
 }
 
 fn unexpected_eof() -> io::Error {
@@ -437,7 +484,7 @@ mod tests {
             &include_bytes!("../fixtures/tok3-rans.bin")[..],
             &include_bytes!("../fixtures/tok3-arith.bin")[..],
         ] {
-            assert_eq!(decode(src)?, expected);
+            assert_eq!(decode(src, expected.len())?, expected);
         }
 
         Ok(())
@@ -448,7 +495,7 @@ mod tests {
         let mut expected = b"a:".repeat(80);
         expected.push(0);
         let src = encode(&expected, 5)?;
-        assert_eq!(decode(&src)?, expected);
+        assert_eq!(decode(&src, expected.len())?, expected);
         Ok(())
     }
 
@@ -466,7 +513,7 @@ mod tests {
         ]
         .concat();
 
-        assert_eq!(decode(&src)?, b"\x01\x0a\0\x01\x0a\0\x01\x0a\0");
+        assert_eq!(decode(&src, 9)?, b"\x01\x0a\0\x01\x0a\0\x01\x0a\0");
 
         Ok(())
     }
@@ -475,7 +522,7 @@ mod tests {
     fn test_decode_with_no_names() {
         let src = [build_header(0), build_stream(0x86, &[])].concat();
         assert!(matches!(
-            decode(&src),
+            decode(&src, 1),
             Err(e) if e.kind() == io::ErrorKind::InvalidData
         ));
     }
@@ -498,7 +545,7 @@ mod tests {
         ]
         .concat();
 
-        assert_eq!(decode(&src)?, b"007008\x00007008\x00");
+        assert_eq!(decode(&src, 14)?, b"007008\x00007008\x00");
 
         Ok(())
     }
@@ -508,7 +555,7 @@ mod tests {
         fn t(streams: &[Vec<u8>]) {
             let mut src = build_header(1);
             src.extend(streams.concat());
-            assert!(matches!(decode(&src), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            assert!(matches!(decode(&src, 2), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         }
 
         // token 0: types = [diff] (implicit), distances = [0]
@@ -588,7 +635,7 @@ mod tests {
             0x00, 0x80, 0x00, 0x00,
         ];
 
-        let actual = decode(&src)?;
+        let actual = decode(&src, 89)?;
 
         let expected = b"\
 I17_08765:2:123:61541:01763#9\0\
@@ -633,7 +680,7 @@ I17_08765:2:124:45613:16161#9\0\
             0xf6, 0x57, 0xac, 0x0e,
         ];
 
-        let actual = decode(&src)?;
+        let actual = decode(&src, 89)?;
 
         let expected = b"\
 I17_08765:2:123:61541:01763#9\0\
@@ -644,5 +691,77 @@ I17_08765:2:124:45613:16161#9\0\
         assert_eq!(actual, expected);
 
         Ok(())
+    }
+
+    /// Names, tokens and streams that repeat earlier ones cost next to nothing, so they are
+    /// bounded by the size of the block.
+    #[test]
+    fn test_decode_with_more_than_the_block_holds() {
+        fn t(src: &[Vec<u8>], expected_size: usize, message: &str) {
+            let e = decode(&src.concat(), expected_size).unwrap_err();
+            assert_eq!(e.to_string(), message);
+        }
+
+        // token 0: types = [diff; 2], distances = [0, 1]
+        let token_0 = [
+            build_stream(0x80, &[0x06, 0x06]),
+            build_stream(0x06, &[0, 0, 0, 0, 1, 0, 0, 0]),
+        ]
+        .concat();
+        // token 1: types = [string, match] (implicit), strings = [nd]
+        let token_1 = build_stream(0x81, b"nd\0");
+        let end = build_stream(0x80, &[0x0c, 0x0c]);
+
+        let src = [
+            build_header(2),
+            token_0.clone(),
+            token_1.clone(),
+            end.clone(),
+        ];
+        assert_eq!(decode(&src.concat(), 6).unwrap(), b"nd\0nd\0");
+        t(&src, 4, "tok3 string is larger than its block");
+        t(&src, 5, "tok3 names are larger than their block");
+        t(&src, 7, "tok3 size mismatch");
+
+        // The same with a duplicate of the first name, which is copied whole.
+        let types = build_stream(0x80, &[0x06, 0x05]);
+        let distances = build_stream(0x06, &[0, 0, 0, 0]);
+        let duplicates = build_stream(0x05, &[1, 0, 0, 0]);
+        let src = [
+            build_header(2),
+            types,
+            duplicates,
+            distances,
+            token_1.clone(),
+            end.clone(),
+        ];
+        assert_eq!(decode(&src.concat(), 6).unwrap(), b"nd\0nd\0");
+        t(&src, 5, "tok3 names are larger than their block");
+
+        // 2^20 names, each the one before it or a duplicate of the first.
+        t(
+            &[build_header(1 << 20), token_0.clone()],
+            6,
+            "invalid tok3 name count",
+        );
+
+        // The implicit types of many names, copied.
+        t(
+            &[
+                build_header(1 << 20),
+                token_1,
+                [0xc0, 0x00, 0x00].repeat(32),
+            ],
+            1 << 20,
+            "tok3 streams are too large",
+        );
+
+        // Tokens that write nothing: types = [nop; 2].
+        let nops = build_stream(0x80, &[0x0b, 0x0b]);
+        t(
+            &[build_header(2), token_0, nops.repeat(40), end],
+            6,
+            "tok3 names are larger than their block",
+        );
     }
 }

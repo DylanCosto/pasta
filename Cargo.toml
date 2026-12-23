@@ -21,6 +21,8 @@ memchr = "2.3.3"
 
 [workspace.lints.rust]
 missing_docs = "warn"
+# Set by `cargo fuzz`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"

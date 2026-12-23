@@ -19,7 +19,7 @@ mod tests {
             let src: Vec<_> = data.iter().flatten().copied().collect();
 
             let compressed_data = encode(&lens, &src)?;
-            let uncompressed_data = decode(&compressed_data)?;
+            let uncompressed_data = decode(&compressed_data, src.len())?;
 
             assert_eq!(uncompressed_data, src);
 
