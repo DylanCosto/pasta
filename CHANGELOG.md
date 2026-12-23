@@ -26,6 +26,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   other CRAM readers do.
 - `variant::utils::calc_ac` no longer panics on an incorrect allele in a BCF record with more samples
   than the header.
+- The iterators over the CIGAR operations and data of lazy SAM and BAM records end after an error.
+  They could repeat it forever, so debug-printing a SAM record with a malformed CIGAR ran out of
+  memory.
 
 ## [0.11.0] - 2026-12-22
 

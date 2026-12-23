@@ -39,7 +39,7 @@ impl<'r> Data<'r> {
         None
     }
 
-    /// Returns an iterator over all tag-value pairs.
+    /// Returns an iterator over all tag-value pairs. It ends after an error.
     pub fn iter(&self) -> impl Iterator<Item = io::Result<(Tag, Value<'r>)>> + 'r {
         let mut src = self.0;
 
@@ -47,7 +47,7 @@ impl<'r> Data<'r> {
             if src.is_empty() {
                 None
             } else {
-                Some(parse_field(&mut src))
+                Some(parse_field(&mut src).inspect_err(|_| src = &[]))
             }
         })
     }
@@ -104,6 +104,15 @@ mod tests {
         let actual = format!("{data:?}");
         assert!(actual.contains("NH"), "{actual}");
         assert!(actual.contains("error"), "{actual}");
+    }
+
+    #[test]
+    fn test_iter_ends_after_an_error() {
+        for src in [&b"NH:i:1\tXX:i"[..], b"XX:?:1\tNH:i:1", b"X", b"XX:i:z"] {
+            let data = Data::new(src);
+            assert!(data.iter().take(10).count() < 10);
+            assert!(data.iter().take(10).any(|result| result.is_err()));
+        }
     }
 
     #[test]
