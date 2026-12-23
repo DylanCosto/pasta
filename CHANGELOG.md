@@ -13,6 +13,7 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   after another, which keeps the tables of long reads in the CPU cache.
 - Reading BAM with one BGZF worker is 4-9% faster on long reads, as one or two workers read up to
   16 blocks ahead. A thread that finds the job queue full runs a queued job rather than wait.
+- `ntools reset` reverse-complements two bases at a time and is up to 3.5 times as fast.
 
 ## [0.11.0] - 2026-12-22
 
