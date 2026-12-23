@@ -24,7 +24,7 @@ use crossbeam_channel::{Receiver, Select, Sender, TryRecvError};
 
 use super::{
     Batch, Context,
-    compression::Compressor,
+    compression::{Attempt, Compressor},
     container::{Choosing, EncodedContainer, encode_container, finish_container},
 };
 use crate::sam;
@@ -51,9 +51,9 @@ enum InFlight {
 /// A container whose compression is being chosen, with the trials it waits for.
 struct Trying {
     choosing: Choosing,
-    jobs: Vec<Receiver<Outcome<Option<Vec<u8>>>>>,
+    jobs: Vec<Receiver<Outcome<Attempt>>>,
     /// The results of the first jobs.
-    results: Vec<Option<Vec<u8>>>,
+    results: Vec<Attempt>,
 }
 
 impl Trying {
@@ -74,7 +74,7 @@ impl Trying {
     }
 
     /// The job whose result is waited for next, if any.
-    fn next_job(&self) -> Option<&Receiver<Outcome<Option<Vec<u8>>>>> {
+    fn next_job(&self) -> Option<&Receiver<Outcome<Attempt>>> {
         self.jobs.get(self.results.len())
     }
 }

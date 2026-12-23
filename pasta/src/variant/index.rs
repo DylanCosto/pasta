@@ -5,7 +5,7 @@
 //! Indexes built here have the same bins, chunks, linear indexes, and per-contig counts as
 //! HTSlib's, and list each target's bins in the order of HTSlib's hash table, and are saved in
 //! HTSlib's BGZF blocks, so an index of the same data file has the same data as HTSlib's, block
-//! for block. Its compressed bytes are zflate's, at pasta's default level, not libdeflate's.
+//! for block. Its compressed bytes are zflate's, at level 6, not libdeflate's.
 
 mod khash;
 pub mod tabix;
@@ -729,7 +729,7 @@ impl Index {
     // ---- reading and writing ----
 
     /// Writes the index as `fmt` to a BGZF-compressed file (HTSlib's `hts_idx_save_as`), in
-    /// HTSlib's blocks at pasta's default level: the same data as HTSlib's file, block for
+    /// HTSlib's blocks at level 6: the same data as HTSlib's file, block for
     /// block, in zflate's compressed bytes.
     ///
     /// # Errors

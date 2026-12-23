@@ -243,52 +243,66 @@ The pool starts only when another block is needed.
 
 ## Performance
 
-Against noodles 0.119.0 (noodles-bam 0.98, -cram 0.102, -vcf 0.96, -bcf 0.94, -bgzf 0.52) on a
-24-vCPU Intel Xeon Gold 5418Y VM, both built with fat LTO and one codegen unit into one benchmark
-program. Its alignment code is the same source for both libraries; its variant code uses each
-library's own API. Wall time, medians of three runs (one for runs over 30 s), pinned to one core;
-the two `-@ 8` rows give CPU time, as their wall time varied with other load on the machine.
-noodles was timed on 2026-11-08 and pasta 0.9.1 on 2026-11-20, with two noodles rows re-timed then
-as a check (within 1%). `+ libdeflate` is noodles with noodles-bgzf's optional `libdeflate`
-feature; without it, noodles uses zlib-rs. Every workload gives the same records and checksums
-with both libraries.
+Against [noodles](https://github.com/zaeleus/noodles) 0.122.0, on an Intel CPU with AVX2. Both
+libraries are built into one program with fat LTO and one codegen unit. Each workload uses the fastest
+public API we found in each library, and both give the same records, bases, qualities and genotypes.
+Times are wall time on one core unless the row says otherwise: medians of 3 or 5 interleaved runs, or
+one or two runs of noodles on variants. BAM is written at level 1 by both. `+ libdeflate` is noodles
+with noodles-bgzf's optional `libdeflate` feature; without it, noodles uses zlib-rs. Rows with no
+figure for plain noodles were timed only with the feature on.
 
-Inputs: chr20 of GIAB HG003 Illumina NovaSeq PCR-free 35x (`ilmn`, 19.5 M records, 1.1 GB BAM)
-and of HG002 PacBio Revio HiFi (`hifi`, 221,258 records, 1.5 GB BAM); 2 M HG003 Illumina reads on
-chr20 (`2M`, 109 MB BAM), also as CRAM 3.0 and 3.1 written by samtools 1.24; and the first
-200,000 records of 1000 Genomes chr22 with 3,202 samples, as VCF.gz (79 MB) and BCF (59 MB).
+Inputs: 17,077 Nanopore reads (307 MB BAM), 15,634 PacBio HiFi reads (123 MB BAM), 2.3 M Illumina
+reads (155 MB BAM), their CRAM 3.1 files written by samtools 1.24, and 200,000 records of 1000 Genomes
+chr22 with 3,202 samples as VCF.gz and BCF (77 MB and 59 MB).
 
-| Workload | noodles | + libdeflate | pasta | Speedup | vs + libdeflate |
-|---|---:|---:|---:|---:|---:|
-| Read BAM, fields on access (`ilmn`) | 10.31 s | 6.67 s | 6.52 s | 1.58x | 1.02x |
-| Read BAM, fields on access (`hifi`) | 14.77 s | 9.62 s | 8.64 s | 1.71x | 1.11x |
-| Read BAM, `-@ 8` (`ilmn`), CPU | 12.00 s | 8.42 s | 7.50 s | 1.60x | 1.12x |
-| Read BAM, every field decoded (`ilmn`) | 39.22 s | | 35.14 s | 1.12x | |
-| Read BAM, every field decoded (`hifi`) | 34.10 s | | 27.74 s | 1.23x | |
-| BAM to SAM (`2M`) | 2.07 s | | 1.56 s | 1.33x | |
-| BAM to BAM (`2M`) | 11.35 s | 8.33 s | 5.25 s | 2.16x | 1.59x |
-| BAM to BAM, `-@ 8` (`2M`), CPU | 12.53 s | 9.49 s | 5.96 s | 2.10x | 1.59x |
-| Read CRAM 3.1 (`2M`) | 11.16 s | | 3.66 s | 3.05x | |
-| Read CRAM 3.0 (`2M`) | 6.89 s | | 3.71 s | 1.86x | |
-| BAM to CRAM 3.0 (`2M`) | 15.36 s | | 6.47 s | 2.37x | |
-| Read BCF, positions and alleles | 0.82 s | | 0.59 s | 1.39x | |
-| Read BCF, all genotypes | 20.28 s | | 3.69 s | 5.50x | |
-| Read VCF.gz, positions and alleles | 11.69 s | 10.57 s | 3.54 s | 3.30x | 2.99x |
-| Read VCF.gz, all genotypes | 58.63 s | | 6.57 s | 8.92x | |
-| VCF.gz to BCF | 124.10 s | | 9.06 s | 13.70x | |
-| BCF to VCF | 81.35 s | | 5.58 s | 14.58x | |
+| Workload | Data | noodles | + libdeflate | pasta | Speedup | vs + libdeflate |
+|---|---|---:|---:|---:|---:|---:|
+| Count reads by FLAG and MAPQ | Nanopore | 1.69 s | 0.93 s | 0.91 s | **1.85x** | 1.03x |
+| Count reads by FLAG and MAPQ | HiFi | 0.77 s | 0.42 s | 0.40 s | **1.94x** | 1.06x |
+| Count reads by FLAG and MAPQ | Illumina | 0.86 s | 0.52 s | 0.44 s | **1.96x** | **1.20x** |
+| Count reads by FLAG and MAPQ, 8 threads | Nanopore | 0.22 s | 0.14 s | 0.12 s | **1.90x** | **1.22x** |
+| Count reads by FLAG and MAPQ, 8 threads | HiFi | 0.11 s | 0.067 s | 0.056 s | **2.02x** | **1.20x** |
+| Count reads by FLAG and MAPQ, 8 threads | Illumina | 0.13 s | 0.083 s | 0.065 s | **1.94x** | **1.28x** |
+| Read BAM, every field decoded | Nanopore | 1.71 s | 1.07 s | 0.89 s | **1.91x** | **1.20x** |
+| Read BAM, every field decoded | HiFi | 0.80 s | 0.47 s | 0.42 s | **1.92x** | **1.13x** |
+| Read BAM, every field decoded | Illumina | 1.19 s | 0.85 s | 0.68 s | **1.76x** | **1.26x** |
+| BAM to SAM | Nanopore | 2.09 s | 1.48 s | 1.00 s | **2.09x** | **1.47x** |
+| BAM to SAM | HiFi | 0.85 s | 0.52 s | 0.47 s | **1.82x** | **1.12x** |
+| BAM to SAM | Illumina | 1.31 s | 0.97 s | 0.98 s | **1.34x** | 0.99x |
+| BAM to BAM | Nanopore | 4.39 s | 4.40 s | 2.10 s | **2.09x** | **2.09x** |
+| BAM to BAM | HiFi | 1.94 s | 2.02 s | 1.03 s | **1.88x** | **1.97x** |
+| BAM to BAM | Illumina | 2.73 s | 3.11 s | 1.81 s | **1.50x** | **1.71x** |
+| BAM to BAM, 8 threads | Nanopore | 0.57 s | 0.57 s | 0.28 s | **2.00x** | **2.02x** |
+| BAM to BAM, 8 threads | HiFi | 0.26 s | 0.29 s | 0.14 s | **1.85x** | **2.04x** |
+| BAM to BAM, 8 threads | Illumina | 0.52 s | 0.53 s | 0.45 s | **1.14x** | **1.16x** |
+| CRAM 3.1 to BAM | Nanopore | 6.36 s | 6.70 s | 2.62 s | **2.43x** | **2.56x** |
+| CRAM 3.1 to BAM | HiFi | 1.66 s | 2.07 s | 0.91 s | **1.82x** | **2.28x** |
+| CRAM 3.1 to BAM | Illumina | 3.81 s | 4.49 s | 2.52 s | **1.51x** | **1.78x** |
+| Read CRAM 3.1, base by base | Nanopore |  | 3.81 s | 1.89 s |  | **2.01x** |
+| Read CRAM 3.1, base by base | HiFi |  | 0.80 s | 0.71 s |  | **1.12x** |
+| Read CRAM 3.1, base by base | Illumina |  | 2.54 s | 2.12 s |  | **1.20x** |
+| BAM to CRAM | Nanopore |  | 8.68 s | 5.92 s |  | **1.47x** |
+| BAM to CRAM | HiFi |  | 2.09 s | 2.00 s |  | 1.04x |
+| BAM to CRAM | HiFi, 2.2 GB BAM |  | 31.8 s | 26.6 s |  | **1.19x** |
+| BAM to CRAM | Illumina |  | 6.59 s | 5.44 s |  | **1.21x** |
+| BCF to VCF | Variants |  | 77.5 s | 0.69 s |  | **112x** |
+| Read every genotype, BCF | Variants |  | 36.6 s | 0.67 s |  | **55x** |
+| Read every genotype, VCF.gz | Variants |  | 36.5 s | 1.47 s |  | **25x** |
+| VCF.gz to BCF | Variants | 75.3 s | 73.1 s | 3.89 s | **19.4x** | **18.8x** |
 
-- Output sizes: BAM 109.0 MB (noodles, level 6), 110.5 MB (+ libdeflate, level 6), and 114.4 MB
-  (pasta, level 5); CRAM 3.0 53.4 MB (noodles) and 38.7 MB (pasta; samtools' is 38.6 MB); BCF
-  57.2 MB (noodles) and 59.9 MB (pasta).
-- noodles writes only CRAM 3.0. pasta's default, CRAM 3.1, takes 6.82 s and gives 33.8 MB
-  (samtools': 33.7 MB).
-- Memory: under 20 MB in both libraries for every BAM, VCF, and BCF workload. Reading CRAM takes
-  27 MB in pasta against 131 MB (3.0) and 159 MB (3.1) in noodles; writing CRAM 3.0, 98 MB
-  against 127 MB.
-- pasta's VCF reader parses every field of each line, genotypes included, as HTSlib does; noodles'
-  splits the line and decodes fields when they are read. The "positions and alleles" rows
-  therefore do more work in pasta.
+- pasta counts with `for_each_core`, or `ParallelReader::fold_flags` with threads, and turns CRAM into
+  BAM with `Record::encode_bam_record`. Passing CRAM records to `bam::io::Writer` instead takes
+  1.4–2.4 times as long as `encode_bam_record`, counting decoding but not compression.
+- BAM sizes at level 1: Nanopore 317 MB (pasta), 444 MB (noodles) and 345 MB (+ libdeflate); HiFi
+  120, 189 and 133 MB; Illumina 187, 232 and 172 MB.
+- CRAM sizes: Nanopore 203 MB (pasta, CRAM 3.1) and 216 MB (noodles, CRAM 3.0); HiFi 42 and 44 MB;
+  Illumina 59 and 74 MB; the 2.2 GB HiFi BAM 688 and 739 MB.
+- Memory: turning CRAM into BAM takes 18–26 MB in pasta and 31–102 MB in noodles.
+
+### Where noodles is as fast
+
+Nowhere by more than noise on these files. With libdeflate, BAM to SAM of Illumina reads is level
+(0.99x), and BAM to CRAM of the small HiFi file nearly so (1.04x).
 
 ## Changes from noodles
 

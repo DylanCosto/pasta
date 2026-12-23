@@ -45,8 +45,8 @@ pub(super) fn build_context(src: &[u8], state_count: usize) -> io::Result<Contex
     // The last symbol counts once more, as in htscodecs' `hist1_4`.
     let mut totals = [0; ALPHABET_SIZE];
 
-    for (total, fs) in totals.iter_mut().zip(&frequencies) {
-        *total = fs.iter().sum();
+    for i in contexts(&alphabet) {
+        totals[i] = frequencies[i].iter().sum();
     }
 
     if let Some(&last) = src.last() {
@@ -114,6 +114,13 @@ pub(super) fn write_context(dst: &mut Vec<u8>, ctx: &Context) -> io::Result<()> 
     )?;
     dst.extend(&ctx.table);
     Ok(())
+}
+
+impl Context {
+    /// The size that [`write_context`] writes.
+    pub(super) fn len(&self) -> usize {
+        1 + self.table.len()
+    }
 }
 
 /// Chooses 10-bit or 12-bit frequency totals from an estimate of the encoded size with each, and

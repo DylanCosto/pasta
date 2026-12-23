@@ -39,7 +39,7 @@ fn saved_indexes_have_htslib_blocks() {
 }
 
 /// The same index data as bcftools writes, in the same blocks; the compressed bytes are
-/// zflate's, at pasta's default level, not libdeflate's.
+/// zflate's, at level 6, not libdeflate's.
 #[test]
 fn saved_indexes_have_htslib_data() {
     // 50 records over 400 Mb, enough data for the compression level to show.

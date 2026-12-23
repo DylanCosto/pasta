@@ -30,7 +30,7 @@ where
     match sequence {
         SequenceRef::FourBitPacked(sequence) => write_four_bit_packed_sequence(writer, &sequence)?,
         SequenceRef::Raw(sequence) => write_raw_sequence(writer, sequence)?,
-        SequenceRef::Sequence(sequence) => write_generic_sequence(writer, sequence)?,
+        SequenceRef::Sequence(sequence) => write_generic_sequence(writer, &*sequence)?,
     }
 
     Ok(())
@@ -68,20 +68,16 @@ where
     }
 }
 
-fn write_generic_sequence<W, S>(writer: &mut W, sequence: S) -> io::Result<()>
+/// Writes a sequence that lends no slice of its bases, which many can append faster than they can
+/// iterate over them.
+fn write_generic_sequence<W, S>(writer: &mut W, sequence: &S) -> io::Result<()>
 where
     W: Write,
-    S: Sequence,
+    S: Sequence + ?Sized,
 {
-    for base in sequence.iter() {
-        if !is_valid_base(base) {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-
-        writer.write_all(&[base])?;
-    }
-
-    Ok(())
+    let mut bases = Vec::with_capacity(sequence.len());
+    sequence.append_to(&mut bases);
+    write_raw_sequence(writer, &bases)
 }
 
 // § 1.4 "The alignment section: mandatory fields" (2024-11-06): `[A-Za-z=.]+`.

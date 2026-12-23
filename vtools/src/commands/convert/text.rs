@@ -14,7 +14,13 @@ use std::{
 };
 
 use pasta::{
-    bgzf,
+    bgzf::{
+        self,
+        io::{
+            multithreaded_writer,
+            writer::{self, CompressionLevel},
+        },
+    },
     core::{Position, Region},
     fasta::{self, fai},
 };
@@ -143,9 +149,19 @@ impl TextWriter {
         };
         let inner = match (compression, NonZero::new(threads)) {
             (TextCompression::Gzip, Some(workers)) => {
-                match bgzf::io::MultithreadedWriter::try_with_worker_count(workers, gate) {
+                // Genotypes as text, which level 1 compresses badly.
+                let level = CompressionLevel::VARIANTS;
+                match multithreaded_writer::Builder::default()
+                    .set_compression_level(level)
+                    .set_worker_count(workers)
+                    .try_build_from_writer(gate)
+                {
                     Ok(w) => Sink::Bgzf(Box::new(w)),
-                    Err(e) => Sink::BgzfSingle(Box::new(bgzf::io::Writer::new(e.into_inner()))),
+                    Err(e) => Sink::BgzfSingle(Box::new(
+                        writer::Builder::default()
+                            .set_compression_level(level)
+                            .build_from_writer(e.into_inner()),
+                    )),
                 }
             }
             // BGZF's block size: what bcftools has written before a fatal error.
@@ -276,5 +292,44 @@ impl Reference {
         }
         self.cached = Some((name.to_vec(), pos, bases));
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threaded_text_is_written_at_the_level_of_variants() -> anyhow::Result<()> {
+        let mut data = Vec::new();
+        for i in 0..20_000_u32 {
+            let bits = i.wrapping_mul(2_654_435_761);
+            writeln!(
+                data,
+                "chr1 {i} {} {} {}",
+                bits >> 31,
+                bits >> 30 & 1,
+                bits >> 29 & 1
+            )?;
+        }
+        let name = format!("vtools_text_level_{}.gz", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let name = path.to_str().expect("a UTF-8 path");
+        let mut w = TextWriter::create_threaded(name, TextCompression::Gzip, 2)?;
+        w.write(&data)?;
+        w.close()?;
+
+        let at = |level| -> io::Result<Vec<u8>> {
+            let mut w = writer::Builder::default()
+                .set_compression_level(level)
+                .build_from_writer(Vec::new());
+            w.write_all(&data)?;
+            w.finish()
+        };
+        let written = std::fs::read(&path)?;
+        std::fs::remove_file(&path)?;
+        assert!(written == at(CompressionLevel::VARIANTS)?);
+        assert!(written != at(CompressionLevel::default())?);
+        Ok(())
     }
 }

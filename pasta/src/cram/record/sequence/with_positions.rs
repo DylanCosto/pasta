@@ -4,17 +4,14 @@ use crate::core::Position;
 
 use crate::cram::record::Feature;
 
-pub(in crate::cram::record::sequence) struct WithPositions<'r, 'c: 'r> {
+pub(super) struct WithPositions<'r, 'c: 'r> {
     features: slice::Iter<'r, Feature<'c>>,
     reference_position: Position,
     read_position: Position,
 }
 
 impl<'r, 'c: 'r> WithPositions<'r, 'c> {
-    pub(in crate::cram::record::sequence) fn new(
-        features: &'r [Feature<'c>],
-        alignment_start: Position,
-    ) -> Self {
+    pub(super) fn new(features: &'r [Feature<'c>], alignment_start: Position) -> Self {
         Self {
             features: features.iter(),
             reference_position: alignment_start,
@@ -22,7 +19,7 @@ impl<'r, 'c: 'r> WithPositions<'r, 'c> {
         }
     }
 
-    pub(in crate::cram::record::sequence) fn positions(&self) -> (Position, Position) {
+    pub(super) fn positions(&self) -> (Position, Position) {
         (self.reference_position, self.read_position)
     }
 }
