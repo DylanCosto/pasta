@@ -28,7 +28,7 @@ lzma-rust2 = { version = "0.22.0", default-features = false, features = ["encode
 memchr.workspace = true
 rustc-hash = "2.1.3"
 # DEFLATE, gzip and CRC32: BGZF blocks, CRAM's gzip blocks.
-zflate = "1.1.0"
+zflate = "1.2.0"
 # Only to enable the AVX-512 code of flate2's backend, which decodes plain (not BGZF) gzip.
 zlib-rs = { version = "0.6.3", features = ["avx512"] }
 

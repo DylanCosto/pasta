@@ -1132,18 +1132,18 @@ single-threaded unless the row says `--threads`. Rows marked † were timed with
 called from Nanopore reads, in Clair3's format (5.8 M records, VCF.gz), `kg` is 1000 Genomes chr22
 with 500 samples (1.1 M records), `giab` the one-sample GIAB HG002 calls (4.0 M records), and the
 cohort rows use the first 200,000 records of chr22 of the 3,202-sample 1000 Genomes 30x panel. vtools
-writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than bcftools at its default
+writes VCF.gz and BCF at level 6 unless a level is given, 1–5% larger than bcftools at its default
 ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)).
 
 | Operation | bcftools (s) | vtools (s) | Speedup |
 |---|---:|---:|---:|
-| view VCF.gz to VCF, ONT † | 3.50 | 2.82 | 1.24x |
-| view VCF.gz to VCF, ONT, --threads 4 † | 3.21 | 0.678 | 4.74x |
-| view VCF.gz to BCF, ONT, --threads 4 † | 2.35 | 0.771 | 3.05x |
+| view VCF.gz to VCF, ONT † | 3.65 | 2.01 | 1.82x |
+| view VCF.gz to VCF, ONT, --threads 4 † | 3.34 | 0.489 | 6.82x |
+| view VCF.gz to BCF, ONT, --threads 4 † | 2.61 | 0.770 | 3.39x |
 | query -f '%CHROM %POS %REF %ALT %QUAL[ %GT %DP %AF]', ONT † | 3.54 | 2.78 | 1.27x |
 | the same, --threads 4 (bcftools query has no threads) † | 3.52 | 0.676 | 5.20x |
-| filter -s LowQ -e 'QUAL<20 \|\| FMT/DP<10' -Oz, ONT † | 6.86 | 5.87 | 1.17x |
-| the same, --threads 4 † | 3.90 | 1.02 | 3.84x |
+| filter -s LowQ -e 'QUAL<20 \|\| FMT/DP<10' -Oz, ONT † | 7.20 | 6.27 | 1.15x |
+| the same, --threads 4 † | 4.11 | 0.975 | 4.22x |
 | norm -f -Oz, ONT † | 8.84 | 7.28 | 1.21x |
 | norm -f -Oz, ONT, --threads 4 † | 5.93 | 3.65 | 1.63x |
 | norm -f, 30,000 structural variants of one sample † | 0.481 | 0.390 | 1.23x |
@@ -1155,12 +1155,12 @@ writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than bcftool
 | mpileup -f -a AD,DP, ONT reads, 600 kb, --threads 4 | 2.27 | 0.596 | 3.82x |
 | mpileup -f -a AD,DP, HiFi reads, 600 kb, --threads 4 | 1.61 | 0.490 | 3.28x |
 | mpileup -f -a AD,DP, short reads, 600 kb, --threads 4 | 2.05 | 0.634 | 3.23x |
-| view VCF.gz to VCF, kg | 10.77 | 1.40 | 7.71x |
-| view VCF.gz to VCF, kg, --threads 4 | 10.22 | 0.313 | 32.7x |
-| view VCF.gz to BCF, kg, --threads 4 | 5.40 | 0.647 | 8.35x |
-| view -f PASS -i 'FMT/DP>40', giab | 5.23 | 4.25 | 1.23x |
+| view VCF.gz to VCF, kg † | 11.15 | 0.715 | 15.6x |
+| view VCF.gz to VCF, kg, --threads 4 † | 10.69 | 0.186 | 57.4x |
+| view VCF.gz to BCF, kg, --threads 4 † | 5.53 | 0.657 | 8.42x |
+| view -f PASS -i 'FMT/DP>40', giab † | 5.44 | 2.57 | 2.12x |
 | query -f '%CHROM %POS[ %GT]', kg | 8.60 | 3.95 | 2.18x |
-| filter -s LowAF -e 'AF<0.01', kg | 3.48 | 2.47 | 1.41x |
+| filter -s LowAF -e 'AF<0.01', kg † | 3.58 | 2.47 | 1.45x |
 | index -t, kg vcf.gz | 2.22 | 0.465 | 4.77x |
 | concat 4 chunks -Ob, kg | 3.28 | 0.341 | 9.61x |
 | sort -Ob, giab | 13.97 | 11.96 | 1.17x |
@@ -1168,7 +1168,7 @@ writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than bcftool
 | stats -s -, kg | 3.74 | 1.55 | 2.41x |
 | stats -s -, kg vcf.gz, --threads 4 | 8.58 | 0.579 | 14.82x |
 | call -m, one-sample mpileup | 1.07 | 0.919 | 1.17x |
-| view VCF.gz to BCF, cohort, --threads 4 | 6.42 | 0.785 | 8.19x |
+| view VCF.gz to BCF, cohort, --threads 4 † | 6.62 | 0.820 | 8.07x |
 | merge sample halves -Ob, cohort, --threads 4 † | 6.97 | 2.38 | 2.93x |
 
 Concatenating two overlapping chunks of the full cohort chr22 with `concat --ligate -Ob` took 66.8 s
