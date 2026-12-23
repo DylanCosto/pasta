@@ -1,4 +1,4 @@
-//! `merge`, `isec` and `concat -a` read parts of the genome at the same time with `--threads`.
+//! `merge`, `isec`, `concat -a` and `annotate -a` read parts of the genome at the same time with `--threads`.
 //! The output, the messages and the exit status must be those of the run without threads.
 
 use std::{
@@ -126,7 +126,7 @@ fn write_inputs(dir: &Path, name: &str, ext: &str, extra: &str) -> [String; 3] {
 }
 
 /// Runs a command without and with threads and compares what the runs print.
-fn compare(dir: &Path, files: &[String; 3], options: &[&str]) -> Output {
+fn compare(dir: &Path, files: &[String], options: &[&str]) -> Output {
     let mut args = vec![options[0], "--no-version"];
     args.extend(&options[1..]);
     args.extend(files.iter().map(String::as_str));
@@ -209,6 +209,43 @@ fn threads_do_not_change_the_records() {
     let read = |name: String| fs::read(dir.0.join(name)).expect("read the output");
     assert!(read(outputs[0].into()) == read(outputs[1].into()));
     assert!(read(format!("{}.tbi", outputs[0])) == read(format!("{}.tbi", outputs[1])));
+}
+
+#[test]
+fn threads_do_not_change_annotations() {
+    let dir = TestDir::new("annotate-threads");
+    for ext in ["vcf.gz", "bcf"] {
+        let [a, b, _] = write_inputs(&dir.0, "a", ext, "");
+        fs::write(
+            dir.0.join("header.txt"),
+            "##INFO=<ID=MARK,Number=0,Type=Flag,Description=\"Mark\">\n",
+        )
+        .expect("write the header lines");
+        for options in [
+            &["-c", "INFO/OTHER:=INFO/PAD,ID,QUAL"][..],
+            &["-c", "INFO/DP,INFO/AF", "--pair-logic", "all", "-Ob"],
+            &["-c", "FILTER", "-x", "FORMAT/PL,INFO/PAD", "-m", "+SEEN"],
+            &[
+                "-h",
+                "header.txt",
+                "-I",
+                "%CHROM:%POS",
+                "-m",
+                "MARK",
+                "-i",
+                "QUAL>40",
+            ],
+            &["-c", "QUAL", "-k", "-e", "FMT/AD[0:0]>30", "-Oz"],
+        ] {
+            let mut options = [&["annotate", "-a", &b], options].concat();
+            if options.contains(&"-m") && options.contains(&"-h") {
+                options.extend(["-c", "INFO/DP"]);
+            }
+            let out = compare(&dir.0, std::slice::from_ref(&a), &options);
+            assert!(out.status.success(), "{options:?}: {out:?}");
+            assert!(out.stdout.len() > 10_000, "{options:?}");
+        }
+    }
 }
 
 #[test]

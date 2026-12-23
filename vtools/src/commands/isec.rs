@@ -1106,8 +1106,13 @@ impl Isec {
             .as_ref()
             .or_else(|| files.outs.iter().flatten().map(|o| &o.writer).next());
         let encoding = writer.map_or(Encoding::Vcf, Encoding::of);
+        // The workers would read a file in an expression again, which a pipe does not allow.
+        let reads_file = setup
+            .filters
+            .iter()
+            .any(|(expr, _)| expr.as_ref().is_some_and(|e| e.contains('@')));
         let progress = match parts::plan(&shared.sr, threads) {
-            Some(parts) => {
+            Some(parts) if !reads_file => {
                 let headers: Vec<Header> = (0..shared.sr.reader_count())
                     .map(|i| shared.sr.header(i).clone())
                     .collect();
@@ -1125,7 +1130,7 @@ impl Isec {
                     files.write_part(&headers, plan, part)
                 })?
             }
-            None => Progress::Nothing,
+            _ => Progress::Nothing,
         };
         if progress != Progress::Everything {
             shared.main_loop(plan, files)?;

@@ -15,8 +15,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `vtools norm` reads less of the reference around records that are far
   apart, and aligns long alleles (structural variants) without moving them
   once for every 100 bases.
-- `vtools merge`, `isec` and `concat -a` read parts of the genome at the
-  same time with `--threads`. The output is that of a run without threads.
+- `vtools merge`, `isec`, `concat -a`, and `annotate -a` with a VCF read
+  parts of the genome at the same time with `--threads`. The output is that of a run without threads.
 
 ### Fixed
 

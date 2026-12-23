@@ -22,6 +22,7 @@ use pasta::variant::{
         FLOAT_MISSING, FLOAT_VECTOR_END, INT8_MISSING, INT8_VECTOR_END, INT16_MISSING,
         INT16_VECTOR_END, INT32_MISSING, INT32_VECTOR_END, le_i16, le_i32, le_u32,
     },
+    log,
     number::{push_double, push_int},
     vcf::{format_array, format_genotype, format_record},
 };
@@ -1674,10 +1675,10 @@ fn push_gt_alleles(header: &Header, rec: &Record, x: &[u8], out: &mut Vec<u8>) {
         if v >> 1 != 0 {
             let ial = (v >> 1) - 1;
             if ial < 0 || ial as usize >= n_allele {
-                eprintln!(
+                log::line(format_args!(
                     "Warning: allele index {ial} >= n_allele {n_allele} at {}",
                     location(header, rec)
-                );
+                ));
                 out.push(b'.');
                 l += 1;
                 continue;
@@ -1710,11 +1711,11 @@ fn process_tgt(
     };
     let field = &rec.format_fields()[i];
     if field.type_code() != BT_INT8 {
-        eprintln!(
+        log::line(format_args!(
             "Warning: skipping GT field with unexpected type {} at {}",
             field.type_code(),
             location(header, rec)
-        );
+        ));
         out.push(b'.');
         return Ok(());
     }
@@ -1751,11 +1752,11 @@ fn process_iupac_gt(
     };
     let field = &rec.format_fields()[i];
     if field.type_code() != BT_INT8 {
-        eprintln!(
+        log::line(format_args!(
             "Warning: skipping GT field with unexpected type {} at {}",
             field.type_code(),
             location(header, rec)
-        );
+        ));
         out.push(b'.');
         return Ok(());
     }
