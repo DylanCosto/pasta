@@ -665,6 +665,7 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
     });
 
     let result = filter_on_workers(
+        fname,
         &mut reader,
         &mut writer,
         &settings,
@@ -674,9 +675,7 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
     )
     .and_then(|streamed| match streamed {
         Streamed::Done => Ok(()),
-        Streamed::NoThreads => {
-            filter_records(&mut reader, &mut writer, &mut settings, gaps, &out_name)
-        }
+        Streamed::Rest => filter_records(&mut reader, &mut writer, &mut settings, gaps, &out_name),
     });
     finish(&mut reader, writer, result, &out_name)?;
     Ok(ExitCode::SUCCESS)
@@ -842,9 +841,11 @@ fn write_error(e: WriteError, out_name: &str) -> anyhow::Error {
 }
 
 /// Filters the records on worker threads when each can be handled on its own: a sequential
-/// input, an expression without state kept between records, and no mask, gap filters or
-/// changes to the genotypes. Otherwise nothing is read, and the caller filters the records.
+/// input or whole sequences of an indexed one, an expression without state kept between
+/// records, and no mask, gap filters or changes to the genotypes. The caller filters the
+/// records that are left.
 fn filter_on_workers(
+    fname: &str,
     reader: &mut SyncedReader,
     writer: &mut Writer,
     settings: &Settings,
@@ -853,18 +854,15 @@ fn filter_on_workers(
     out_name: &str,
 ) -> Result<Streamed, FilterError> {
     if opts.threads == 0 || has_gaps || settings.mask.is_some() || settings.set_gts.is_some() {
-        return Ok(Streamed::NoThreads);
+        return Ok(Streamed::Rest);
     }
-    let Some(stream_filter) = reader.stream_filter() else {
-        return Ok(Streamed::NoThreads);
-    };
     let mut filter = match opts.filter_expr {
         Some((expr, logic)) => {
             // The expression compiled for the serial loop, so this reports nothing new.
             let (filter, _) = log::capture(|| SiteFilter::init(reader.header(), expr));
             let filter = filter?;
             if !filter.is_record_local() {
-                return Ok(Streamed::NoThreads);
+                return Ok(Streamed::Rest);
             }
             Some((filter, logic))
         }
@@ -874,7 +872,10 @@ fn filter_on_workers(
         reader,
         writer,
         opts.threads,
-        stream_filter,
+        &pipeline::Reopen {
+            path: fname.to_owned(),
+            apply_filters: None,
+        },
         opts.filter_expr,
         pipeline::Change::Filter(settings.set_filter),
         &mut filter,

@@ -1121,10 +1121,17 @@ impl SyncedReaders {
     /// about `bytes` of compressed data each, which other reader sets with the same inputs can
     /// read at the same time ([`Self::set_windows`]). The parts are in the order in which the
     /// readers visit them, and together give the same records. Returns `None` for streamed
-    /// inputs and with explicit regions or targets.
+    /// inputs, with targets, and with explicit regions other than whole sequences.
     #[must_use]
     pub fn windows(&self, bytes: u64) -> Option<Vec<Vec<Window>>> {
-        if self.streaming || self.explicit_regs || self.targets.is_some() {
+        if self.streaming || self.targets.is_some() {
+            return None;
+        }
+        // A record can start before a region, or lie in two of them.
+        if self.explicit_regs
+            && (self.regions_overlap == Overlap::Variant
+                || !self.regions.as_ref()?.are_whole_sequences())
+        {
             return None;
         }
         let mut parts = Vec::new();
@@ -1643,7 +1650,7 @@ impl std::fmt::Debug for SyncedReader {
 ///
 /// A reader resolves FILTER IDs in the original header once. Keeping that set
 /// fixed also preserves the behavior for labels first defined later in the file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct StreamFilter {
     ids: Option<Vec<i32>>,
 }
@@ -1777,6 +1784,12 @@ impl SyncedReader {
     /// [`Record::set_max_unpack`]); empty, the default, parses everything.
     pub fn set_max_unpack(&mut self, which: Unpack) {
         self.inner.set_max_unpack(which);
+    }
+
+    /// Returns the underlying reader set.
+    #[must_use]
+    pub fn readers(&self) -> &SyncedReaders {
+        &self.inner
     }
 
     /// Returns the underlying reader set.

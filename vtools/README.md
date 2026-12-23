@@ -92,7 +92,8 @@ or encodes output on the workers, while keeping the output (and stderr) identica
 run: a line that needs a header change (an undefined contig or tag) is handed back to the main
 thread, which updates the header as HTSlib does. `merge`, `isec`, `concat -a`, and `annotate -a`
 with a VCF go further: each worker opens the indexed inputs and does one part of the genome after
-another (not with regions, targets, or `merge -g`). A failed write (a full disk) stops the
+another (not with targets, or regions other than whole sequences such as `-r chr20`; `merge` not
+with `-r` or `-g`). `view`, `query` and `filter` do so with whole sequences. A failed write (a full disk) stops the
 compression threads at once and is reported as bcftools reports it: with the command's error for
 a record it cannot write (`[main_vcfview] Error: cannot write to FILE`, exit status 255), also
 when the threads notice it only while the output is closed. Only a failure on the last block or
@@ -112,9 +113,9 @@ from where the first reading left it, as bcftools does.
 
 `vtools query --threads 4 -f '%CHROM\t%POS[\t%GT]\n' calls.bcf`
 decodes, filters and prints batches of records on worker threads for a single
-sequential input, and writes them in file order. Formats and `-i`/`-e`
-expressions with functions (such as `N_PASS`), sample lists (`-s`, `-S`),
-regions and targets use the general reader on one thread. The worker setting
+sequential input or for whole sequences (`-r chr1,chr2`), and writes them in
+file order. Formats and `-i`/`-e` expressions with functions (such as
+`N_PASS`), other regions, and targets use the general reader on one thread. The worker setting
 applies separately to decompression and record processing.
 
 For very wide VCF inputs, a query that needs only fields through QUAL can

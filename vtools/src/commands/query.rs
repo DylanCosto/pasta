@@ -516,7 +516,7 @@ fn open_inputs(
     if others.is_empty() {
         let reader =
             SyncedReader::open(fname, selection.options()?).map_err(|e| fail(fname, &e))?;
-        return Ok(Inputs::single(reader));
+        return Ok(Inputs::single(fname, reader));
     }
     // Several inputs need an index (HTSlib's `require_index`): open them with regions, the
     // explicit ones or, until all sequence names are known, none.
@@ -545,6 +545,8 @@ struct Query<'a> {
 
 /// A query set up for one set of inputs: what prints the records.
 struct Prepared {
+    /// The samples to print (`-s`), in order.
+    order: Option<Vec<usize>>,
     conv: Convert,
     /// The format when it has only fixed columns, which needs none of `conv`.
     site_format: Option<SiteFormat>,
@@ -621,14 +623,14 @@ impl Query<'_> {
             }
             order = Some(sample_order(reader.header(), list, source)?);
         }
-        let prepared = self.prepare(reader.header(), order.as_deref())?;
+        let prepared = self.prepare(reader.header(), order)?;
         reader.set_max_unpack(prepared.max_unpack);
         Ok(prepared)
     }
 
     /// Sets up the format and the filter for a header.
-    fn prepare(&self, header: &Header, order: Option<&[usize]>) -> anyhow::Result<Prepared> {
-        let mut conv = Convert::new(header, order, self.format_str)?;
+    fn prepare(&self, header: &Header, order: Option<Vec<usize>>) -> anyhow::Result<Prepared> {
+        let mut conv = Convert::new(header, order.as_deref(), self.format_str)?;
         if self.force_newline {
             conv.force_newline(header)?;
         }
@@ -656,6 +658,7 @@ impl Query<'_> {
             Scope::Site
         };
         Ok(Prepared {
+            order,
             site_format: conv.site_format(),
             conv,
             filter,
@@ -713,16 +716,18 @@ impl Query<'_> {
             prepared.conv.header_line(reader.header(), &mut str);
             self.write(out, &str)?;
         }
-        // Records of one input read straight through are parsed and printed on the workers.
+        // The records of one input read straight through, or of whole sequences read through
+        // its index, are parsed and printed on the workers.
         if self.threads > 0
-            && self.samples.is_none()
             && prepared.is_record_local()
-            && let Some(input) = reader.batch_input()
+            && let order = prepared.order.clone()
+            && let Some((input, reopen)) = reader.batch_input()
             && crate::pipeline::stream_query(
                 input,
                 self.threads,
+                &reopen,
                 prepared,
-                &|header| Ok(Box::new(self.prepare(header, None)?)),
+                &|header| Ok(Box::new(self.prepare(header, order.clone())?)),
                 |data| self.write(out, data),
             )? == crate::pipeline::Streamed::Done
         {

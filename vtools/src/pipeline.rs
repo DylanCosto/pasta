@@ -1,6 +1,9 @@
 //! Workers parse VCF or decode BCF, apply record-local filters and encode the selected
 //! records or selected query columns. The main thread writes results in input order.
 //!
+//! The input is read straight through, or, for whole sequences read through an index
+//! (`-r chr1`), by the workers themselves, each doing one part after another.
+//!
 //! Workers parse against a snapshot of the header. A line that needs a header change (an
 //! undefined contig or tag) stops its batch there; the main thread parses the rest of that
 //! batch and the remaining input itself, updating the header and reporting errors. Messages
@@ -10,7 +13,7 @@ use std::{
     collections::{BTreeMap, VecDeque, btree_map::IntoValues},
     num::NonZero,
     panic,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use crossbeam_channel::{Receiver, Sender};
@@ -20,7 +23,7 @@ use pasta::{
         Header, Record, Unpack, bcf,
         io::{Compression, InputFormat, RecordSpan, Writer},
         log::{self, Message},
-        synced::{StreamFilter, SyncedError, SyncedReader},
+        synced::{Regions, StreamFilter, SyncedError, SyncedOptions, SyncedReader, SyncedReaders},
         vcf::{self, ParseError},
     },
 };
@@ -28,6 +31,7 @@ use pasta::{
 use crate::{
     commands::view::{Subset, ViewError},
     filter::{FilterLogic, SiteFilter},
+    parts::{self, Progress},
     workers::{self, ReportPanic},
 };
 
@@ -291,9 +295,153 @@ impl Holdback {
 pub enum Streamed {
     /// Every record was streamed.
     Done,
-    /// No worker thread could be started, and nothing was read: the caller streams the records
-    /// itself.
-    NoThreads,
+    /// The caller goes on with the reader, which gives the records not yet written: all of
+    /// them when no worker thread could be started or the input cannot be shared out.
+    Rest,
+}
+
+/// How a worker opens the input again, to read parts of it through its index.
+#[derive(Clone, Debug)]
+pub(crate) struct Reopen {
+    pub(crate) path: String,
+    /// The FILTER names to require (`-f`).
+    pub(crate) apply_filters: Option<Vec<u8>>,
+}
+
+impl Reopen {
+    /// Opens the input, with the header as the main thread has set it up.
+    fn open(self, header: Header) -> Option<SyncedReader> {
+        let options = SyncedOptions {
+            // The parts replace the regions.
+            regions: Some(Regions::default()),
+            apply_filters: self.apply_filters,
+            ..SyncedOptions::default()
+        };
+        let mut reader = SyncedReader::open(&self.path, options).ok()?;
+        *reader.header_mut() = header;
+        Some(reader)
+    }
+}
+
+/// Reads parts of an indexed input.
+struct PartWorker {
+    reader: SyncedReader,
+    encoding: Encoding,
+    selection: Selection,
+    rec: Box<Record>,
+}
+
+/// The output for a part.
+#[derive(Default)]
+struct PartOutput {
+    data: Vec<u8>,
+    spans: Vec<RecordSpan>,
+}
+
+impl parts::Work for PartWorker {
+    type Output = PartOutput;
+
+    fn inputs(&mut self) -> &mut SyncedReaders {
+        self.reader.readers_mut()
+    }
+
+    fn run(&mut self, out: &mut PartOutput) -> anyhow::Result<()> {
+        while self
+            .reader
+            .next_record_boxed(&mut self.rec)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            let span = emit(
+                self.reader.header(),
+                &mut self.rec,
+                &mut out.data,
+                &mut self.encoding,
+                &mut self.selection,
+            );
+            match span {
+                Ok(Some(span)) if span.len > 0 => out.spans.push(span),
+                Ok(_) => {}
+                // The main thread comes to this record again.
+                Err(_) => anyhow::bail!("a record cannot be written"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads whole sequences of an indexed input in parts, each on a worker.
+fn read_parts(
+    reader: &mut SyncedReader,
+    writer: &mut Output<'_>,
+    threads: usize,
+    reopen: &Reopen,
+    expression: Option<(&str, FilterLogic)>,
+    change: &Change,
+) -> Result<Streamed, ViewError> {
+    let Some(parts) = parts::plan(reader.readers(), threads) else {
+        return Ok(Streamed::Rest);
+    };
+    let mut kits = Vec::new();
+    for _ in 0..parts.workers() {
+        let (kit, _) = log::capture(|| {
+            new_selection(StreamFilter::default(), expression, change, reader.header())
+                .and_then(|selection| Ok((writer.encoding(reader.header())?, selection)))
+        });
+        let Ok(kit) = kit else {
+            return Ok(Streamed::Rest);
+        };
+        kits.push(kit);
+    }
+    let kits = Arc::new(Mutex::new(kits));
+    let (reopen, header) = (reopen.clone(), Arc::new(reader.header().clone()));
+    let make = move || {
+        let (encoding, selection) = kits.lock().ok()?.pop()?;
+        let mut reader = reopen.clone().open(Header::clone(&header))?;
+        reader.set_max_unpack(encoding.max_unpack());
+        Some(PartWorker {
+            reader,
+            encoding,
+            selection,
+            rec: Box::default(),
+        })
+    };
+    let header = reader.header().clone();
+    let mut failed = None;
+    let progress = parts::run(parts, reader.readers_mut(), make, |out: &mut PartOutput| {
+        let result = writer.write_spans(&header, &out.data, &out.spans);
+        out.data.clear();
+        out.spans.clear();
+        result.map_err(|e| {
+            failed = Some(e);
+            anyhow::anyhow!("the output cannot be written")
+        })
+    });
+    match (progress, failed) {
+        (_, Some(e)) => Err(e),
+        (Ok(Progress::Everything), None) => Ok(Streamed::Done),
+        (Ok(_), None) => Ok(Streamed::Rest),
+        (Err(e), None) => Err(ViewError::Fatal(e)),
+    }
+}
+
+/// Sets up what a worker does with the records.
+fn new_selection(
+    stream: StreamFilter,
+    expression: Option<(&str, FilterLogic)>,
+    change: &Change,
+    header: &Header,
+) -> anyhow::Result<Selection> {
+    // The caller admits only expressions that depend on the record alone. Each worker owns
+    // its token buffers, and the header IDs stay fixed.
+    let test = match expression {
+        Some((expr, logic)) => Some((SiteFilter::init(header, expr)?, logic)),
+        None => None,
+    };
+    Ok(Selection {
+        stream,
+        test,
+        change: change.clone(),
+    })
 }
 
 /// FILTER labels are tested before synced-reader lookahead. Expressions are
@@ -373,13 +521,13 @@ impl Selection {
     }
 }
 
-/// Streams records using `threads` workers. The caller has ruled out nonsequential inputs
-/// and expressions with nonlocal state.
+/// Streams records using `threads` workers. The caller has ruled out expressions with
+/// nonlocal state.
 pub(crate) fn stream(
     reader: &mut SyncedReader,
     writer: &mut Writer,
     threads: usize,
-    stream_filter: StreamFilter,
+    reopen: &Reopen,
     expression: Option<(&str, FilterLogic)>,
     change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
@@ -392,7 +540,7 @@ pub(crate) fn stream(
         reader,
         &mut output,
         threads,
-        stream_filter,
+        reopen,
         expression,
         change,
         filter,
@@ -405,11 +553,11 @@ pub(crate) fn stream(
 pub(crate) fn stream_query(
     reader: &mut SyncedReader,
     threads: usize,
+    reopen: &Reopen,
     print: &mut dyn Print,
     new_print: &NewPrint<'_>,
     mut write: impl FnMut(&[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Streamed> {
-    let filter = reader.stream_filter().expect("the input is a plain stream");
     let mut output = Output::Query {
         print,
         new_print,
@@ -419,7 +567,7 @@ pub(crate) fn stream_query(
         reader,
         &mut output,
         threads,
-        filter,
+        reopen,
         None,
         Change::None,
         &mut None,
@@ -435,11 +583,14 @@ fn stream_to(
     reader: &mut SyncedReader,
     writer: &mut Output<'_>,
     threads: usize,
-    stream_filter: StreamFilter,
+    reopen: &Reopen,
     expression: Option<(&str, FilterLogic)>,
     change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
+    let Some(stream_filter) = reader.stream_filter() else {
+        return read_parts(reader, writer, threads, reopen, expression, &change);
+    };
     let source = Source {
         format: reader.reader_mut().format(),
         last_line_cr: LastLineCr::of(reader.reader_mut().compression()),
@@ -454,38 +605,27 @@ fn stream_to(
         let workers = threads::spawn_all(count.get(), |_| {
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
-            // Compile only the numeric, file-independent expressions admitted by view.
-            // Each worker owns its token buffers and the header IDs stay fixed.
-            let test = expression.and_then(|(expr, logic)| {
-                let (result, _) = log::capture(|| SiteFilter::init(reader.header(), expr));
-                match result {
-                    Ok(filter) => Some((filter, logic)),
-                    Err(_) => {
-                        failed = true;
-                        None
-                    }
+            let (kit, _) = log::capture(|| {
+                let header = reader.header();
+                let selection = new_selection(stream_filter.clone(), expression, &change, header)?;
+                Ok::<_, anyhow::Error>((writer.encoding(header)?, selection))
+            });
+            let kit = kit.ok();
+            failed |= kit.is_none();
+            move || {
+                if let Some((encoding, selection)) = kit {
+                    worker(&job_rx, &done_tx, source, encoding, selection);
                 }
-            });
-            let selection = Selection {
-                stream: stream_filter.clone(),
-                test,
-                change: change.clone(),
-            };
-            let (encoding, _) = log::capture(|| writer.encoding(reader.header()));
-            let encoding = encoding.unwrap_or_else(|_| {
-                failed = true;
-                Encoding::Vcf
-            });
-            move || worker(&job_rx, &done_tx, source, encoding, selection)
+            }
         })?;
         Ok((workers, job_tx, done_rx, failed))
     });
     let Ok((workers, job_tx, done_rx, failed)) = started else {
-        return Ok(Streamed::NoThreads);
+        return Ok(Streamed::Rest);
     };
     let capacity = batch_capacity(workers.len());
     let result = if failed {
-        Ok(Streamed::NoThreads)
+        Ok(Streamed::Rest)
     } else {
         let selection = Selection {
             stream: stream_filter,
@@ -786,6 +926,7 @@ fn worker(
                         if bcf::check_record(Some(header), &mut rec).is_err() {
                             return Err(StopKind::Bcf);
                         }
+                        rec.subset_format(header);
                         emit(header, &mut rec, &mut data, &mut encoding, &mut selection)
                     });
                     pos += before - slice.len();
@@ -983,6 +1124,7 @@ impl TailSource {
                     if !ok {
                         return Err(ViewError::Synced(SyncedError::BcfRead));
                     }
+                    rec.subset_format(reader.header());
                     return Ok(true);
                 }
             }
@@ -1015,6 +1157,9 @@ impl TailSource {
                     .map_err(|_| ViewError::Synced(SyncedError::BcfRead))?;
                 if got && bcf::check_record(Some(reader.header()), rec).is_err() {
                     return Err(ViewError::Synced(SyncedError::BcfRead));
+                }
+                if got {
+                    rec.subset_format(reader.header());
                 }
                 Ok(got)
             }

@@ -1,5 +1,6 @@
-//! `merge`, `isec`, `concat -a` and `annotate -a` read parts of the genome at the same time with `--threads`.
-//! The output, the messages and the exit status must be those of the run without threads.
+//! `merge`, `isec`, `concat -a` and `annotate -a`, and `view`, `query` and `filter` of whole
+//! sequences, read parts of the genome at the same time with `--threads`. The output, the
+//! messages and the exit status must be those of the run without threads.
 
 use std::{
     fmt::Write as _,
@@ -117,17 +118,23 @@ fn write_inputs(dir: &Path, name: &str, ext: &str, extra: &str) -> [String; 3] {
         )
         .expect("write the input");
         let file = format!("{name}{sample}.{ext}");
-        let out = run(dir, &["view", "--no-version", "-o", &file, &text]);
-        assert!(out.status.success(), "{out:?}");
-        let out = run(dir, &["index", "-f", &file]);
-        assert!(out.status.success(), "{out:?}");
+        for args in [
+            &["view", "--no-version", "-o", &file, &text][..],
+            &["index", "-f", &file],
+        ] {
+            let out = run(dir, args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        }
         file
     })
 }
 
 /// Runs a command without and with threads and compares what the runs print.
 fn compare(dir: &Path, files: &[String], options: &[&str]) -> Output {
-    let mut args = vec![options[0], "--no-version"];
+    let mut args = vec![options[0]];
+    if options[0] != "query" {
+        args.push("--no-version");
+    }
     args.extend(&options[1..]);
     args.extend(files.iter().map(String::as_str));
     let serial = run(dir, &args);
@@ -244,6 +251,70 @@ fn threads_do_not_change_annotations() {
             let out = compare(&dir.0, std::slice::from_ref(&a), &options);
             assert!(out.status.success(), "{options:?}: {out:?}");
             assert!(out.stdout.len() > 10_000, "{options:?}");
+        }
+    }
+}
+
+#[test]
+fn threads_do_not_change_whole_sequences() {
+    let dir = TestDir::new("region-threads");
+    // A record of an undeclared tag, which changes the header. BCF cannot have one.
+    let extra = "chr3\t9000\t.\tA\tC\t.\t.\tNEW=1\tGT\t0/1\n";
+    for ext in ["vcf.gz", "bcf"] {
+        let files = write_inputs(&dir.0, "a", ext, "");
+        let extra = if ext == "bcf" { "" } else { extra };
+        let [_, tagged, _] = write_inputs(&dir.0, "tag", ext, extra);
+        for regions in [
+            "chr1",
+            "chr4,chr1",
+            "chr2,chr3,chr9",
+            "chr3:1000-90000,chr1",
+        ] {
+            for options in [
+                &["view"][..],
+                &["view", "-Ob", "-f", "PASS", "-i", "FMT/AD[0:0]>20"],
+                &["view", "-G", "-v", "snps", "-Oz"],
+                &["query", "-H", "-f", "%CHROM %POS[ %SAMPLE=%GT:%AD]\n"],
+                &["query", "-f", "%POS %ALT\n", "-e", "QUAL<30"],
+                &["filter", "-s", "Low", "-e", "QUAL<30"],
+                &["annotate", "-x", "INFO/PAD", "-a", &files[1], "-c", "ID"],
+            ] {
+                let options = [options, &["-r", regions]].concat();
+                let out = compare(&dir.0, &files[..1], &options);
+                assert!(out.status.success(), "{options:?}: {out:?}");
+                assert!(out.stdout.len() > 100, "{options:?}");
+                compare(&dir.0, std::slice::from_ref(&tagged), &options);
+            }
+            for options in [&["isec", "-n", "+2"][..], &["merge"]] {
+                let options = [options, &["-r", regions]].concat();
+                let out = compare(&dir.0, &files, &options);
+                assert!(out.status.success(), "{options:?}: {out:?}");
+            }
+        }
+    }
+    // A sample list, and records at position 0, which regions leave out.
+    let merged = run(&dir.0, &["merge", "-o", "m.vcf", "a1.bcf", "a2.bcf"]);
+    assert!(merged.status.success(), "{merged:?}");
+    let text = fs::read_to_string(dir.0.join("m.vcf")).expect("read the records");
+    let text = text.replacen(
+        "chr1\t",
+        "chr1\t0\t.\tAC\tA\t.\t.\t.\tGT\t0/1\t0/1\nchr1\t",
+        1,
+    );
+    fs::write(dir.0.join("m.vcf"), text).expect("write the records");
+    for file in ["m.vcf.gz", "m.bcf"] {
+        for args in [&["view", "-o", file, "m.vcf"][..], &["index", file]] {
+            assert!(run(&dir.0, args).status.success(), "{args:?}");
+        }
+        for options in [
+            &["query", "-s", "S2,S1", "-f", "%POS[ %SAMPLE=%GT]\n"][..],
+            &["query", "-s", "S2", "-f", "%POS[ %GT:%PL]\n", "-r", "chr1"],
+            &["view", "-s", "S2", "-c1", "-r", "chr1,chr2"],
+            &["view", "-r", "chr1"],
+        ] {
+            let out = compare(&dir.0, &[file.to_owned()], options);
+            assert!(out.status.success(), "{options:?}: {out:?}");
+            assert!(out.stdout.len() > 1_000, "{options:?}");
         }
     }
 }

@@ -705,6 +705,11 @@ fn synced_options(
     })
 }
 
+/// The input file, `-` for standard input.
+fn input_name(args: &Args) -> &str {
+    args.inputs.first().map_or("-", String::as_str)
+}
+
 /// Opens the input, reporting a failure as bcftools does.
 fn open_reader(fname: &str, options: SyncedOptions) -> anyhow::Result<SyncedReader> {
     match SyncedReader::open(fname, options) {
@@ -784,13 +789,14 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
         sub.calc_ac = true;
     }
 
-    let (fname, positional_regions) = match args.inputs.split_first() {
-        Some((fname, regions)) => (fname.as_str(), regions),
+    let fname = input_name(&args);
+    let positional_regions = match args.inputs.split_first() {
+        Some((_, regions)) => regions,
         None if io::stdin().is_terminal() => {
             eprint!("{USAGE}");
             return Ok(ExitCode::from(1));
         }
-        None => ("-", &[][..]),
+        None => &[][..],
     };
     let options = synced_options(&args, matches, positional_regions, threads)?;
     let threads = options.threads;
@@ -981,15 +987,15 @@ fn write_records(
         hsub: hsub.map(Arc::new),
         hnull: hnull.map(Arc::new),
     };
-    let streamed = if threads > 0
-        && filter.as_ref().is_none_or(|(f, _)| f.is_record_local())
-        && let Some(stream_filter) = reader.stream_filter()
-    {
+    let streamed = if threads > 0 && filter.as_ref().is_none_or(|(f, _)| f.is_record_local()) {
         pipeline::stream(
             reader,
             writer,
             threads,
-            stream_filter,
+            &pipeline::Reopen {
+                path: input_name(args).to_owned(),
+                apply_filters: args.apply_filters.as_ref().map(|f| f.clone().into_bytes()),
+            },
             filter_expr,
             if subset.sub.is_active() {
                 pipeline::Change::Subset(subset.clone())
@@ -999,12 +1005,12 @@ fn write_records(
             &mut filter,
         )
     } else {
-        Ok(pipeline::Streamed::NoThreads)
+        Ok(pipeline::Streamed::Rest)
     };
-    // Without threads, or when none could be started.
+    // What the workers left, or everything without them.
     let result = match streamed {
         Ok(pipeline::Streamed::Done) => Ok(()),
-        Ok(pipeline::Streamed::NoThreads) => serial(reader, writer, subset, &mut filter),
+        Ok(pipeline::Streamed::Rest) => serial(reader, writer, subset, &mut filter),
         Err(e) => Err(e),
     };
     let code = match result {

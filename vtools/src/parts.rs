@@ -40,8 +40,15 @@ pub(crate) struct Parts {
     workers: NonZero<usize>,
 }
 
+impl Parts {
+    /// The most workers that will be made.
+    pub(crate) fn workers(&self) -> usize {
+        self.workers.get()
+    }
+}
+
 /// Splits the inputs into parts; `None` when there is nothing to gain, or the inputs are read
-/// without an index or with regions or targets.
+/// without an index, with targets, or with regions other than whole sequences.
 pub(crate) fn plan(sr: &SyncedReaders, threads: usize) -> Option<Parts> {
     // One worker would only do what the main thread can.
     let workers = threads.min(MAX_OPEN_FILES / sr.reader_count().max(1));
