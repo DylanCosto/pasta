@@ -4,6 +4,9 @@
 //! The input is read straight through, or, for whole sequences read through an index
 //! (`-r chr1`), by the workers themselves, each doing one part after another.
 //!
+//! A VCF line that would be written as it was read is copied (see [`Verbatim`]), and only
+//! what the filter reads of it is parsed. Such input is read by [`stream`] without workers too.
+//!
 //! Workers parse against a snapshot of the header. A line that needs a header change (an
 //! undefined contig or tag) stops its batch there; the main thread parses the rest of that
 //! batch and the remaining input itself, updating the header and reporting errors. Messages
@@ -24,7 +27,7 @@ use pasta::{
         io::{Compression, InputFormat, RecordSpan, Writer},
         log::{self, Message},
         synced::{Regions, StreamFilter, SyncedError, SyncedOptions, SyncedReader, SyncedReaders},
-        vcf::{self, ParseError},
+        vcf::{self, ParseError, Site, Verbatim},
     },
 };
 
@@ -37,6 +40,9 @@ use crate::{
 
 /// Bytes of input per batch.
 pub(crate) const BATCH_BYTES: usize = 1 << 20;
+
+/// Bytes of input per batch without workers: with the output, they stay in the L2 cache.
+const BATCH_BYTES_HERE: usize = 1 << 17;
 
 // Both queues must accommodate the full in-flight window. Bound the
 // initial allocation even when the worker request cannot be satisfied.
@@ -67,7 +73,12 @@ type NewPrint<'a> = dyn Fn(&Header) -> anyhow::Result<Box<dyn Print>> + 'a;
 
 /// The caller owns the writer, and each worker gets its own encoding.
 enum Encoding {
-    Vcf,
+    Vcf {
+        /// Finds lines to copy.
+        verbatim: Box<Verbatim>,
+        /// Whether an index is built, for which records need their lengths.
+        indexed: bool,
+    },
     Bcf,
     Query(Box<dyn Print>),
 }
@@ -75,7 +86,7 @@ enum Encoding {
 impl Encoding {
     fn max_unpack(&self) -> Unpack {
         match self {
-            Self::Vcf | Self::Bcf => Unpack::empty(),
+            Self::Vcf { .. } | Self::Bcf => Unpack::empty(),
             Self::Query(print) => print.max_unpack(),
         }
     }
@@ -102,7 +113,10 @@ impl Output<'_> {
     /// Makes the encoding of a worker.
     fn encoding(&self, header: &Header) -> anyhow::Result<Encoding> {
         Ok(match self {
-            Self::View(w) | Self::Filter(w) if w.output_type().is_vcf() => Encoding::Vcf,
+            Self::View(w) | Self::Filter(w) if w.output_type().is_vcf() => Encoding::Vcf {
+                verbatim: Box::new(Verbatim::new(header)),
+                indexed: w.builds_index(),
+            },
             Self::View(_) | Self::Filter(_) => Encoding::Bcf,
             Self::Query { new_print, .. } => Encoding::Query(new_print(header)?),
         })
@@ -171,6 +185,16 @@ struct Source {
     format: InputFormat,
     /// What happens to a `\r` ending the last line (see [`next_line`]).
     last_line_cr: LastLineCr,
+}
+
+impl Source {
+    fn of(reader: &mut SyncedReader) -> Self {
+        let reader = reader.reader_mut();
+        Self {
+            format: reader.format(),
+            last_line_cr: LastLineCr::of(reader.compression()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -497,6 +521,62 @@ impl SetFilter {
 }
 
 impl Selection {
+    /// Whether some records may be written as they were read.
+    fn may_copy(&self) -> bool {
+        match &self.change {
+            Change::None => true,
+            Change::Filter(set) => !set.reset,
+            Change::Subset(_) => false,
+        }
+    }
+
+    /// What selecting a record that may be copied parses of it, unless [`Self::test_site`] can.
+    fn reads(&self) -> Unpack {
+        // At least up to QUAL, for which the filter asks for nothing.
+        let mut reads = Unpack::STR;
+        if self.stream.is_active() {
+            reads |= Unpack::FLT;
+        }
+        if let Some((filter, _)) = &self.test {
+            reads |= filter.max_unpack();
+        }
+        reads
+    }
+
+    /// Has `verbatim` keep what is parsed of a line to select it, if anything is.
+    fn prepare(&self, verbatim: &mut Verbatim) {
+        match &self.test {
+            Some((filter, _)) if self.stream.is_active() || filter.test_qual(0.0).is_none() => {
+                verbatim.reduce_to(filter.fields("INFO/"), filter.fields("FORMAT/"));
+            }
+            None if self.stream.is_active() => verbatim.reduce_to([], []),
+            _ => {}
+        }
+    }
+
+    /// Tests a record by what is known of its site, if that is enough.
+    fn test_site(&self, site: &Site) -> Option<bool> {
+        if self.stream.is_active() {
+            return None;
+        }
+        match &self.test {
+            Some((filter, logic)) => {
+                Some(filter.test_qual(site.qual)? == (*logic == FilterLogic::Include))
+            }
+            None => Some(true),
+        }
+    }
+
+    /// Whether a record that passed or failed the test is written as it was read or not at all;
+    /// `None` when it is changed.
+    fn copies(&self, pass: bool, site: &Site) -> Option<bool> {
+        match &self.change {
+            Change::Filter(_) if pass => site.has_filter.then_some(true),
+            Change::Filter(set) if set.soft => None,
+            _ => Some(pass),
+        }
+    }
+
     /// Tests and changes a record; `false` when it is not written.
     fn passes(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<bool> {
         if let Change::Subset(subset) = &mut self.change {
@@ -521,8 +601,9 @@ impl Selection {
     }
 }
 
-/// Streams records using `threads` workers. The caller has ruled out expressions with
-/// nonlocal state.
+/// Streams records using `threads` workers. Without any, only VCF that is written as VCF is
+/// streamed, whose lines may be copied. The caller has ruled out expressions with nonlocal
+/// state.
 pub(crate) fn stream(
     reader: &mut SyncedReader,
     writer: &mut Writer,
@@ -536,6 +617,9 @@ pub(crate) fn stream(
         Change::None => Output::View(writer),
         Change::Filter(_) | Change::Subset(_) => Output::Filter(writer),
     };
+    if threads == 0 {
+        return stream_here(reader, &mut output, change, filter);
+    }
     stream_to(
         reader,
         &mut output,
@@ -591,10 +675,7 @@ fn stream_to(
     let Some(stream_filter) = reader.stream_filter() else {
         return read_parts(reader, writer, threads, reopen, expression, &change);
     };
-    let source = Source {
-        format: reader.reader_mut().format(),
-        last_line_cr: LastLineCr::of(reader.reader_mut().compression()),
-    };
+    let source = Source::of(reader);
     // Fewer workers when the system cannot start `threads`.
     let n = NonZero::new(threads).unwrap_or(NonZero::<usize>::MIN);
     let started = threads::start(n, |count| {
@@ -614,7 +695,11 @@ fn stream_to(
             failed |= kit.is_none();
             move || {
                 if let Some((encoding, selection)) = kit {
-                    worker(&job_rx, &done_tx, source, encoding, selection);
+                    worker(
+                        &job_rx,
+                        &done_tx,
+                        Processor::new(source, encoding, selection),
+                    );
                 }
             }
         })?;
@@ -668,39 +753,15 @@ fn drive(
     loop {
         while !eof && batches.len() < capacity {
             let Buffers {
-                input: mut buf,
+                input: buf,
                 data,
                 spans,
             } = recycled.pop().unwrap_or_default();
-            let input = match source.format {
-                InputFormat::Vcf => {
-                    match reader.reader_mut().read_vcf_batch(&mut buf, BATCH_BYTES) {
-                        Ok(more) => eof = !more,
-                        Err(_) => {
-                            read_failed = true;
-                            eof = true;
-                        }
-                    }
-                    if buf.is_empty() {
-                        break;
-                    }
-                    Input::Vcf(buf)
-                }
-                InputFormat::Bcf => {
-                    if reader
-                        .reader_mut()
-                        .read_bcf_batch(&mut buf, usize::MAX, BATCH_BYTES)
-                        .is_err()
-                    {
-                        read_failed = true;
-                        eof = true;
-                    }
-                    if buf.is_empty() {
-                        eof = true;
-                        break;
-                    }
-                    Input::Bcf(buf)
-                }
+            let (input, end) = read_batch(reader, source, buf, BATCH_BYTES);
+            eof = end != BatchEnd::More;
+            read_failed |= end == BatchEnd::Failed;
+            let Some(input) = input else {
+                break;
             };
             job_tx
                 .send(Job {
@@ -740,6 +801,106 @@ fn drive(
                 read_failed,
             };
             return serial_tail(reader, writer, held, source, selection);
+        }
+    }
+}
+
+/// What follows a batch of input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BatchEnd {
+    More,
+    Eof,
+    /// A failed read, which ends the input.
+    Failed,
+}
+
+/// Reads whole records of about `bytes` in all into `buf`; `None` at the end of the input.
+fn read_batch(
+    reader: &mut SyncedReader,
+    source: Source,
+    mut buf: Vec<u8>,
+    bytes: usize,
+) -> (Option<Input>, BatchEnd) {
+    let reader = reader.reader_mut();
+    let end = match source.format {
+        InputFormat::Vcf => match reader.read_vcf_batch(&mut buf, bytes) {
+            Ok(true) => BatchEnd::More,
+            Ok(false) => BatchEnd::Eof,
+            Err(_) => BatchEnd::Failed,
+        },
+        InputFormat::Bcf => match reader.read_bcf_batch(&mut buf, usize::MAX, bytes) {
+            Ok(_) if buf.is_empty() => BatchEnd::Eof,
+            Ok(_) => BatchEnd::More,
+            Err(_) => BatchEnd::Failed,
+        },
+    };
+    let input = (!buf.is_empty()).then_some(match source.format {
+        InputFormat::Vcf => Input::Vcf(buf),
+        InputFormat::Bcf => Input::Bcf(buf),
+    });
+    (input, end)
+}
+
+/// [`stream`] without workers, for input whose lines may be copied.
+fn stream_here(
+    reader: &mut SyncedReader,
+    writer: &mut Output<'_>,
+    change: Change,
+    filter: &mut Option<(SiteFilter, FilterLogic)>,
+) -> Result<Streamed, ViewError> {
+    let Some(stream) = reader.stream_filter() else {
+        return Ok(Streamed::Rest);
+    };
+    let source = Source::of(reader);
+    let encoding = writer.encoding(reader.header())?;
+    if source.format != InputFormat::Vcf || !matches!(encoding, Encoding::Vcf { .. }) {
+        return Ok(Streamed::Rest);
+    }
+    let mut selection = Selection {
+        stream,
+        test: None,
+        change,
+    };
+    if !selection.may_copy() {
+        return Ok(Streamed::Rest);
+    }
+    selection.test = filter.take();
+    let mut processor = Processor::new(source, encoding, selection);
+    let header = Arc::new(reader.header().clone());
+    let mut recycled: Vec<Buffers> = Vec::new();
+    let mut held = Holdback::default();
+    loop {
+        let Buffers { input, data, spans } = recycled.pop().unwrap_or_default();
+        let (input, end) = read_batch(reader, source, input, BATCH_BYTES_HERE);
+        let read_failed = end == BatchEnd::Failed;
+        if let Some(input) = input {
+            let done = processor.run(Job {
+                seq: 0,
+                input,
+                data,
+                spans,
+                header: Arc::clone(&header),
+            });
+            if let Some(rest) = finish_batch(reader, writer, done, &mut recycled, &mut held)? {
+                let source = TailSource {
+                    chunks: VecDeque::from([rest]),
+                    format: source.format,
+                    last_line_cr: source.last_line_cr,
+                    line: Vec::new(),
+                    read_failed,
+                };
+                serial_tail(reader, writer, held, source, processor.selection)?;
+                return Ok(Streamed::Done);
+            }
+        }
+        match end {
+            BatchEnd::More => {}
+            BatchEnd::Eof => {
+                held.flush(reader, writer)?;
+                return Ok(Streamed::Done);
+            }
+            // HTSlib's synced reader drops the records at the last position.
+            BatchEnd::Failed => return Err(ViewError::Synced(SyncedError::BcfRead)),
         }
     }
 }
@@ -873,20 +1034,45 @@ pub(crate) fn next_line<'a>(
     Some(line)
 }
 
-fn worker(
-    job_rx: &Receiver<Job>,
-    done_tx: &Sender<Reply>,
+/// Parses, selects and encodes batches of records, on a worker or on the main thread.
+struct Processor {
     source: Source,
-    mut encoding: Encoding,
-    mut selection: Selection,
-) {
-    let _guard = ReportPanic::new(done_tx, || Reply::Panicked);
-    let mut rec = Record::new();
-    rec.set_max_unpack(encoding.max_unpack());
-    let mut line = Vec::new();
-    while let Ok(job) = job_rx.recv() {
-        let (Input::Vcf(input) | Input::Bcf(input)) = &job.input;
-        workers::panic_if_marked(input);
+    encoding: Encoding,
+    selection: Selection,
+    rec: Record,
+    line: Vec<u8>,
+    /// How many lines in a row could not be copied.
+    not_copied: u32,
+}
+
+/// A line is not one to copy.
+struct NotCopied;
+
+impl Processor {
+    /// After this many lines in a row that cannot be copied, only every so many are tried: in
+    /// some files no line can be.
+    const TRIES: u32 = 64;
+    const THEN_EVERY: u32 = 32;
+
+    fn new(source: Source, mut encoding: Encoding, selection: Selection) -> Self {
+        if let Encoding::Vcf {
+            verbatim,
+            indexed: false,
+        } = &mut encoding
+        {
+            selection.prepare(verbatim);
+        }
+        Self {
+            source,
+            encoding,
+            selection,
+            rec: Record::new(),
+            line: Vec::new(),
+            not_copied: 0,
+        }
+    }
+
+    fn run(&mut self, job: Job) -> Done {
         let header = &*job.header;
         let mut data = job.data;
         let mut spans = job.spans;
@@ -895,22 +1081,20 @@ fn worker(
         let mut pos = 0usize;
         loop {
             let start = pos;
-            let outcome = match &job.input {
+            let (result, msgs) = match &job.input {
                 Input::Vcf(input) => {
-                    let Some(l) = next_line(input, &mut pos, source.last_line_cr) else {
+                    let Some(line) = next_line(input, &mut pos, self.source.last_line_cr) else {
                         break;
                     };
-                    line.clear();
-                    line.extend_from_slice(l);
-                    let (result, msgs) =
-                        log::capture(|| match vcf::parse_shared(header, &mut line, &mut rec) {
-                            Ok(()) => {
-                                emit(header, &mut rec, &mut data, &mut encoding, &mut selection)
-                            }
-                            Err(ParseError::HeaderUpdateNeeded) => Err(StopKind::HeaderUpdate),
-                            Err(_) => Err(StopKind::Parse),
-                        });
-                    (result, msgs)
+                    let tried = self.not_copied < Self::TRIES
+                        || self.not_copied.is_multiple_of(Self::THEN_EVERY);
+                    if tried && let Ok(span) = self.copy_line(header, line, &mut data) {
+                        self.not_copied = 0;
+                        spans.extend(span);
+                        continue;
+                    }
+                    self.not_copied = self.not_copied.wrapping_add(1);
+                    log::capture(|| self.parse_line(header, line, &mut data))
                 }
                 Input::Bcf(input) => {
                     if pos >= input.len() {
@@ -918,22 +1102,11 @@ fn worker(
                     }
                     let mut slice = &input[pos..];
                     let before = slice.len();
-                    let (result, msgs) = log::capture(|| {
-                        match bcf::read_record_raw(&mut slice, &mut rec) {
-                            Ok(bcf::ReadOutcome::Record) => {}
-                            _ => return Err(StopKind::Bcf),
-                        }
-                        if bcf::check_record(Some(header), &mut rec).is_err() {
-                            return Err(StopKind::Bcf);
-                        }
-                        rec.subset_format(header);
-                        emit(header, &mut rec, &mut data, &mut encoding, &mut selection)
-                    });
+                    let outcome = log::capture(|| self.decode(header, &mut slice, &mut data));
                     pos += before - slice.len();
-                    (result, msgs)
+                    outcome
                 }
             };
-            let (result, msgs) = outcome;
             match result {
                 Ok(span) => {
                     messages.extend(msgs);
@@ -950,15 +1123,134 @@ fn worker(
                 }
             }
         }
-        let done = Done {
+        Done {
             seq: job.seq,
             input: job.input,
             data,
             spans,
             messages,
             stop,
+        }
+    }
+
+    /// Selects a line that would be written as it is, and copies it to `data`, as [`emit`]
+    /// does with a record. Any other line, or one that something goes wrong with, is left to
+    /// [`Self::parse_line`], which finds the same again and reports it.
+    fn copy_line(
+        &mut self,
+        header: &Header,
+        line: &[u8],
+        data: &mut Vec<u8>,
+    ) -> Result<Option<RecordSpan>, NotCopied> {
+        let Encoding::Vcf { verbatim, indexed } = &mut self.encoding else {
+            return Err(NotCopied);
         };
-        if done_tx.send(Reply::Done(done)).is_err() {
+        if !self.selection.may_copy() {
+            return Err(NotCopied);
+        }
+        let site = verbatim.recognize(header, line).ok_or(NotCopied)?;
+        let mut span = RecordSpan {
+            len: u32::try_from(line.len() + 1).map_err(|_| NotCopied)?,
+            rid: site.rid,
+            pos: site.pos,
+            rlen: 0,
+        };
+        let known = if *indexed {
+            None
+        } else {
+            self.selection.test_site(&site)
+        };
+        let pass = if let Some(pass) = known {
+            pass
+        } else {
+            let reads = if *indexed {
+                Unpack::ALL
+            } else {
+                self.selection.reads()
+            };
+            let read = if *indexed { line } else { verbatim.reduced() };
+            let rec = &mut self.rec;
+            rec.set_max_unpack(reads);
+            self.line.clear();
+            self.line.extend_from_slice(read);
+            vcf::parse_shared(header, &mut self.line, rec).map_err(|_| NotCopied)?;
+            if !self.selection.stream.matches(rec) {
+                return Ok(None);
+            }
+            span.rlen = rec.rlen();
+            match &mut self.selection.test {
+                Some((filter, logic)) => {
+                    let holds = filter.test(header, rec).map_err(|_| NotCopied)?;
+                    holds == (*logic == FilterLogic::Include)
+                }
+                None => true,
+            }
+        };
+        if self.selection.copies(pass, &site).ok_or(NotCopied)? {
+            data.extend_from_slice(line);
+            data.push(b'\n');
+        } else {
+            span.len = 0;
+        }
+        Ok(Some(span))
+    }
+
+    fn parse_line(
+        &mut self,
+        header: &Header,
+        line: &[u8],
+        data: &mut Vec<u8>,
+    ) -> Result<Option<RecordSpan>, StopKind> {
+        self.line.clear();
+        self.line.extend_from_slice(line);
+        self.rec.set_max_unpack(self.encoding.max_unpack());
+        match vcf::parse_shared(header, &mut self.line, &mut self.rec) {
+            Ok(()) => self.emit(header, data),
+            Err(ParseError::HeaderUpdateNeeded) => Err(StopKind::HeaderUpdate),
+            Err(_) => Err(StopKind::Parse),
+        }
+    }
+
+    /// Decodes a BCF record at the start of `input`, and moves past it.
+    fn decode(
+        &mut self,
+        header: &Header,
+        input: &mut &[u8],
+        data: &mut Vec<u8>,
+    ) -> Result<Option<RecordSpan>, StopKind> {
+        self.rec.set_max_unpack(self.encoding.max_unpack());
+        match bcf::read_record_raw(input, &mut self.rec) {
+            Ok(bcf::ReadOutcome::Record) => {}
+            _ => return Err(StopKind::Bcf),
+        }
+        if bcf::check_record(Some(header), &mut self.rec).is_err() {
+            return Err(StopKind::Bcf);
+        }
+        self.rec.subset_format(header);
+        self.emit(header, data)
+    }
+
+    fn emit(
+        &mut self,
+        header: &Header,
+        data: &mut Vec<u8>,
+    ) -> Result<Option<RecordSpan>, StopKind> {
+        emit(
+            header,
+            &mut self.rec,
+            data,
+            &mut self.encoding,
+            &mut self.selection,
+        )
+    }
+}
+
+fn worker(job_rx: &Receiver<Job>, done_tx: &Sender<Reply>, mut processor: Processor) {
+    let _guard = ReportPanic::new(done_tx, || Reply::Panicked);
+    while let Ok(job) = job_rx.recv() {
+        let (Input::Vcf(input) | Input::Bcf(input)) = &job.input;
+        workers::panic_if_marked(input);
+        if done_tx.send(Reply::Done(processor.run(job))).is_err() {
             break;
         }
     }
@@ -990,7 +1282,7 @@ fn emit(
     }
     let before = data.len();
     let ok = match encoding {
-        Encoding::Vcf => vcf::format_record(header, rec, data).is_ok(),
+        Encoding::Vcf { .. } => vcf::format_record(header, rec, data).is_ok(),
         Encoding::Bcf => bcf::encode_record(header, rec, data).is_ok(),
         Encoding::Query(print) => print.print(header, rec, data).is_ok(),
     };

@@ -73,7 +73,8 @@ fn countable_vcf() -> String {
     vcf().replace("\tA\t.\t", "\tA\tC\t")
 }
 
-fn run(args: &[&str], input: &str) -> Output {
+fn run(args: &[&str], input: impl AsRef<[u8]>) -> Output {
+    let input = input.as_ref();
     let mut child = Command::new(env!("CARGO_BIN_EXE_vtools"))
         .args(args)
         .stdin(Stdio::piped())
@@ -84,7 +85,7 @@ fn run(args: &[&str], input: &str) -> Output {
     let mut stdin = child.stdin.take().expect("a pipe");
     std::thread::scope(|s| {
         // A run that stops at an error closes its input early.
-        s.spawn(move || drop(stdin.write_all(input.as_bytes())));
+        s.spawn(move || drop(stdin.write_all(input)));
         child.wait_with_output().expect("wait for vtools")
     })
 }
@@ -194,6 +195,82 @@ fn threads_do_not_change_what_view_selects() {
             let (serial, parallel) = run_both(&[&args[..], &[output]].concat(), input);
             assert!(serial.status.success(), "{args:?}");
             assert!(parallel.stdout == serial.stdout, "{args:?} {output}");
+        }
+    }
+}
+
+/// The lines without the header.
+fn records(output: &Output) -> Vec<&str> {
+    let text = std::str::from_utf8(&output.stdout).expect("text");
+    text.lines().filter(|l| !l.starts_with('#')).collect()
+}
+
+/// VCF lines that would be written as they are, are copied. Records from BCF are always
+/// parsed and written, so they tell what the lines should be.
+#[test]
+fn copied_lines_are_those_that_are_parsed_and_written() {
+    let mut input = String::new();
+    for (i, line) in vcf().split_inclusive('\n').enumerate() {
+        // Among the lines to copy, some that change when written, and some at one position.
+        match i % 40 {
+            _ if line.starts_with('#') => input.push_str(line),
+            7 => input.push_str(&line.replace(";P\t", ";P;\t")),
+            13 => input.push_str(&line.replacen("chr1\t", "chr1\t0", 1)),
+            21 => [line, line].iter().for_each(|l| input.push_str(l)),
+            _ => input.push_str(line),
+        }
+    }
+    let mid = input.len() / 2 + input[input.len() / 2..].find('\n').expect("a line") + 1;
+    let mut grows = input.clone();
+    grows.insert_str(
+        mid,
+        "chr2\t99999\t.\tA\tC\t9\tunknown\tNEW=1\tGT:NW\t0/1:2\t1/1:3\n",
+    );
+    let unterminated = input.trim_end().to_owned();
+    let crlf = input.replace('\n', "\r\n");
+    for (name, input) in [
+        ("mixed", &input),
+        ("a header that grows", &grows),
+        ("no last newline", &unterminated),
+        ("CRLF", &crlf),
+    ] {
+        // BCF needs the tags declared that a VCF reader adds to the header as text.
+        let declared = input.replacen(
+            "##INFO",
+            "##FILTER=<ID=unknown,Description=\"x\">\n\
+             ##INFO=<ID=NEW,Number=1,Type=String,Description=\"x\">\n\
+             ##FORMAT=<ID=NW,Number=1,Type=String,Description=\"x\">\n##INFO",
+            1,
+        );
+        let bcf = run(&["view", "--no-version", "-Ou"], &declared);
+        assert!(bcf.status.success(), "{name}");
+        let mut commands = vec![
+            vec!["view"],
+            vec!["view", "-f", "PASS,."],
+            vec!["view", "-f", "LowQual", "-i", "QUAL>20"],
+            vec!["filter"],
+            vec!["filter", "-s", "New", "-m", "+", "-e", "QUAL<20"],
+        ];
+        let tested = if name == "mixed" {
+            EXPRESSIONS.len()
+        } else {
+            3
+        };
+        for expr in &EXPRESSIONS[..tested] {
+            commands.push(vec!["view", "-i", expr]);
+            commands.push(vec!["filter", "-s", "LowQual", "-e", expr]);
+        }
+        for mut args in commands {
+            args.push("--no-version");
+            let parsed = run(&args, &bcf.stdout);
+            assert!(parsed.status.success(), "{name}: {args:?}");
+            let expected = records(&parsed);
+            assert!(!expected.is_empty(), "{name}: {args:?}");
+            for threads in ["0", "3"] {
+                let copied = run(&[&args[..], &["--threads", threads]].concat(), input);
+                assert!(copied.status.success(), "{name}: {args:?}");
+                assert!(records(&copied) == expected, "{name}: {args:?} {threads}");
+            }
         }
     }
 }

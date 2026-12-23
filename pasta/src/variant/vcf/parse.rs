@@ -291,7 +291,7 @@ fn parse_fields<H: HeaderAccess>(
 
     // QUAL
     let (p, q) = tok.next(s).ok_or(ParseError::Invalid)?;
-    v.qual = parse_qual(s, p, q);
+    v.qual = parse_qual(&s[p..q]);
     let max_unpack = v.max_unpack.bits();
     if max_unpack != 0 && max_unpack >> 1 == 0 {
         v.unpacked |= FILTER_SKIPPED;
@@ -329,14 +329,13 @@ fn parse_fields<H: HeaderAccess>(
 /// division rounds as `strtod` does. Other forms use the general C-style number parser,
 /// including valid prefixes.
 #[inline]
-fn parse_qual(s: &[u8], p: usize, q: usize) -> f32 {
+pub(super) fn parse_qual(text: &[u8]) -> f32 {
     const POW10: [f64; 16] = [
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
     ];
-    if !not_dot(s, p) {
+    if text == b"." {
         return encoding::float_missing();
     }
-    let text = &s[p..q];
     if text.len() <= 15 && text.first().is_none_or(u8::is_ascii_digit) {
         let mut value = 0u64;
         let mut point = None;
@@ -347,13 +346,13 @@ fn parse_qual(s: &[u8], p: usize, q: usize) -> f32 {
             } else if c == b'.' && point.is_none() {
                 point = Some(i);
             } else {
-                return number::strtod(s, p).0 as f32;
+                return number::strtod(text, 0).0 as f32;
             }
         }
         let decimals = point.map_or(0, |i| text.len() - 1 - i);
         return (value as f64 / POW10[decimals]) as f32;
     }
-    number::strtod(s, p).0 as f32
+    number::strtod(text, 0).0 as f32
 }
 
 #[inline]
@@ -752,7 +751,7 @@ mod tests {
                 number::strtod(s.as_bytes(), 6).0 as f32
             };
             assert_eq!(
-                parse_qual(s.as_bytes(), 6, 6 + token.len()).to_bits(),
+                parse_qual(token.as_bytes()).to_bits(),
                 expected.to_bits(),
                 "{token}"
             );

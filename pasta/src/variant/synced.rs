@@ -1656,6 +1656,12 @@ pub struct StreamFilter {
 }
 
 impl StreamFilter {
+    /// Returns whether the reader has a FILTER selection. Without one, every record matches.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.ids.is_some()
+    }
+
     /// Returns whether a complete record passes the reader's FILTER selection.
     /// Apply this before grouping records at the same position.
     pub fn matches(&self, record: &mut Record) -> bool {

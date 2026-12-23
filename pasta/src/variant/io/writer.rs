@@ -561,6 +561,12 @@ impl Writer {
         Ok(())
     }
 
+    /// Returns whether an index is built as records are written, which needs their lengths.
+    #[must_use]
+    pub fn builds_index(&self) -> bool {
+        self.index.is_some()
+    }
+
     /// Writes a record (HTSlib's `bcf_write`): formatted for VCF output, synced and encoded for
     /// BCF output.
     ///

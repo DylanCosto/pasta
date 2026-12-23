@@ -664,7 +664,7 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
         })
     });
 
-    let result = filter_on_workers(
+    let result = filter_stream(
         fname,
         &mut reader,
         &mut writer,
@@ -840,11 +840,11 @@ fn write_error(e: WriteError, out_name: &str) -> anyhow::Error {
     }
 }
 
-/// Filters the records on worker threads when each can be handled on its own: a sequential
-/// input or whole sequences of an indexed one, an expression without state kept between
-/// records, and no mask, gap filters or changes to the genotypes. The caller filters the
-/// records that are left.
-fn filter_on_workers(
+/// Filters the records on worker threads, or VCF in batches without any, when each can be
+/// handled on its own: a sequential input or whole sequences of an indexed one, an expression
+/// without state kept between records, and no mask, gap filters or changes to the genotypes.
+/// The caller filters the records that are left.
+fn filter_stream(
     fname: &str,
     reader: &mut SyncedReader,
     writer: &mut Writer,
@@ -853,7 +853,7 @@ fn filter_on_workers(
     opts: &Options<'_>,
     out_name: &str,
 ) -> Result<Streamed, FilterError> {
-    if opts.threads == 0 || has_gaps || settings.mask.is_some() || settings.set_gts.is_some() {
+    if has_gaps || settings.mask.is_some() || settings.set_gts.is_some() {
         return Ok(Streamed::Rest);
     }
     let mut filter = match opts.filter_expr {

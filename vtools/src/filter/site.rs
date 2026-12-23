@@ -2,7 +2,7 @@
 //! use the complete evaluator, even after the first sample has matched.
 
 use pasta::variant::{
-    Header, Record,
+    Header, Record, Unpack,
     encoding::{self, INT32_MISSING, INT32_VECTOR_END},
     record::TypedValues,
 };
@@ -10,23 +10,46 @@ use pasta::variant::{
 use super::{
     Filter,
     compare::Cmp,
-    token::{self, Op, Setter},
+    token::{self, Op, Setter, Token},
 };
 
 pub(crate) struct SiteFilter {
     filter: Filter,
     scalar: Option<ScalarFormat>,
+    qual: Option<ScalarQual>,
 }
 
 impl SiteFilter {
     pub(crate) fn init(header: &Header, expr: &str) -> anyhow::Result<Self> {
         let filter = Filter::init(header, expr)?;
         let scalar = ScalarFormat::bind(&filter);
-        Ok(Self { filter, scalar })
+        let qual = ScalarQual::bind(&filter);
+        Ok(Self {
+            filter,
+            scalar,
+            qual,
+        })
     }
 
     pub(crate) fn is_record_local(&self) -> bool {
         self.filter.is_record_local()
+    }
+
+    /// The parts of a record the expression reads.
+    pub(crate) fn max_unpack(&self) -> Unpack {
+        self.filter.max_unpack()
+    }
+
+    /// The names of the INFO (`INFO/`) or FORMAT (`FORMAT/`) fields it reads, if it is
+    /// [record-local](Self::is_record_local).
+    pub(crate) fn fields<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a str> {
+        let tags = self.filter.used_tags().iter();
+        tags.filter_map(move |tag| tag.strip_prefix(kind))
+    }
+
+    /// Tests a record of which only QUAL is known, if the expression reads nothing else.
+    pub(crate) fn test_qual(&self, qual: f32) -> Option<bool> {
+        self.qual.map(|plan| plan.test(qual))
     }
 
     pub(crate) fn test(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<bool> {
@@ -50,24 +73,53 @@ struct ScalarFormat {
     limit: f64,
 }
 
+/// Splits an expression that compares a field to a numeric literal into the two and the
+/// comparison.
+fn comparison(filter: &Filter) -> Option<(&Token, f64, Cmp)> {
+    let [field, limit, op] = filter.tokens.as_slice() else {
+        return None;
+    };
+    if !filter.is_record_local()
+        || field.op != Op::Val
+        || limit.op != Op::Val
+        || !limit.is_constant
+        || limit.setter.is_some()
+        || limit.key.is_some()
+        || limit.is_str
+        || [field, limit, op].iter().any(|t| t.comparator.is_some())
+        || token::is_absent(limit.threshold)
+    {
+        return None;
+    }
+    Some((field, limit.threshold, Cmp::from_op(op.op)?))
+}
+
+/// QUAL compared to a numeric literal, as in `QUAL>20`.
+#[derive(Clone, Copy)]
+struct ScalarQual {
+    op: Cmp,
+    limit: f64,
+}
+
+impl ScalarQual {
+    fn bind(filter: &Filter) -> Option<Self> {
+        let (field, limit, op) = comparison(filter)?;
+        matches!(field.setter, Some(Setter::Qual)).then_some(Self { op, limit })
+    }
+
+    fn test(self, qual: f32) -> bool {
+        if encoding::float_is_missing(qual) {
+            self.op.missing_logic()[1]
+        } else {
+            self.op.numbers(f64::from(qual), self.limit)
+        }
+    }
+}
+
 impl ScalarFormat {
     fn bind(filter: &Filter) -> Option<Self> {
-        let [field, limit, op] = filter.tokens.as_slice() else {
-            return None;
-        };
-        if !filter.is_record_local()
-            || field.op != Op::Val
-            || field.idx != 0
-            || field.nsamples == 0
-            || !(0..field.nsamples).all(|i| field.uses(i))
-            || limit.op != Op::Val
-            || !limit.is_constant
-            || limit.setter.is_some()
-            || limit.key.is_some()
-            || limit.is_str
-            || [field, limit, op].iter().any(|t| t.comparator.is_some())
-            || token::is_absent(limit.threshold)
-        {
+        let (field, limit, op) = comparison(filter)?;
+        if field.idx != 0 || field.nsamples == 0 || !(0..field.nsamples).all(|i| field.uses(i)) {
             return None;
         }
         let setter = field.setter?;
@@ -75,8 +127,8 @@ impl ScalarFormat {
             id: field.hdr_id.try_into().ok()?,
             nsamples: field.nsamples,
             setter,
-            op: Cmp::from_op(op.op)?,
-            limit: limit.threshold,
+            op,
+            limit,
         })
     }
 
@@ -158,6 +210,44 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qual_matches_interpreter() -> anyhow::Result<()> {
+        let mut h = Header::parse(HEADER)?;
+        let mut rec = Record::new();
+        for op in ["=", "!=", "<", "<=", ">", ">="] {
+            for limit in ["0", "0.1", "20", "16777217", "1e3"] {
+                let expr = format!("QUAL{op}{limit}");
+                let fast = SiteFilter::init(&h, &expr)?;
+                let mut full = Filter::init(&h, &expr)?;
+                for qual in [
+                    ".", "0", "0.1", "0.0999", "20", "20.01", "16777217", "16777216", "1000", "-1",
+                    "nan", "inf",
+                ] {
+                    let mut line = format!("1\t1\t.\tC\tA\t{qual}\t.\t.\tDP\t1\t2\t3").into_bytes();
+                    vcf::parse(&mut h, &mut line, &mut rec)?;
+                    assert_eq!(
+                        fast.test_qual(rec.qual_raw()),
+                        Some(full.test(&h, &mut rec)?),
+                        "{expr} {qual}"
+                    );
+                }
+            }
+        }
+        for expr in [
+            "QUAL>20 && DP>3",
+            "QUAL=\".\"",
+            "20<QUAL",
+            "QUAL+1>20",
+            "FMT/DP>3",
+            "QUAL",
+        ] {
+            if let Ok(filter) = SiteFilter::init(&h, expr) {
+                assert_eq!(filter.test_qual(30.0), None, "{expr}");
             }
         }
         Ok(())

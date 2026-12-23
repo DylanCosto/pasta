@@ -25,6 +25,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   times as fast on reads with base modifications.
 - pasta: `sam::io::writer::write_u8_array` writes the values of a `B:C` array.
 - `ntools checksum` copies no records and decodes bases faster.
+- `vtools view` and `filter` copy a VCF line that would be written as it was read, and parse only the
+  fields that the expression names. From VCF to VCF on one thread, `-i 'QUAL>20'` is 2.6 to 3.2 times
+  as fast, filters on an INFO or FORMAT field 1.4 to 1.9 times, and `view` without a filter 3.5 times
+  on calls of one sample. The output is the same.
+- pasta: `vcf::Verbatim` recognizes lines that `vcf::format_record` would write as they are.
 - VCF lines with one sample parse faster: `vtools view` of long-read calls
   takes 15-26% less time.
 - `vtools filter --threads` evaluates expressions and sets FILTER on worker
