@@ -45,9 +45,11 @@ fn check(src: &[u8]) {
     let mut decoded = RecordBuf::default();
     let result = borrowed.decode_into(&mut decoded);
     let converted = RecordBuf::try_from_alignment_record(&HEADER, &borrowed);
-    assert_eq!(
-        result.is_ok(),
-        converted.is_ok(),
+    // Only the decoder needs the NUL at the end of the name. HTSlib adds a missing one.
+    let name_len = usize::from(src[8]);
+    let has_nul = name_len > 0 && src.get(31 + name_len) == Some(&0);
+    assert!(
+        result.is_ok() == converted.is_ok() || !has_nul,
         "decoding ({:?}) and converting ({:?})",
         result.err(),
         converted.err()

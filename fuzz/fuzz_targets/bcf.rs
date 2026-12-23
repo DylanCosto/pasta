@@ -74,6 +74,12 @@ fuzz_target!(|src: &[u8]| {
             assert_eq!(actual, expected, "allele counts");
         }
 
+        // A few bytes can declare millions of samples without values. As in HTSlib, writers
+        // reject them.
+        if record.sample_count() != HEADER.sample_count() {
+            continue;
+        }
+
         let text = format(&record);
         assert!(text == without_simd(|| format(&record)), "without SIMD");
 
