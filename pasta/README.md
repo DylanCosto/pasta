@@ -19,13 +19,12 @@ Add [pasta-hts](https://crates.io/crates/pasta-hts) to `Cargo.toml` and import i
 
 ```toml
 [dependencies]
-pasta = { package = "pasta-hts", version = "0.10.0" }
+pasta = { package = "pasta-hts", version = "0.11.0" }
 ```
 
 ## Choosing a scan
 
-The APIs below are in the source checkout, pending release. Run the
-[scan example](examples/scan.rs) from the workspace root.
+Run the [scan example](examples/scan.rs) from the workspace root.
 
 ```sh
 cargo run --release -p pasta-hts --example scan -- alignments long-reads.bam 8

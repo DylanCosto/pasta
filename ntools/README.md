@@ -7,7 +7,7 @@ produce the same results as samtools 1.24 while being faster, especially with th
 
 ```sh
 # From crates.io
-cargo install --locked ntools --version 0.10.0
+cargo install --locked ntools --version 0.11.0
 
 # Or from the root of this repository
 cargo install --locked --path ntools
@@ -430,8 +430,8 @@ adds N threads in both tools.
 ### Long reads
 
 17,077 Nanopore reads (307 MB BAM) and 15,634 PacBio HiFi reads (123 MB BAM), with BAM written at
-level 1 by both tools, on a CPU with AVX2. This is the source in this repository, ahead of release
-0.10.0. With `-@ 8`, medians of 7 runs (`view -C`: 5):
+level 1 by both tools. This is ntools 0.11.0, on a CPU with AVX2. With `-@ 8`, medians of 7 runs
+(`view -C`: 5):
 
 | Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
