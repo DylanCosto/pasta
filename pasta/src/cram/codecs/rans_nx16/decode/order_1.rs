@@ -17,6 +17,10 @@ use crate::cram::{
 /// larger shift would only let a few bytes of malformed input allocate and fill tens of MiB.
 const MAX_BITS: u32 = 12;
 
+/// The most bytes a frequency table takes: the alphabet, of at most two bytes a symbol, and a
+/// frequency of at most 4096, or a run of zeros, in two for each pair of symbols.
+const MAX_TABLE_SIZE: usize = 2 * (ALPHABET_SIZE + 1) + 2 * ALPHABET_SIZE * ALPHABET_SIZE;
+
 /// Each context has a row of `1 << bits` entries at `offsets[context]`.
 /// The compact layout shares one empty row at the beginning. In a
 /// direct table each context up to the last populated one has a row
@@ -241,6 +245,14 @@ fn read_frequencies(src: &mut &[u8], extra: Option<usize>) -> io::Result<(Tables
     let tables = if is_compressed {
         let uncompressed_size = read_uint7_as(src)?;
         let compressed_size = read_uint7_as(src)?;
+
+        if uncompressed_size > MAX_TABLE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid rANS Nx16 frequency table",
+            ));
+        }
+
         let mut compressed_data = split_off(src, compressed_size)?;
         let mut dst = vec![0; uncompressed_size];
         order_0::decode(&mut compressed_data, &mut dst, STATE_COUNT)?;

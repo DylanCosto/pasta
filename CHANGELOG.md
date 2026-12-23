@@ -5,6 +5,13 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- A malformed CRAM block no longer crashes the CRAM reader or takes far more memory than the size
+  in its header. The size that rANS, arithmetic-coded, fqzcomp, and name-tokenized data declares
+  must be that of its block, chunks of striped data must have their share of it, and striped data
+  cannot be nested.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added

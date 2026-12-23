@@ -86,7 +86,7 @@ I17_08765:2:124:45613:16161#9\0\
 
         for level in [1, 5] {
             let input = encode(src, level)?;
-            let output = decode(&input)?;
+            let output = decode(&input, src.len())?;
 
             assert_eq!(output, src, "level {level}");
         }

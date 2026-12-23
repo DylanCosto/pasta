@@ -58,15 +58,21 @@ impl<'c> Block<'c> {
                 lzma::decode(self.src, &mut dst)?;
                 Ok(Cow::from(dst))
             }
-            CompressionMethod::Rans4x8 => rans_4x8::decode(self.src).map(Cow::from),
+            CompressionMethod::Rans4x8 => {
+                rans_4x8::decode(self.src, self.uncompressed_size).map(Cow::from)
+            }
             CompressionMethod::RansNx16 => {
                 rans_nx16::decode(self.src, self.uncompressed_size).map(Cow::from)
             }
             CompressionMethod::AdaptiveArithmeticCoding => {
                 aac::decode(self.src, self.uncompressed_size).map(Cow::from)
             }
-            CompressionMethod::Fqzcomp => fqzcomp::decode(self.src).map(Cow::from),
-            CompressionMethod::NameTokenizer => name_tokenizer::decode(self.src).map(Cow::from),
+            CompressionMethod::Fqzcomp => {
+                fqzcomp::decode(self.src, self.uncompressed_size).map(Cow::from)
+            }
+            CompressionMethod::NameTokenizer => {
+                name_tokenizer::decode(self.src, self.uncompressed_size).map(Cow::from)
+            }
         }
     }
 }

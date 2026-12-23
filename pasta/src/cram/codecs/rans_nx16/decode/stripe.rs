@@ -16,6 +16,13 @@ pub(super) fn decode(src: &mut &[u8], uncompressed_size: usize) -> io::Result<Ve
         .zip(uncompressed_sizes)
         .map(|(compressed_size, uncompressed_size)| {
             let buf = split_off(src, compressed_size)?;
+
+            // Encoders do not stripe a chunk again. A few bytes a level would otherwise nest
+            // deeply enough to overflow the stack.
+            if super::read_flags(&mut &*buf)?.is_striped() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "nested stripes"));
+            }
+
             super::decode(buf, uncompressed_size)
         })
         .collect::<io::Result<_>>()?;
@@ -123,5 +130,40 @@ mod tests {
         let actual = transpose(&chunks, 13);
         let expected = b"aA1bB2cC3dD4e";
         assert_eq!(actual, expected);
+    }
+
+    /// A chunk that says it is another size than its share, which was written past the end of
+    /// the output, is an error, and so is a chunk that is itself striped.
+    #[test]
+    fn test_decode_with_invalid_chunks() {
+        // Two chunks, stored as they are, of two and one bytes, then of two each.
+        let chunks = |second: &[u8]| {
+            let first = [0x20, 0x02, b'n', b'd'];
+            let mut src = vec![0x02, first.len() as u8, second.len() as u8];
+            src.extend(first);
+            src.extend(second);
+            src
+        };
+
+        let src = chunks(&[0x20, 0x01, b'l']);
+        assert_eq!(decode(&mut &src[..], 3).unwrap(), b"nld");
+
+        let src = chunks(&[0x20, 0x02, b'l', b's']);
+        assert!(matches!(
+            decode(&mut &src[..], 3),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // A stripe of one chunk, nested.
+        let mut src = vec![0x20, 0x03, b'n', b'd', b'l'];
+
+        for _ in 0..2 {
+            src.splice(0..0, [0x18, 0x01, src.len() as u8]);
+        }
+
+        assert!(matches!(
+            decode(&mut &src[1..], 3),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
     }
 }

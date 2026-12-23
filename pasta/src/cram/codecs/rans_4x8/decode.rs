@@ -8,8 +8,19 @@ use self::header::read_header;
 use super::{ALPHABET_SIZE, LOWER_BOUND, Order, STATE_COUNT};
 use crate::cram::io::reader::num::{read_u8, read_u32_le};
 
-pub fn decode(mut src: &[u8]) -> io::Result<Vec<u8>> {
+/// Decodes a stream of `expected_size` bytes.
+///
+/// A few bytes can declare any size and decode to it, so nothing is allocated for one that is
+/// not the size expected.
+pub fn decode(mut src: &[u8], expected_size: usize) -> io::Result<Vec<u8>> {
     let (order, _, uncompressed_size) = read_header(&mut src)?;
+
+    if uncompressed_size != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "rANS 4x8 size mismatch",
+        ));
+    }
 
     let mut dst = vec![0; uncompressed_size];
 
@@ -268,7 +279,7 @@ mod tests {
             0x25, 0x31, 0x80, 0x03,
         ];
 
-        let actual = decode(&src)?;
+        let actual = decode(&src, 7)?;
         assert_eq!(actual, expected);
 
         Ok(())
@@ -286,9 +297,21 @@ mod tests {
             0x02, 0x28, 0x00, 0x01, 0x02, 0x28, 0x00, 0x01, 0x02, 0x60, 0x00, 0x02,
         ];
 
-        let actual = decode(&src)?;
+        let actual = decode(&src, 7)?;
         assert_eq!(actual, expected);
 
         Ok(())
+    }
+
+    /// A stream that says it is another size than the block, which can be any size at no cost,
+    /// is an error before anything is allocated for it.
+    #[test]
+    fn test_decode_with_another_size() {
+        let src = [0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00];
+
+        assert!(matches!(
+            decode(&src, 7),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
     }
 }

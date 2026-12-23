@@ -22,10 +22,18 @@ mod tests {
     #[test]
     fn test_decode_htscodecs_fixtures() -> io::Result<()> {
         let qual = include_bytes!("fixtures/qual.bin");
-        assert_eq!(decode(include_bytes!("fixtures/r4x8-qual-o0.bin"))?, qual);
-        assert_eq!(decode(include_bytes!("fixtures/r4x8-qual-o1.bin"))?, qual);
-        assert!(decode(include_bytes!("fixtures/r4x8-big-o1.bin"))? == sparse(70001, 2048, 4));
-        assert!(decode(include_bytes!("fixtures/r4x8-wide-o0.bin"))? == sparse(4099, 16, 32));
+        assert_eq!(
+            decode(include_bytes!("fixtures/r4x8-qual-o0.bin"), qual.len())?,
+            qual
+        );
+        assert_eq!(
+            decode(include_bytes!("fixtures/r4x8-qual-o1.bin"), qual.len())?,
+            qual
+        );
+        assert!(
+            decode(include_bytes!("fixtures/r4x8-big-o1.bin"), 70001)? == sparse(70001, 2048, 4)
+        );
+        assert!(decode(include_bytes!("fixtures/r4x8-wide-o0.bin"), 4099)? == sparse(4099, 16, 32));
         Ok(())
     }
 
@@ -61,8 +69,8 @@ mod tests {
                     .map(|i| (255 - (i * 17 + i / 256) % alphabet) as u8)
                     .collect();
                 let encoded = encode(Order::One, &src)?;
-                assert_eq!(decode(&encoded)?, src);
-                assert!(decode(&encoded[..encoded.len() - 1]).is_err());
+                assert_eq!(decode(&encoded, n)?, src);
+                assert!(decode(&encoded[..encoded.len() - 1], n).is_err());
             }
         }
         Ok(())
@@ -75,7 +83,7 @@ mod tests {
 
         for order in options {
             let compressed_data = encode(order, src)?;
-            let uncompressed_data = decode(&compressed_data)?;
+            let uncompressed_data = decode(&compressed_data, src.len())?;
             assert_eq!(uncompressed_data, src);
         }
 
