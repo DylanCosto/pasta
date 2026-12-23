@@ -123,7 +123,7 @@ where
 
             match self.reader.read_container(&mut container) {
                 Ok(0) => self.is_done = true,
-                Ok(_) => match check_slice_count(&container) {
+                Ok(_) => match check_compression_header(&container) {
                     // A container without slices is passed over on the next pass.
                     Ok(()) => self.container = Some((Arc::new(container), 0)),
                     Err(e) => {
@@ -292,11 +292,13 @@ impl Decoder {
     }
 }
 
-/// Checks a container without slices, which no job does, as [`Reader::records`] would.
-fn check_slice_count(container: &Container) -> io::Result<()> {
+/// Checks the compression header of a container without slices, which no job reads, as
+/// [`Reader::records`] would.
+///
+/// That it has no records was checked when it was read.
+fn check_compression_header(container: &Container) -> io::Result<()> {
     if container.slice_count() == 0 {
         container.compression_header()?;
-        RecordCount::default().finish(container.header().record_count())?;
     }
 
     Ok(())
@@ -350,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn a_container_without_its_slices_is_an_error() -> io::Result<()> {
+    fn the_compression_header_of_a_container_without_slices_is_checked() -> io::Result<()> {
         let data = marked_data()?;
         let mut reader = Reader::new(&data[..]);
         let header = reader.read_header()?;
@@ -358,17 +360,19 @@ mod tests {
         reader.read_container(&mut container)?;
 
         container.header.landmarks.clear();
+        container.header.record_count = 0;
 
-        // The file ends without an EOF container.
-        for (record_count, expected) in [
-            (0, io::ErrorKind::UnexpectedEof),
-            (2, io::ErrorKind::InvalidData),
+        // The file ends without an EOF container, which is found only after a valid header.
+        for (mask, expected) in [
+            (0x00, io::ErrorKind::UnexpectedEof),
+            (0xff, io::ErrorKind::InvalidData),
         ] {
-            container.header.record_count = record_count;
+            let mut blocks = container.src().to_vec();
+            blocks[8] ^= mask;
 
             let mut src = Vec::new();
-            write_header(&mut src, container.header(), container.src().len())?;
-            src.extend_from_slice(container.src());
+            write_header(&mut src, container.header(), blocks.len())?;
+            src.extend(blocks);
 
             let mut reader = Reader::new(&src[..]);
             let e = reader.records(&header).next().unwrap().unwrap_err();
