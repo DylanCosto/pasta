@@ -5,6 +5,10 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `fuzz/` has fuzz targets for the readers. See [CONTRIBUTING.md](CONTRIBUTING.md#fuzzing).
+
 ### Fixed
 
 - A malformed CRAM block no longer crashes the CRAM reader or takes far more memory than the size

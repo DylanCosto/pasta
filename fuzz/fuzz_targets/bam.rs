@@ -1,0 +1,167 @@
+//! BAM records: every way to read a stream gives the same records and the same kind of error,
+//! and a record reads the same borrowed, owned and decoded, with SIMD and without.
+//!
+//! The first byte picks the buffer size; the rest is the records, as they are in a BAM file
+//! once decompressed. A record that says it is longer than what is left ends there instead, so
+//! that the fuzzer gets past the length of the last one.
+
+#![no_main]
+
+use std::{io::BufReader, num::NonZero, sync::LazyLock};
+
+use libfuzzer_sys::fuzz_target;
+use pasta::{
+    bam::{self, RecordRef},
+    fuzzing::without_simd,
+    sam::{
+        self, Header,
+        alignment::{Record, RecordBuf, io::Write as _},
+    },
+};
+use pasta_fuzz::{collect, visit};
+
+static HEADER: LazyLock<Header> = LazyLock::new(|| {
+    "@HD\tVN:1.6\n@SQ\tSN:sq0\tLN:100000\n@SQ\tSN:sq1\tLN:2147483647\n"
+        .parse()
+        .expect("a valid header")
+});
+
+fn sam(record: &dyn Record) -> Option<Vec<u8>> {
+    let mut writer = sam::io::Writer::new(Vec::new());
+    writer.write_alignment_record(&HEADER, record).ok()?;
+    Some(writer.into_inner())
+}
+
+fn encode(record: &dyn Record) -> Option<Vec<u8>> {
+    let mut writer = bam::io::Writer::from(Vec::new());
+    writer.write_alignment_record(&HEADER, record).ok()?;
+    Some(writer.into_inner())
+}
+
+fn check(src: &[u8]) {
+    let borrowed = RecordRef::new(src).expect("a checked record");
+    let _ = format!("{borrowed:?}");
+
+    let mut decoded = RecordBuf::default();
+    let result = borrowed.decode_into(&mut decoded);
+    let converted = RecordBuf::try_from_alignment_record(&HEADER, &borrowed);
+    assert_eq!(
+        result.is_ok(),
+        converted.is_ok(),
+        "decoding ({:?}) and converting ({:?})",
+        result.err(),
+        converted.err()
+    );
+
+    let text = sam(&borrowed);
+    assert!(text == without_simd(|| sam(&borrowed)), "SAM without SIMD");
+
+    let bytes = encode(&borrowed);
+    assert!(
+        bytes == without_simd(|| encode(&borrowed)),
+        "BAM without SIMD"
+    );
+
+    let Ok(converted) = converted else {
+        return;
+    };
+
+    // `assert_eq` would not do for a NaN.
+    assert_eq!(format!("{decoded:?}"), format!("{converted:?}"));
+    assert!(text == sam(&decoded), "SAM of the decoded record");
+    assert!(bytes == encode(&decoded), "BAM of the decoded record");
+
+    // What is written reads back as what was read.
+    if let Some(bytes) = bytes {
+        let again = RecordRef::new(&bytes[4..]).expect("a written record");
+        let mut dst = RecordBuf::default();
+        again.decode_into(&mut dst).expect("a written record");
+        assert_eq!(format!("{dst:?}"), format!("{decoded:?}"), "a round trip");
+    }
+
+    if let Some(text) = text {
+        let mut reader = sam::io::Reader::new(&text[..]);
+        let mut dst = RecordBuf::default();
+
+        if reader.read_record_buf(&HEADER, &mut dst).is_ok() {
+            assert_eq!(sam(&dst).as_deref(), Some(&text[..]), "SAM read back");
+        }
+    }
+}
+
+/// Shortens the first record that is too long to what there is of it.
+fn fit(src: &[u8]) -> Vec<u8> {
+    let mut dst = src.to_vec();
+    let mut i = 0;
+
+    while let Some(len) = dst.get(i..i + 4) {
+        let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
+        let rest = dst.len() - i - 4;
+
+        if len > rest {
+            dst[i..i + 4].copy_from_slice(&(rest as u32).to_le_bytes());
+            break;
+        }
+
+        i += 4 + len;
+    }
+
+    dst
+}
+
+fuzz_target!(|input: &[u8]| {
+    let Some((&options, src)) = input.split_first() else {
+        return;
+    };
+
+    let src = if options & 1 == 0 {
+        fit(src)
+    } else {
+        src.to_vec()
+    };
+    let capacity = 1 + usize::from(options >> 1);
+    let reader = || bam::io::Reader::from(BufReader::with_capacity(capacity, &src[..]));
+
+    let expected = collect(reader().records().map(|r| r.map(|r| r.as_ref().to_vec())));
+
+    let visited = visit(|seen| {
+        reader().for_each_record(|r| {
+            seen.push(r.as_ref().to_vec());
+            Ok(())
+        })
+    });
+    assert_eq!(visited, expected, "for_each_record");
+
+    let cores = visit(|seen| {
+        reader().for_each_core(|r| {
+            seen.push((r.flags(), r.sequence_len(), r.template_length()));
+            Ok(())
+        })
+    });
+    assert_eq!(cores.1, expected.1, "for_each_core");
+    assert!(cores.0.iter().copied().eq(expected.0.iter().map(|src| {
+        let r = RecordRef::new(src).expect("a checked record");
+        (r.flags(), r.sequence().len(), r.template_length())
+    })));
+
+    if options & 6 == 6 {
+        let folded = visit(|seen| {
+            reader().fold_records(
+                NonZero::new(2).expect("nonzero"),
+                |part: &mut Vec<_>, r| {
+                    part.push(r.as_ref().to_vec());
+                    Ok(())
+                },
+                |part| {
+                    seen.extend(part);
+                    Ok(())
+                },
+            )
+        });
+        assert_eq!(folded, expected, "fold_records");
+    }
+
+    for record in &expected.0 {
+        check(record);
+    }
+});

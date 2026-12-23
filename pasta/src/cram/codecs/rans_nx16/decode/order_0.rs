@@ -74,7 +74,7 @@ fn try_decode_simd<const N: usize>(
         return Ok(false);
     };
 
-    if chunks.len() < SIMD_MIN_ROUNDS || !std::arch::is_x86_feature_detected!("avx2") {
+    if chunks.len() < SIMD_MIN_ROUNDS || !is_x86_feature_detected!("avx2") {
         return Ok(false);
     }
 

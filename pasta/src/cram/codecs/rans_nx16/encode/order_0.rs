@@ -126,7 +126,7 @@ fn try_encode_simd<const N: usize>(
         return false;
     };
 
-    if !std::arch::is_x86_feature_detected!("avx2") {
+    if !is_x86_feature_detected!("avx2") {
         return false;
     }
 

@@ -108,7 +108,7 @@ pub fn decode(src: &mut &[u8], dst: &mut [u8], state_count: usize) -> io::Result
     // cost of filling holes to half the output size and 256 KiB per
     // worker. Small blocks with sparse alphabets keep the compact table.
     #[cfg(target_arch = "x86_64")]
-    let extra = (state_count == 32 && std::arch::is_x86_feature_detected!("avx2"))
+    let extra = (state_count == 32 && is_x86_feature_detected!("avx2"))
         .then_some((dst.len() / 2).min(256 * 1024));
     #[cfg(not(target_arch = "x86_64"))]
     let extra = None;
@@ -199,7 +199,7 @@ fn try_decode_simd<const N: usize>(
         return Ok(false);
     };
 
-    if !std::arch::is_x86_feature_detected!("avx2") {
+    if !is_x86_feature_detected!("avx2") {
         return Ok(false);
     }
 

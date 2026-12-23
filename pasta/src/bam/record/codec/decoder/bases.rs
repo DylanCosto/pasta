@@ -60,7 +60,7 @@ fn decode_pairs(src: &[u8], dst: &mut [u8]) {
 /// it decoded (0 without SIMD). `src` holds at least `dst.len()` bases.
 #[cfg(target_arch = "x86_64")]
 fn decode_blocks(src: &[u8], dst: &mut [u8]) -> usize {
-    if dst.len() < BLOCK || !std::arch::is_x86_feature_detected!("ssse3") {
+    if dst.len() < BLOCK || !is_x86_feature_detected!("ssse3") {
         return 0;
     }
 

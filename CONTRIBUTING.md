@@ -33,6 +33,25 @@ The minimum supported Rust is 1.91.0, so code must build and pass clippy with it
 A change in behaviour should come with a test that states the right output, and with a line in
 [CHANGELOG.md](CHANGELOG.md) under `[Unreleased]`.
 
+## Fuzzing
+
+`fuzz/` has [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets for the readers, in a
+workspace of its own. They look for crashes, hangs, and memory blow-ups, and check that the ways to
+read the same data agree: with SIMD and without, on one thread and several, borrowed and owned,
+and written and read back. They need a nightly toolchain. From the repository's root:
+
+```sh
+cargo install --locked cargo-fuzz
+(cd fuzz && RUSTFLAGS=--cfg=fuzzing cargo run --example seeds -- corpus)
+cargo +nightly fuzz list
+cargo +nightly fuzz run cram_file -- -max_total_time=300 -rss_limit_mb=2048 -timeout=10
+```
+
+The second command writes small valid files to start from. A change to a reader should be followed
+by a few minutes of its target. An input that fails is saved in `fuzz/artifacts`;
+`cargo +nightly fuzz tmin` makes it smaller. Fix it with an ordinary test in the crate, as CI does
+not run the fuzzers.
+
 ## Releases
 
 A release tags one commit of `main` as `vX.Y.Z`. In the root `Cargo.toml`, set
