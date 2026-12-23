@@ -379,7 +379,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pasta-hts"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bit-vec",
  "bitflags",
@@ -553,9 +553,9 @@ dependencies = [
 
 [[package]]
 name = "zflate"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dd52a47184a4d1015625ad785b67bba594e7815b69ae0706001f4a0efc59154"
+checksum = "7bc2d23631af6fbddb95e69afc97ce3326647f7cf85bfd485b860cd1b2f6e335"
 
 [[package]]
 name = "zlib-rs"

@@ -5,12 +5,18 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
 ### Added
 
 - `fuzz/` has fuzz targets for the readers. See [CONTRIBUTING.md](CONTRIBUTING.md#fuzzing).
 
 ### Changed
 
+- zflate 1.2.0 compresses and decompresses BGZF and CRAM's gzip blocks. On x86-64 CPUs with AVX2,
+  reading BAM of long reads that ntools wrote is faster. BAM written at level 5 is 3% (Nanopore) and
+  7% (HiFi) smaller, and at level 1 as before. The compressed bytes of VCF.gz, BCF and `ntools bgzip`
+  change; what they decompress to does not.
 - `ntools coverage`, `depth` and `bedcov` count a read by the ends of its CIGAR operations when no
   threshold needs the quality of each base, not base by base.
 - `ntools stats` counts bases and qualities by cycle over many reads at a time, a block of cycles

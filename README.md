@@ -23,12 +23,12 @@ binaries, with SHA-256 checksums, for Linux x86_64 (`x86_64-linux`; glibc 2.28 o
 Ubuntu 18.10 and later) and macOS on Apple silicon (`aarch64-macos`):
 
 ```sh
-tar -xzf pasta-v0.11.0-x86_64-linux.tar.gz
-pasta-v0.11.0-x86_64-linux/ntools --version
+tar -xzf pasta-v0.12.0-x86_64-linux.tar.gz
+pasta-v0.12.0-x86_64-linux/ntools --version
 ```
 
 The macOS binaries are not signed: after downloading the archive with a browser, run
-`xattr -d com.apple.quarantine pasta-v0.11.0-aarch64-macos.tar.gz` before unpacking it.
+`xattr -d com.apple.quarantine pasta-v0.12.0-aarch64-macos.tar.gz` before unpacking it.
 
 Install [ntools](https://crates.io/crates/ntools) and [vtools](https://crates.io/crates/vtools)
 from crates.io with Rust 1.91 or newer.
@@ -156,13 +156,13 @@ codec. Its CRAM files are 6–7% larger.
 |---|---|---:|---:|---:|
 | `stats --threads 4` | Nanopore calls, 5.8 M records | 1.52 s | 0.295 s | **5.17x** |
 | `mpileup --threads 4` | Nanopore reads, 600 kb | 2.27 s | 0.596 s | **3.82x** |
-| `view` VCF.gz to VCF `--threads 4` | Nanopore calls, 5.8 M records | 3.21 s | 0.917 s | **3.50x** |
+| `view` VCF.gz to VCF `--threads 4` | Nanopore calls, 5.8 M records | 3.34 s | 0.489 s | **6.82x** |
 | `mpileup --threads 4` | HiFi reads, 600 kb | 1.61 s | 0.490 s | **3.28x** |
 | `sort -Ob` | Nanopore calls, 5.8 M records | 8.22 s | 5.32 s | **1.55x** |
 | `stats -s - --threads 4` | 1000 Genomes chr22, 500 samples | 8.58 s | 0.579 s | **14.82x** |
-| `view` VCF.gz to VCF `--threads 4` | 1000 Genomes chr22, 500 samples | 10.22 s | 0.313 s | **32.7x** |
+| `view` VCF.gz to VCF `--threads 4` | 1000 Genomes chr22, 500 samples | 10.69 s | 0.186 s | **57.4x** |
 | `concat` 4 chunks `-Ob` | 1000 Genomes chr22, 500 samples | 3.28 s | 0.341 s | **9.61x** |
-| `view` VCF.gz to BCF `--threads 4` | 200,000 records of 1000 Genomes, 3,202 samples | 6.42 s | 0.785 s | **8.19x** |
+| `view` VCF.gz to BCF `--threads 4` | 200,000 records of 1000 Genomes, 3,202 samples | 6.62 s | 0.820 s | **8.07x** |
 | `merge -Ob --threads 4` | the same, sample halves | 6.97 s | 3.38 s | **2.06x** |
 
 ### How these were measured
@@ -170,7 +170,7 @@ codec. Its CRAM files are 6–7% larger.
 Times are wall time on Intel CPUs, with the same threads in both tools and the input in memory or
 the file cache. The long-read and noodles tables are from release 0.11.0, on a CPU with AVX2, with
 BAM written at level 1 on both sides. So are the larger files, from HG002 and HG003, and the bcftools
-rows, with VCF.gz and BCF written at level 5 on both sides. Whole genomes were last timed with ntools
+rows, with VCF.gz and BCF written at level 5 on both sides; the `view` rows there are from 0.12.0. Whole genomes were last timed with ntools
 0.2.0; those rows are in the ntools README.
 
 samtools, bcftools and noodles are level or faster in a few cases. Those and more results are in the
@@ -218,13 +218,14 @@ BGZF blocks and CRAM's gzip blocks are compressed and decompressed, and their CR
 [zflate](https://github.com/DylanCosto/zflate), a Rust port of libdeflate:
 
 - BAM (and compressed SAM) is written at level 1 unless a level is given. On x86-64 CPUs with
-  AVX2, `view -b` is 2.7–3 times as fast as at level 5, the default before: files of Nanopore reads are 2% larger, of HiFi reads no larger, and of Illumina reads 16%
-  larger. On other CPUs it is 1.6 times as fast, with files of long reads 10–11% larger. Give
-  level 5 or more (`-l`, or `--output-fmt-option level=5`) for smaller files.
-- VCF.gz and BCF, and `ntools bgzip`'s output, are written at level 6 (HTSlib's zlib-style 5), 5%
-  larger than at HTSlib's default, libdeflate's level 7: `ntools bgzip` is 1.3 times as fast as
-  HTSlib's single-threaded and 1.6 times at `-@ 8`, and vtools writes BCF and VCF.gz with
-  threads 1.1–1.4 times as fast as 0.2.0. `-O z6`, `-O b6` and `bgzip -l 6` give HTSlib's size.
+  AVX2, `view -b` is 2.8–3.2 times as fast as at level 5, the default before 0.11.0: files of long
+  reads are 5–6% larger, and of Illumina reads 16%. On other CPUs it is 1.6 times as fast, with files
+  of long reads 10–11% larger. Give level 5 or more (`--output-fmt-option level=5`, or `-l` in the
+  commands where samtools has it as the level) for smaller files.
+- VCF.gz and BCF, and `ntools bgzip`'s output, are written at level 6 (HTSlib's zlib-style 5). On VCF,
+  `ntools bgzip` is 1.3–1.9 times as fast as HTSlib's, on one thread and at `-@ 8`, and its files are
+  1–5% larger, as HTSlib's default is libdeflate's level 7. `-O z6`, `-O b6` and `bgzip -l 6` give
+  HTSlib's size.
 - Reading BAM is 7–13% faster than in 0.2.0, end to end (`view`, `flagstat`, `index`).
 
 Given levels keep their meaning: they map onto libdeflate's scale, which zflate keeps, as HTSlib
@@ -255,14 +256,14 @@ The [pasta-hts package](https://crates.io/crates/pasta-hts) exports the Rust lib
 
 ```toml
 [dependencies]
-pasta = { package = "pasta-hts", version = "0.11.0" }
+pasta = { package = "pasta-hts", version = "0.12.0" }
 ```
 
 For Git or path dependencies that follow the current source, add
 `package = "pasta-hts"` to the existing `pasta` dependency. Imports stay `pasta::`.
 Older revisions such as the v0.9.1 Git tag still use the package name `pasta`.
 
-See the [API documentation](https://docs.rs/pasta-hts/0.11.0/pasta/) and the
+See the [API documentation](https://docs.rs/pasta-hts/0.12.0/pasta/) and the
 [library README](pasta/README.md). The [changelog](CHANGELOG.md#unreleased)
 lists changes on the default branch that are pending release.
 
