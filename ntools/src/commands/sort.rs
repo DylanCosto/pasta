@@ -287,6 +287,26 @@ impl<'d> SortedRecords<'d> {
             temp_dir,
         };
 
+        // Borrow the records of a BAM file from the blocks. The reading thread spends most of its
+        // time copying them.
+        if let AlignmentReader::Bam(reader) = reader
+            && order != Order::TemplateCoordinate
+        {
+            reader.for_each_record(|record| -> anyhow::Result<()> {
+                if keep(&Rec::BamRef(record))? {
+                    sorted.chunk.push(record.as_ref());
+
+                    if sorted.chunk.size() >= memory_limit {
+                        sorted.spill()?;
+                    }
+                }
+
+                Ok(())
+            })?;
+
+            return Ok(sorted);
+        }
+
         let mut encoder = RawEncoder::new();
 
         // Template-coordinate keys depend on the header, so records carry them.

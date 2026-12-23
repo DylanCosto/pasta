@@ -83,6 +83,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   larger and of Illumina reads 16% larger. On other CPUs it is 1.6 times as fast, with files of
   long reads 10–11% larger. VCF.gz, BCF, their indexes and `ntools bgzip` stay at level 6.
 - `vtools convert --threads` writes its gzipped text outputs at level 6, not 5.
+- `ntools view` from CRAM to BAM at level 1 gives half of the workers to decoding, not a
+  quarter: with `-@ 8`, 1.6 times as fast on Nanopore and Illumina reads and 1.2 times on HiFi.
+- `ntools sort` and `collate` copy most records of a BAM file once, not twice, as they read them.
+- zflate 1.1.0 compresses and decompresses. On x86-64 CPUs with AVX2 and BMI2, commands that
+  mostly decompress BAM are 1.1–1.2 times as fast.
 - `ntools view -c` uses a packed BAI for supported region counts. For
   repeated queries the CLI can retain up to 128 decoded BGZF blocks
   (8 MiB) to avoid inflating overlapping long reads again.
