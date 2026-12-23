@@ -58,11 +58,15 @@ fuzz_target!(|src: &[u8]| {
             .collect();
         bstr::join("\n", lines)
     };
-    assert_eq!(
-        normalize(&again.to_vcf_text()).as_bstr(),
-        normalize(&text).as_bstr(),
-        "a header written again"
-    );
+
+    // The first line is added twice unless it is the version. Also as in HTSlib.
+    if text.starts_with(b"##fileformat=") {
+        assert_eq!(
+            normalize(&again.to_vcf_text()).as_bstr(),
+            normalize(&text).as_bstr(),
+            "a header written again"
+        );
+    }
 
     // Genotypes that the header declares as another type are read as that, but written as genotypes.
     let has_odd_genotypes = text

@@ -53,13 +53,14 @@ fn read(src: &[u8]) -> Option<(Header, Outcome<Vec<u8>>)> {
     Some((header, records))
 }
 
-/// Whether the records are the same. Before an error, the readers give as many of the slice's or
-/// container's records as they have decoded.
+/// Whether the records are the same up to an error, which both must have. The readers check and
+/// decode a slice or container in a different order, so that the number of records before the
+/// error, and which of several errors comes first, can differ.
 fn agree(a: &Outcome<Vec<u8>>, b: &Outcome<Vec<u8>>) -> bool {
-    if a.1.is_none() {
-        a.0 == b.0
-    } else {
-        a.0.iter().zip(&b.0).all(|(a, b)| a == b)
+    match (&a.1, &b.1) {
+        (None, None) => a.0 == b.0,
+        (Some(_), Some(_)) => a.0.iter().zip(&b.0).all(|(a, b)| a == b),
+        _ => false,
     }
 }
 
@@ -87,7 +88,6 @@ fuzz_target!(|input: &[u8]| {
                     .records(&header)
                     .map(|r| r.and_then(|r| write(&header, &r))),
             );
-            assert_eq!(records.1, expected.1, "records");
             assert!(agree(&records, &expected), "records");
         }
         2 => {
@@ -98,7 +98,6 @@ fuzz_target!(|input: &[u8]| {
                     .multithreaded_records(&header, workers)
                     .map(|r| r.and_then(|r| write(&header, &r))),
             );
-            assert_eq!(records.1, expected.1, "multithreaded_records");
             assert!(agree(&records, &expected), "multithreaded_records");
         }
         3 => {
