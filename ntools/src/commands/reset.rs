@@ -20,6 +20,19 @@ use crate::{
 /// The 4-bit code of each base's complement (`seqi_rc`).
 const COMPLEMENT: [u8; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
 
+/// The reverse complement of two packed bases.
+static REVERSE_COMPLEMENT_PAIRS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+
+    while i < 256 {
+        table[i] = (COMPLEMENT[i & 0xf] << 4) | COMPLEMENT[i >> 4];
+        i += 1;
+    }
+
+    table
+};
+
 /// Tags removed by default: alignment-specific ones.
 const ALIGNMENT_TAGS: [&[u8; 2]; 15] = [
     b"AS", b"CC", b"CG", b"CP", b"H1", b"H2", b"HI", b"H0", b"IH", b"MC", b"MD", b"MQ", b"NM",
@@ -256,8 +269,6 @@ fn output_header(input: &sam::Header, args: &Args) -> anyhow::Result<sam::Header
     Ok(parser.finish())
 }
 
-/// Resets one record into `dst`; returns `false` for records that are dropped (secondary and
-/// supplementary).
 /// What happens to the duplicate flag (`--dupflag` keeps it).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Duplicates {
@@ -265,6 +276,26 @@ enum Duplicates {
     Keep,
 }
 
+/// Appends the reverse complement of `len` bases, packed two to a byte.
+fn reverse_complement(bases: &[u8], len: usize, dst: &mut Vec<u8>) {
+    let pair = |b: u8| REVERSE_COMPLEMENT_PAIRS[usize::from(b)];
+
+    if len.is_multiple_of(2) {
+        dst.extend(bases.iter().rev().map(|&b| pair(b)));
+    } else {
+        // The last byte has one base, so each byte of the result comes from two of the source.
+        dst.extend(
+            bases
+                .windows(2)
+                .rev()
+                .map(|w| pair((w[0] << 4) | (w[1] >> 4))),
+        );
+        dst.push(pair(bases[0] >> 4) & 0xf0);
+    }
+}
+
+/// Resets one record into `dst`; returns `false` for records that are dropped (secondary and
+/// supplementary).
 fn reset(
     src: &[u8],
     filter: &TagFilter,
@@ -296,7 +327,6 @@ fn reset(
     let qual_start = seq_start + len.div_ceil(2);
     let aux_start = qual_start + len;
 
-    let code = |i: usize| (src[seq_start + i / 2] >> (4 * (1 - i % 2))) & 0xf;
     let reverse = flags & FLAG_REVERSE != 0;
 
     if reverse {
@@ -317,17 +347,16 @@ fn reset(
     dst.extend_from_slice(&0i32.to_le_bytes());
     dst.extend_from_slice(&src[32..32 + l_name]);
 
-    let bases: Vec<u8> = if reverse {
-        (0..len)
-            .rev()
-            .map(|i| COMPLEMENT[usize::from(code(i))])
-            .collect()
-    } else {
-        (0..len).map(code).collect()
-    };
+    let bases = &src[seq_start..qual_start];
 
-    for pair in bases.chunks(2) {
-        dst.push((pair[0] << 4) | pair.get(1).copied().unwrap_or(0));
+    if reverse {
+        reverse_complement(bases, len, dst);
+    } else {
+        dst.extend_from_slice(bases);
+
+        if len % 2 == 1 {
+            *dst.last_mut().expect("there is a base") &= 0xf0;
+        }
     }
 
     let qualities = &src[qual_start..aux_start];
@@ -392,6 +421,25 @@ mod tests {
         assert!(parse_tag_list(&mut tags, "XAYB").is_err());
         assert!(parse_tag_list(&mut tags, "X").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_reverse_complement() {
+        for len in 1..20 {
+            let codes: Vec<u8> = (0..len as u8).map(|i| (i * 7 + 3) % 16).collect();
+            let pack = |codes: &[u8]| -> Vec<u8> {
+                let pair = |c: &[u8]| (c[0] << 4) | c.get(1).copied().unwrap_or(0);
+                codes.chunks(2).map(pair).collect()
+            };
+            let expected: Vec<u8> = codes
+                .iter()
+                .rev()
+                .map(|&c| COMPLEMENT[usize::from(c)])
+                .collect();
+            let mut actual = Vec::new();
+            reverse_complement(&pack(&codes), len, &mut actual);
+            assert_eq!(actual, pack(&expected), "{len} bases");
+        }
     }
 
     #[test]

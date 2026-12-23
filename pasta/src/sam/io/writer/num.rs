@@ -77,8 +77,8 @@ pub(crate) fn append_u8_array(dst: &mut Vec<u8>, values: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Format one bounded chunk at a time for streaming writers.
-pub(crate) fn write_u8_array<W: Write>(writer: &mut W, values: &[u8]) -> io::Result<()> {
+/// Writes a comma and the decimal digits of each value, as in a `B:C` array (such as `ML`).
+pub fn write_u8_array<W: Write>(writer: &mut W, values: &[u8]) -> io::Result<()> {
     const CHUNK: usize = 1024;
     let mut buf = [0; 4 * CHUNK];
     for chunk in values.chunks(CHUNK) {
