@@ -123,6 +123,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - BAM folds copy split records straight into batches. Nearby BAM queries
   can share a bounded window of decoded BGZF blocks.
 - BGZF readers reuse result channels, and writers recycle output buffers.
+- Writing CRAM is faster (1.2–1.3x as fast for long reads on one core), with the same output:
+  run-length encoding uses AVX2 where the CPU has it, trials of large blocks try gzip on a
+  sample first, and order-1 rANS is not run on small blocks its tables alone would enlarge.
+- The bases of a CRAM record are rebuilt at once when read through
+  `sam::alignment::record::Sequence::iter`, 1.3–1.7x as fast for whole records.
 - CRAM rANS Nx16 decodes short runs in batches on AVX2-capable x86-64
   processors, with the scalar decoder retained for other CPUs.
 - Parallel CRAM folds recycle compressed input buffers across containers.

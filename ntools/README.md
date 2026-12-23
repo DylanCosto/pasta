@@ -431,13 +431,13 @@ adds N threads in both tools.
 
 17,077 Nanopore reads (307 MB BAM) and 15,634 PacBio HiFi reads (123 MB BAM), with BAM written at
 level 1 by both tools, on a CPU with AVX2. This is the source in this repository, ahead of release
-0.10.0. With `-@ 8`, medians of 7 runs:
+0.10.0. With `-@ 8`, medians of 7 runs (`view -C`: 5):
 
 | Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
 | `view -b` (BAM to BAM) | 0.66 s | 0.28 s | **2.34x** | 0.33 s | 0.14 s | **2.34x** |
 | `view -b` (CRAM to BAM) | 0.90 s | 0.54 s | **1.66x** | 0.41 s | 0.18 s | **2.24x** |
-| `view -C` (BAM to CRAM) | 6.45 s | 1.94 s | **3.32x** | 6.08 s | 1.62 s | **3.75x** |
+| `view -C` (BAM to CRAM) | 6.70 s | 2.10 s | **3.18x** | 5.99 s | 1.56 s | **3.85x** |
 | `view` (BAM to SAM) | 0.27 s | 0.13 s | **2.04x** | 0.11 s | 0.072 s | **1.56x** |
 | `sort` | 0.84 s | 0.47 s | **1.81x** | 0.44 s | 0.26 s | **1.68x** |
 | `coverage` | 2.50 s | 1.10 s | **2.28x** | 1.75 s | 0.64 s | **2.75x** |
@@ -446,13 +446,13 @@ level 1 by both tools, on a CPU with AVX2. This is the source in this repository
 | `index` | 0.16 s | 0.12 s | **1.38x** | 0.079 s | 0.060 s | **1.32x** |
 | `depth` | 0.30 s | 0.22 s | **1.33x** | 0.22 s | 0.16 s | **1.39x** |
 
-On one core, medians of 3 runs:
+On one core, medians of 3 runs (`view -C`: 5):
 
 | Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
 | `view -b` (BAM to BAM) | 4.46 s | 2.07 s | **2.15x** | 2.12 s | 1.00 s | **2.12x** |
 | `view -b` (CRAM to BAM) | 5.36 s | 2.59 s | **2.07x** | 2.32 s | 0.88 s | **2.63x** |
-| `view -C` (BAM to CRAM) | 11.94 s | 11.92 s | 1.00x | 8.49 s | 7.68 s | **1.11x** |
+| `view -C` (BAM to CRAM) | 12.38 s | 11.04 s | **1.12x** | 8.40 s | 6.75 s | **1.24x** |
 | `view` (BAM to SAM) | 1.72 s | 0.94 s | **1.83x** | 0.59 s | 0.43 s | **1.35x** |
 | `sort` | 4.90 s | 2.39 s | **2.05x** | 2.29 s | 1.15 s | **1.99x** |
 | `coverage` | 2.59 s | 1.14 s | **2.27x** | 1.75 s | 0.63 s | **2.75x** |
@@ -499,7 +499,6 @@ at `-@ 8`, at its default level 6, for a file 5% larger than HTSlib's default.
 
 ### Where samtools is faster
 
-- Writing CRAM 3.1 of Nanopore reads on one core is level with samtools (1.00x above).
 - Writing CRAM 3.0 (`view -C`) single-threaded is level with samtools: on the 35x short reads of
   chr20 (1.1 GB BAM), 57.0 s against 56.8 s (CRAM 3.1: 56.7 s against 63.9 s; at `-@ 16`, 4.0 s
   and 3.9 s against 12.2 s and 12.3 s).

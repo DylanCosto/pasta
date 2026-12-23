@@ -272,32 +272,31 @@ chr22 with 3,202 samples as VCF.gz and BCF (77 MB and 59 MB).
 | CRAM 3.1 to BAM | Nanopore | 6.36 s | 6.70 s | 2.62 s | **2.43x** | **2.56x** |
 | CRAM 3.1 to BAM | HiFi | 1.66 s | 2.07 s | 0.91 s | **1.82x** | **2.28x** |
 | CRAM 3.1 to BAM | Illumina | 3.81 s | 4.49 s | 2.52 s | **1.51x** | **1.78x** |
-| Read CRAM 3.1, base by base | Nanopore |  | 4.10 s | 2.50 s |  | **1.64x** |
-| Read CRAM 3.1, base by base | HiFi |  | 1.10 s | 1.27 s |  | 0.87x |
-| Read CRAM 3.1, base by base | Illumina |  | 2.67 s | 2.79 s |  | 0.96x |
-| BAM to CRAM | Nanopore |  | 8.74 s | 6.93 s |  | **1.26x** |
-| BAM to CRAM | HiFi |  | 2.17 s | 2.80 s |  | 0.77x |
-| BAM to CRAM | Illumina |  | 6.13 s | 5.58 s |  | **1.10x** |
+| Read CRAM 3.1, base by base | Nanopore |  | 3.81 s | 1.89 s |  | **2.01x** |
+| Read CRAM 3.1, base by base | HiFi |  | 0.80 s | 0.71 s |  | **1.12x** |
+| Read CRAM 3.1, base by base | Illumina |  | 2.54 s | 2.12 s |  | **1.20x** |
+| BAM to CRAM | Nanopore |  | 8.68 s | 5.92 s |  | **1.47x** |
+| BAM to CRAM | HiFi |  | 2.09 s | 2.00 s |  | 1.04x |
+| BAM to CRAM | HiFi, 2.2 GB BAM |  | 31.8 s | 26.6 s |  | **1.19x** |
+| BAM to CRAM | Illumina |  | 6.59 s | 5.44 s |  | **1.21x** |
 | BCF to VCF | Variants |  | 77.5 s | 0.69 s |  | **112x** |
 | Read every genotype, BCF | Variants |  | 36.6 s | 0.67 s |  | **55x** |
 | Read every genotype, VCF.gz | Variants |  | 36.5 s | 1.47 s |  | **25x** |
 | VCF.gz to BCF | Variants | 75.3 s | 73.1 s | 3.89 s | **19.4x** | **18.8x** |
 
 - pasta counts with `for_each_core`, or `ParallelReader::fold_flags` with threads, and turns CRAM into
-  BAM with `Record::encode_bam_record`. Passing CRAM records to `bam::io::Writer` instead takes about 2–4
-  times as long as `encode_bam_record`, before compression.
+  BAM with `Record::encode_bam_record`. Passing CRAM records to `bam::io::Writer` instead takes
+  1.4–2.4 times as long as `encode_bam_record`, counting decoding but not compression.
 - BAM sizes at level 1: Nanopore 317 MB (pasta), 444 MB (noodles) and 345 MB (+ libdeflate); HiFi
   120, 189 and 133 MB; Illumina 187, 232 and 172 MB.
 - CRAM sizes: Nanopore 203 MB (pasta, CRAM 3.1) and 216 MB (noodles, CRAM 3.0); HiFi 42 and 44 MB;
-  Illumina 59 and 74 MB.
+  Illumina 59 and 74 MB; the 2.2 GB HiFi BAM 688 and 739 MB.
 - Memory: turning CRAM into BAM takes 18–26 MB in pasta and 31–102 MB in noodles.
 
-### Where noodles is faster
+### Where noodles is as fast
 
-- Writing CRAM of HiFi reads (0.77x), with files 6% larger.
-- Reading every base and quality of HiFi CRAM through the generic `sam::alignment::Record` accessors
-  (0.87x), and of Illumina CRAM (0.96x).
-- With libdeflate, BAM to SAM of Illumina reads is level (0.99x).
+Nowhere by more than noise on these files. With libdeflate, BAM to SAM of Illumina reads is level
+(0.99x), and BAM to CRAM of the small HiFi file nearly so (1.04x).
 
 ## Changes from noodles
 

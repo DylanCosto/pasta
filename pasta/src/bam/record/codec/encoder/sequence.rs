@@ -2,10 +2,8 @@ use std::io;
 
 use crate::sam::alignment::record::{Sequence, SequenceRef};
 
-use super::num::{write_u8, write_u32_le};
-use crate::bam::record::codec::bases::{append_packed as write_raw_sequence, pack_bases};
-
-const EQ: u8 = b'=';
+use super::num::write_u32_le;
+use crate::bam::record::codec::bases::append_packed as write_raw_sequence;
 
 pub(super) fn write_length(dst: &mut Vec<u8>, base_count: usize) -> io::Result<()> {
     let n =
@@ -37,7 +35,7 @@ pub(super) fn write_sequence(
     match sequence {
         SequenceRef::FourBitPacked(s) => write_four_bit_packed_sequence(dst, s.as_ref()),
         SequenceRef::Raw(s) => write_raw_sequence(dst, s),
-        SequenceRef::Sequence(s) => write_generic_sequence(dst, s)?,
+        SequenceRef::Sequence(s) => write_generic_sequence(dst, &*s),
     }
 
     Ok(())
@@ -47,26 +45,22 @@ fn write_four_bit_packed_sequence(dst: &mut Vec<u8>, src: &[u8]) {
     dst.extend(src);
 }
 
-fn write_generic_sequence<S>(dst: &mut Vec<u8>, sequence: S) -> io::Result<()>
+/// Writes a sequence that lends no slice of its bases, which many can append faster than they can
+/// iterate over them.
+fn write_generic_sequence<S>(dst: &mut Vec<u8>, sequence: &S)
 where
-    S: Sequence,
+    S: Sequence + ?Sized,
 {
-    let mut bases = sequence.iter();
-
-    while let Some(l) = bases.next() {
-        // § 4.2.3 "SEQ and QUAL encoding" (2021-06-03): "When `l_seq` is odd the bottom 4 bits of
-        // the last byte are undefined, but we recommend writing these as zero."
-        let r = bases.next().unwrap_or(EQ);
-        let n = pack_bases(l, r);
-        write_u8(dst, n);
-    }
-
-    Ok(())
+    let mut bases = Vec::with_capacity(sequence.len());
+    sequence.append_to(&mut bases);
+    write_raw_sequence(dst, &bases);
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::sam::alignment::record_buf::Sequence as SequenceBuf;
+    use crate::{
+        bam::record::codec::bases::pack_bases, sam::alignment::record_buf::Sequence as SequenceBuf,
+    };
 
     use super::*;
 

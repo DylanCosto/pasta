@@ -23,7 +23,7 @@ use self::{
 };
 use super::{
     Context, Record, ReferenceBases,
-    compression::{Choice, Compressor, Method, QualityLayout, Trial},
+    compression::{Attempt, Choice, Compressor, Method, QualityLayout, Trial},
 };
 use crate::cram::container::{Header, ReferenceSequenceContext, block::ContentType};
 
@@ -225,19 +225,20 @@ pub fn encode_container(
 
 /// Compressing a block with one of a trial's methods (see [`choose_compression`]).
 pub struct TrialJob {
+    trial: Trial,
     method: Method,
     src: Arc<Vec<u8>>,
     read_lengths: Option<Arc<[usize]>>,
 }
 
 impl TrialJob {
-    /// Compresses the block, or returns `None` if the method cannot.
-    pub fn run(&self) -> Option<Vec<u8>> {
+    /// Compresses the block, unless the method cannot or clearly loses.
+    pub fn run(&self) -> Attempt {
         let quality_layout = QualityLayout {
             read_lengths: self.read_lengths.as_deref(),
         };
 
-        self.method.encode(&self.src, &quality_layout)
+        self.trial.attempt(&self.method, &self.src, &quality_layout)
     }
 }
 
@@ -289,6 +290,7 @@ impl Choosing {
                         let src = Arc::new(mem::take(src));
 
                         jobs.extend(trial.methods().map(|method| TrialJob {
+                            trial,
                             method,
                             src: Arc::clone(&src),
                             read_lengths: slice.read_lengths.clone(),
@@ -309,7 +311,7 @@ impl Choosing {
 
     /// Learns from the results of the jobs [`Self::step`] returned, in order. Does nothing when no
     /// trials are pending.
-    pub fn end_trials(&mut self, compressor: &mut Compressor, results: Vec<Option<Vec<u8>>>) {
+    pub fn end_trials(&mut self, compressor: &mut Compressor, results: Vec<Attempt>) {
         if self.trials.is_empty() {
             return;
         }

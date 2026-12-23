@@ -12,9 +12,9 @@ bcftools-compatible command-line tools, inspired by [noodles](https://github.com
 Built for long reads, and fast ([details](#performance)):
 
 - **Against samtools**, on Nanopore and HiFi reads with 8 threads: BAM to BAM **2.3x** as fast, BAM to
-  CRAM **3.3–3.8x**, CRAM to BAM **1.7–2.2x**, sorting **1.7–1.8x**, `coverage` **2.3–2.8x**.
-- **Against noodles**: BAM to BAM **1.9–2.1x** as fast, CRAM to BAM **1.8–2.4x**, and VCF and BCF with
-  thousands of samples **19–112x**.
+  CRAM **3.2–3.8x**, CRAM to BAM **1.7–2.2x**, sorting **1.7–1.8x**, `coverage` **2.3–2.8x**.
+- **Against noodles**: BAM to BAM **1.9–2.1x** as fast, CRAM to BAM **1.8–2.4x**, BAM to CRAM
+  **1.2–1.5x**, and VCF and BCF with thousands of samples **19–112x**.
 
 ## Install
 
@@ -96,7 +96,7 @@ ntools is faster than samtools 1.24 at every command below. With 8 threads (`-@ 
 |---|---:|---:|---:|---:|---:|---:|
 | `view -b` (BAM to BAM) | 0.66 s | 0.28 s | **2.34x** | 0.33 s | 0.14 s | **2.34x** |
 | `view -b` (CRAM to BAM) | 0.90 s | 0.54 s | **1.66x** | 0.41 s | 0.18 s | **2.24x** |
-| `view -C` (BAM to CRAM) | 6.45 s | 1.94 s | **3.32x** | 6.08 s | 1.62 s | **3.75x** |
+| `view -C` (BAM to CRAM) | 6.70 s | 2.10 s | **3.18x** | 5.99 s | 1.56 s | **3.85x** |
 | `view` (BAM to SAM) | 0.27 s | 0.13 s | **2.04x** | 0.11 s | 0.072 s | **1.56x** |
 | `sort` | 0.84 s | 0.47 s | **1.81x** | 0.44 s | 0.26 s | **1.68x** |
 | `coverage` | 2.50 s | 1.10 s | **2.28x** | 1.75 s | 0.64 s | **2.75x** |
@@ -106,8 +106,8 @@ ntools is faster than samtools 1.24 at every command below. With 8 threads (`-@ 
 | `depth` | 0.30 s | 0.22 s | **1.33x** | 0.22 s | 0.16 s | **1.39x** |
 
 On one thread, `view -b` and `sort` are still twice as fast, `coverage` 2.3–2.8 times and
-`flagstat` 1.3 times. BAM to CRAM is level for Nanopore reads and 1.1 times as fast for HiFi. Whole
-genomes, with `-@ 16`:
+`flagstat` 1.3 times. BAM to CRAM is 1.1 times as fast for Nanopore reads and 1.2 times for HiFi.
+Whole genomes, with `-@ 16`:
 
 | Command | Input | samtools | ntools | Speedup |
 |---|---|---:|---:|---:|
@@ -131,6 +131,9 @@ row. One thread unless the row says otherwise:
 | VCF.gz to BCF | 1000 Genomes, 3,202 samples | 73.1 s | 3.89 s | **18.8x** |
 | CRAM to BAM | Nanopore | 6.36 s | 2.62 s | **2.43x** |
 | CRAM to BAM | HiFi | 1.66 s | 0.91 s | **1.82x** |
+| BAM to CRAM | Nanopore | 8.68 s | 5.92 s | **1.47x** |
+| BAM to CRAM | HiFi, 2.2 GB BAM | 31.8 s | 26.6 s | **1.19x** |
+| BAM to CRAM | HiFi, 123 MB BAM | 2.09 s | 2.00 s | 1.04x |
 | BAM to BAM | Nanopore | 4.39 s | 2.10 s | **2.09x** |
 | BAM to BAM | HiFi | 1.94 s | 1.03 s | **1.88x** |
 | BAM to BAM, 8 threads | Nanopore | 0.57 s | 0.28 s | **2.00x** |
@@ -144,7 +147,7 @@ row. One thread unless the row says otherwise:
 
 With the codec noodles uses by default, reading BAM with pasta is 1.8–2 times as fast. pasta's BAM
 files of long reads are also smaller at the same level: noodles' are 9–58% larger, depending on the
-codec. noodles is faster at writing CRAM of HiFi reads, 2.17 s against 2.80 s, with files 6% larger.
+codec. Its CRAM files are 6–7% larger.
 
 ### vtools against bcftools
 

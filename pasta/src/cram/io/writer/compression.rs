@@ -5,6 +5,9 @@
 //! candidate method compresses the block and the smallest result is kept; the method that does
 //! best on average (weighted slightly in favor of faster methods) is then used alone until the
 //! next trial. Methods that keep losing by a wide margin stop being tried.
+//!
+//! Unlike HTSlib, trials of large blocks try gzip on a sample first, and on the whole block only if
+//! it comes close to rANS there.
 
 use std::{collections::HashMap, io};
 
@@ -183,6 +186,16 @@ const TRIALS: i32 = 3;
 /// A method is dropped after this many trials in a row losing by this much in total.
 const MAX_FAILS: i32 = 4;
 const MAX_DELTA: f64 = 0.20;
+
+/// Trials of blocks at least this long try gzip on a sample first ([`Trial::attempt`]).
+const MIN_SAMPLED_LEN: usize = 1 << 20;
+/// The sample is this many pieces, spread evenly over the block, of this many bytes.
+const SAMPLE_PIECES: usize = 4;
+const SAMPLE_PIECE_LEN: usize = 96 << 10;
+/// Gzip is not tried on the whole block when it takes more than this many times what rANS does on
+/// the sample. rANS writes tables that weigh more on a sample than on a block, which favors gzip
+/// here, as does this margin.
+const MAX_SAMPLE_RATIO: f64 = 1.15;
 
 /// rANS Nx16 interleaves 32 states for blocks at least this large, unless they are striped
 /// (HTSlib's `SIMD_AUTO`).
@@ -521,6 +534,18 @@ pub(crate) struct Trial {
     level: u8,
 }
 
+/// What one of a trial's methods gave (see [`Trial::attempt`]).
+#[derive(Debug)]
+pub(crate) enum Attempt {
+    /// The compressed block.
+    Encoded(Vec<u8>),
+    /// The method lost clearly on a sample, from which it would compress the block to about this
+    /// many bytes.
+    Lost(f64),
+    /// The method cannot compress the block.
+    Failed,
+}
+
 /// The compressed sizes of a trial's block, for [`Compressor::end_trial`].
 #[derive(Debug)]
 pub(crate) struct TrialSizes([f64; METHOD_COUNT]);
@@ -545,20 +570,73 @@ impl Trial {
             })
     }
 
+    /// Compresses `src` with `method`, one of [`Self::methods`].
+    ///
+    /// Gzip is by far the slowest of the default methods, and quality scores, the largest blocks,
+    /// are data it rarely wins on. So on large blocks it has to come close to the trial's rANS
+    /// methods on a sample first. This depends on nothing but the block and the trial, so it is
+    /// the same whichever thread each method runs on.
+    pub(crate) fn attempt(
+        &self,
+        method: &Method,
+        src: &[u8],
+        quality_layout: &QualityLayout<'_>,
+    ) -> Attempt {
+        if matches!(method.method, GZIP | GZIP_1)
+            && src.len() >= MIN_SAMPLED_LEN
+            && let Some(size) = self.losing_size(method, src, quality_layout)
+        {
+            return Attempt::Lost(size);
+        }
+
+        method
+            .encode(src, quality_layout)
+            .map_or(Attempt::Failed, Attempt::Encoded)
+    }
+
+    /// Returns about how many bytes `method` compresses `src` to, if it clearly loses to one of
+    /// the trial's rANS methods on a sample of it.
+    fn losing_size(
+        &self,
+        method: &Method,
+        src: &[u8],
+        quality_layout: &QualityLayout<'_>,
+    ) -> Option<f64> {
+        let sample = sample(src);
+        let sampled_size = |method: Method| {
+            let data = method.encode(&sample, quality_layout)?;
+            Some(data.len() as f64)
+        };
+
+        let rans_size = self
+            .methods()
+            .filter(|m| matches!(m.method, RANS1 | RANS_PR1 | RANS_PR193))
+            .filter_map(sampled_size)
+            .reduce(f64::min)?;
+        let size = sampled_size(*method)?;
+
+        (size > MAX_SAMPLE_RATIO * rans_size)
+            .then(|| size * (src.len() as f64 / sample.len() as f64))
+    }
+
     /// Returns the block of `src` with the smallest of `results` (what each of [`Self::methods`]
     /// gave, in order), or uncompressed if none is smaller, and the sizes for
     /// [`Compressor::end_trial`].
-    pub(crate) fn pick(&self, src: &[u8], results: Vec<Option<Vec<u8>>>) -> (Block, TrialSizes) {
+    pub(crate) fn pick(&self, src: &[u8], results: Vec<Attempt>) -> (Block, TrialSizes) {
         let mut sizes = [f64::from(u32::MAX); METHOD_COUNT];
         let mut best: (usize, usize, Option<Vec<u8>>) = (RAW, src.len(), None);
 
-        for (method, data) in self.methods().zip(results) {
-            if let Some(data) = data {
-                sizes[method.method] = data.len() as f64;
+        for (method, attempt) in self.methods().zip(results) {
+            match attempt {
+                Attempt::Encoded(data) => {
+                    sizes[method.method] = data.len() as f64;
 
-                if data.len() < best.1 {
-                    best = (method.method, data.len(), Some(data));
+                    if data.len() < best.1 {
+                        best = (method.method, data.len(), Some(data));
+                    }
                 }
+                Attempt::Lost(size) => sizes[method.method] = size,
+                Attempt::Failed => {}
             }
         }
 
@@ -575,6 +653,17 @@ impl Trial {
 
         (block, TrialSizes(sizes))
     }
+}
+
+/// Returns pieces of `src`, spread evenly over it. It must be at least [`MIN_SAMPLED_LEN`] long.
+fn sample(src: &[u8]) -> Vec<u8> {
+    const { assert!(SAMPLE_PIECES * SAMPLE_PIECE_LEN <= MIN_SAMPLED_LEN) };
+
+    src.chunks(src.len() / SAMPLE_PIECES)
+        .take(SAMPLE_PIECES)
+        .flat_map(|chunk| &chunk[..SAMPLE_PIECE_LEN])
+        .copied()
+        .collect()
 }
 
 /// What [`begin`] decided for a block.
@@ -978,6 +1067,50 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// On a large block, gzip is only tried in full where a sample shows that it may win.
+    #[test]
+    fn test_attempt_samples_gzip() {
+        let options = Options::default();
+        let mut compressor = Compressor::new(options);
+        let layout = QualityLayout { read_lengths: None };
+        let len = MIN_SAMPLED_LEN;
+
+        let Choice::Trial(trial) = compressor.choose(DataSeries::QualityScores.into(), len) else {
+            panic!("the first block is a trial");
+        };
+
+        let attempt = |src: &[u8], method| {
+            let method = trial.methods().find(|m| m.method == method).unwrap();
+            trial.attempt(&method, src, &layout)
+        };
+
+        // Independent, skewed symbols: entropy coding is all there is to gain.
+        let mut n = 1u32;
+        let scores: Vec<u8> = (0..len)
+            .map(|_| {
+                n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (n >> 16).leading_zeros() as u8
+            })
+            .collect();
+
+        for method in [GZIP, GZIP_1] {
+            let Attempt::Lost(size) = attempt(&scores, method) else {
+                panic!("method {method} loses on the sample");
+            };
+            let actual = encode(&options, method, 5, &scores, &layout).unwrap().len() as f64;
+            assert!((size / actual - 1.0).abs() < 0.05, "{size} for {actual}");
+
+            // A shorter block is compressed whole.
+            assert!(matches!(attempt(&scores[1..], method), Attempt::Encoded(_)));
+        }
+
+        assert!(matches!(attempt(&scores, RANS_PR1), Attempt::Encoded(_)));
+
+        // A long repeat, which only gzip finds.
+        let repeats = scores[..5000].repeat(len.div_ceil(5000));
+        assert!(matches!(attempt(&repeats, GZIP), Attempt::Encoded(_)));
     }
 
     #[test]
