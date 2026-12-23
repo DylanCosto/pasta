@@ -8,12 +8,16 @@ use super::Reader;
 use crate::{
     bgzf::{self, VirtualPosition},
     csi::BinningIndex,
-    util::ordered,
+    util::{ordered, threads},
 };
 
 // Amortize a seek, the shared BGZF block at each split, and any read-ahead
 // past the end. Leave enough work units to balance long, variable records.
 const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How many balanced ranges each worker gets on average. The last ones to finish leave workers
+/// idle, for longer if they are large or on a CPU with slow and fast cores.
+const RANGES_PER_WORKER: usize = 32;
 
 /// Processes a whole BAM file in parallel, including unplaced records.
 ///
@@ -86,7 +90,8 @@ where
     E: From<io::Error>,
 {
     let positions = starts(index, MIN_CHUNK_BYTES);
-    run(open, positions, workers, process, merge)
+    let window = |started| started * ordered::IN_FLIGHT_PER_WORKER;
+    run(open, positions, workers, window, process, merge)
 }
 
 /// Processes a whole BAM in larger chunks balanced by compressed byte count.
@@ -121,11 +126,12 @@ where
     E: From<io::Error>,
 {
     let positions = starts(index, MIN_CHUNK_BYTES);
+    let chunks = workers.get().saturating_mul(RANGES_PER_WORKER);
+    let positions = balance(positions, file_len, chunks);
     // Fit the plan in one ordered window. Slow ranges then cannot
     // prevent later ones from starting when other workers finish.
-    let chunks = workers.get().saturating_mul(ordered::IN_FLIGHT_PER_WORKER);
-    let positions = balance(positions, file_len, chunks);
-    run(open, positions, workers, process, merge)
+    let window = chunks.min(positions.len() + 1);
+    run(open, positions, workers, |_| window, process, merge)
 }
 
 // An unusually large gap in the index can fill the ordered window with
@@ -218,6 +224,7 @@ fn run<R, T, M, E>(
     open: impl Fn() -> io::Result<R> + Sync,
     positions: Vec<VirtualPosition>,
     workers: NonZeroUsize,
+    window: impl FnOnce(usize) -> usize,
     process: impl Fn(&mut Reader<IndexedChunk<'_, R>>) -> io::Result<T> + Sync,
     merge: M,
 ) -> Result<(), E>
@@ -228,9 +235,10 @@ where
     E: From<io::Error>,
 {
     let n = NonZeroUsize::new(positions.len() + 1).unwrap();
-    ordered::run(
+    ordered::run_in_window(
         workers.min(n),
-        None,
+        window,
+        None::<&threads::ReadyJobs>,
         |permits, tx| {
             let mut start = None;
             for (id, end) in positions.into_iter().map(Some).chain([None]).enumerate() {
