@@ -389,7 +389,8 @@ fn merge_headers(
     Ok((header, opened))
 }
 
-/// The output options, with the compression level from `-u`, `-1`, or `-l`.
+/// The output options, with the compression level from `-u`, `-1`, `-l`, or
+/// `--output-fmt-option`, which wins over the others, as in `view`.
 fn write_options(args: &Args, output: &Path) -> anyhow::Result<WriteOptions> {
     let format = args
         .output_format
@@ -406,7 +407,7 @@ fn write_options(args: &Args, output: &Path) -> anyhow::Result<WriteOptions> {
 
     Ok(WriteOptions {
         format,
-        level: output::parse_level(level)?,
+        level: output::parse_level(args.output_format_options.level(level)?)?,
         threads: args.threads,
         reference: args.reference.clone(),
         cram: args.output_format_options.cram()?,

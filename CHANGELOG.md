@@ -76,6 +76,18 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Changed
 
+- BAM and compressed SAM, and the CSI indexes of `ntools index -c`, are written at level 1
+  unless a level is given, not 5, for long reads: `CompressionLevel::default()` is 1, which the
+  library's `csi` and `tabix` writers follow. On x86-64 CPUs with AVX2
+  `view -b` is 2.7–3 times as fast, with files of Nanopore reads 2% larger, of HiFi reads no
+  larger and of Illumina reads 16% larger. On other CPUs it is 1.6 times as fast, with files of
+  long reads 10–11% larger. VCF.gz, BCF, their indexes and `ntools bgzip` stay at level 6.
+- `vtools convert --threads` writes its gzipped text outputs at level 6, not 5.
+- `ntools view` from CRAM to BAM at level 1 gives half of the workers to decoding, not a
+  quarter: with `-@ 8`, 1.6 times as fast on Nanopore and Illumina reads and 1.2 times on HiFi.
+- `ntools sort` and `collate` copy most records of a BAM file once, not twice, as they read them.
+- zflate 1.1.0 compresses and decompresses. On x86-64 CPUs with AVX2 and BMI2, commands that
+  mostly decompress BAM are 1.1–1.2 times as fast.
 - `ntools view -c` uses a packed BAI for supported region counts. For
   repeated queries the CLI can retain up to 128 decoded BGZF blocks
   (8 MiB) to avoid inflating overlapping long reads again.
@@ -111,6 +123,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - BAM folds copy split records straight into batches. Nearby BAM queries
   can share a bounded window of decoded BGZF blocks.
 - BGZF readers reuse result channels, and writers recycle output buffers.
+- Writing CRAM is faster (1.2–1.3x as fast for long reads on one core), with the same output:
+  run-length encoding uses AVX2 where the CPU has it, trials of large blocks try gzip on a
+  sample first, and order-1 rANS is not run on small blocks its tables alone would enlarge.
+- The bases of a CRAM record are rebuilt at once when read through
+  `sam::alignment::record::Sequence::iter`, 1.3–1.7x as fast for whole records.
 - CRAM rANS Nx16 decodes short runs in batches on AVX2-capable x86-64
   processors, with the scalar decoder retained for other CPUs.
 - Parallel CRAM folds recycle compressed input buffers across containers.
@@ -160,6 +177,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ### Fixed
 
+- `ntools sort` and `ntools merge` follow `--output-fmt-option level=N` for BAM and compressed
+  SAM. They ignored it.
 - `ntools view` shares one BGZF pool between compressed SAM input and
   BAM or compressed SAM output, reserving any record encoders first.
 - Whole-file CRAM readers and folds report inconsistent container and

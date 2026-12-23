@@ -566,7 +566,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
     let mut write_options = write_options?;
 
     // CRAM decoding and BGZF compression share the requested workers
-    // on a whole-file conversion. Most CPU time goes into deflate.
+    // on a whole-file conversion.
     // For stored blocks the merger can write directly without a queue.
     let mut share_cram = false;
     if let Decoding::Parallel(workers) = &mut decoding
@@ -581,9 +581,7 @@ pub fn run(mut args: Args) -> anyhow::Result<()> {
         if level == 0 {
             write_options.threads = 0;
         } else {
-            // Decode at least two containers concurrently. A single
-            // large container can otherwise starve all compressors.
-            workers.threads = n.div_ceil(4).max(2);
+            workers.threads = cram_decoders(n, level);
             write_options.threads = n - workers.threads;
             share_cram = true;
         }
@@ -1223,6 +1221,16 @@ fn add_fai_reference_sequences(header: &mut sam::Header, path: &Path) -> anyhow:
     }
 
     Ok(())
+}
+
+/// The workers of `n` that decode CRAM when the others compress BAM at `level`.
+///
+/// Level 1 takes less CPU time than decoding, and the levels above it more. Idle decoders help
+/// to compress, but not the reverse. At least two containers are decoded at once: a single large
+/// one can otherwise starve all compressors.
+fn cram_decoders(n: usize, level: u8) -> usize {
+    let share = if level == 1 { 2 } else { 4 };
+    n.div_ceil(share).max(2)
 }
 
 /// Reserve workers for SAM filtering and BAM encoding. The remaining
@@ -2224,6 +2232,13 @@ mod output_kind_tests {
             format,
             writes_header: true,
         }
+    }
+
+    #[test]
+    fn test_cram_decoders() {
+        let at = |level| [4, 5, 8, 16].map(|n| super::cram_decoders(n, level));
+        assert_eq!(at(1), [2, 3, 4, 8]);
+        assert_eq!(at(6), [2, 2, 2, 4]);
     }
 
     #[test]

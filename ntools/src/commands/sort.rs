@@ -193,7 +193,12 @@ pub fn run(args: Args) -> anyhow::Result<()> {
 
     let write_options = WriteOptions {
         format,
-        level: output::parse_level(if args.uncompressed { 0 } else { args.level })?,
+        // An explicit `--output-fmt-option level=N` wins over `-u` and `-l`, as in `view`.
+        level: output::parse_level(args.output_format_options.level(if args.uncompressed {
+            0
+        } else {
+            args.level
+        })?)?,
         threads: args.threads,
         reference: args.reference,
         cram: args.output_format_options.cram()?,
@@ -281,6 +286,26 @@ impl<'d> SortedRecords<'d> {
             threads,
             temp_dir,
         };
+
+        // Borrow the records of a BAM file from the blocks. The reading thread spends most of its
+        // time copying them.
+        if let AlignmentReader::Bam(reader) = reader
+            && order != Order::TemplateCoordinate
+        {
+            reader.for_each_record(|record| -> anyhow::Result<()> {
+                if keep(&Rec::BamRef(record))? {
+                    sorted.chunk.push(record.as_ref());
+
+                    if sorted.chunk.size() >= memory_limit {
+                        sorted.spill()?;
+                    }
+                }
+
+                Ok(())
+            })?;
+
+            return Ok(sorted);
+        }
 
         let mut encoder = RawEncoder::new();
 

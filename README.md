@@ -9,6 +9,13 @@ bcftools-compatible command-line tools, inspired by [noodles](https://github.com
 - [`ntools`](ntools): a samtools 1.24 replacement, with HTSlib's `bgzip`.
 - [`vtools`](vtools): a bcftools 1.24 replacement.
 
+Built for long reads, and fast ([details](#performance)):
+
+- **Against samtools**, on Nanopore and HiFi reads with 8 threads: BAM to BAM **2.3x** as fast, BAM to
+  CRAM **3.2–3.8x**, CRAM to BAM **1.7–2.2x**, sorting **1.7–1.8x**, `coverage` **2.3–2.8x**.
+- **Against noodles**: BAM to BAM **1.9–2.1x** as fast, CRAM to BAM **1.8–2.4x**, BAM to CRAM
+  **1.2–1.5x**, and VCF and BCF with thousands of samples **19–112x**.
+
 ## Install
 
 Each [release](https://github.com/DylanCosto/pasta/releases) has prebuilt `ntools` and `vtools`
@@ -81,48 +88,94 @@ CRAM references come from.
 
 ## Performance
 
-The [I/O benchmarks](benchmarks/README.md) exercise the library from a separate
-Cargo workspace and compare both CLIs with matched outputs. The
-[scan example](pasta/README.md#choosing-a-scan) shows how to select fields and
-reuse buffers in a downstream application.
+### ntools against samtools
 
-For multithreaded long-read input, start with the source checkout's
-`util::alignment::io::ParallelReader`. `fold_flags` handles FLAG and
-MAPQ across SAM, BAM and CRAM. `fold_records` lends native records
-to workers and merges results in input order. The
-[long-read examples](pasta/README.md#choosing-a-scan) include indexed
-scans and direct access to byte arrays in BAM and CRAM.
+ntools is faster than samtools 1.24 at every command below. With 8 threads (`-@ 8`), on long reads:
 
-The largest speedups, as wall time on a 24-vCPU Intel Xeon VM: ntools and vtools against samtools
-and bcftools 1.24, with the same threads in both tools, and the pasta library against
-[noodles](https://github.com/zaeleus/noodles) 0.119.0, single-threaded. The ntools rows were
-measured with ntools 0.2.0, which compressed with libdeflate as samtools does, the vtools rows
-with vtools 0.9.0, which compresses with zflate, at a lower level by default
-([Compression](#compression)), and the pasta rows with pasta 0.9.1:
+| Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `view -b` (BAM to BAM) | 0.66 s | 0.28 s | **2.34x** | 0.33 s | 0.14 s | **2.34x** |
+| `view -b` (CRAM to BAM) | 0.90 s | 0.54 s | **1.66x** | 0.41 s | 0.18 s | **2.24x** |
+| `view -C` (BAM to CRAM) | 6.70 s | 2.10 s | **3.18x** | 5.99 s | 1.56 s | **3.85x** |
+| `view` (BAM to SAM) | 0.27 s | 0.13 s | **2.04x** | 0.11 s | 0.072 s | **1.56x** |
+| `sort` | 0.84 s | 0.47 s | **1.81x** | 0.44 s | 0.26 s | **1.68x** |
+| `coverage` | 2.50 s | 1.10 s | **2.28x** | 1.75 s | 0.64 s | **2.75x** |
+| `flagstat` | 0.16 s | 0.12 s | **1.36x** | 0.078 s | 0.057 s | **1.37x** |
+| `view -c -q 30` | 0.16 s | 0.11 s | **1.42x** | 0.076 s | 0.054 s | **1.41x** |
+| `index` | 0.16 s | 0.12 s | **1.38x** | 0.079 s | 0.060 s | **1.32x** |
+| `depth` | 0.30 s | 0.22 s | **1.33x** | 0.22 s | 0.16 s | **1.39x** |
 
-| Tool | Command | Input | samtools/bcftools/noodles | ntools/vtools/pasta | Speedup |
-|---|---|---|---:|---:|---:|
-| ntools | `stats -@ 16` | HG002 PacBio Revio, whole genome (63 GB BAM) | 2,170 s | 294 s | 7.38x |
-| ntools | `view -c -@ 16` | HG003 35x Illumina, whole genome (14 GB CRAM 3.1) | 23.5 s | 5.1 s | 4.64x |
-| ntools | `flagstat -@ 16` | HG003 35x Illumina, whole genome (14 GB CRAM 3.1) | 30.4 s | 7.6 s | 4.02x |
-| ntools | `stats -@ 16` | HG003 35x Illumina, whole genome (44 GB BAM) | 1,441 s | 554 s | 2.60x |
-| ntools | `view` CRAM to BAM `-@ 16` | HG003 ONT R10.4.1, whole genome (69 GB CRAM) | 746 s | 445 s | 1.67x |
-| vtools | `stats -s - --threads 4` | 1000 Genomes chr22, 500 samples | 16.6 s | 1.3 s | 13.19x |
-| vtools | `view` VCF.gz to VCF `--threads 4` | 1000 Genomes chr22, 500 samples | 19.5 s | 1.6 s | 11.97x |
-| vtools | `concat` 4 chunks `-Ob` | 1000 Genomes chr22, 500 samples | 8.3 s | 0.7 s | 11.62x |
-| vtools | `view` VCF.gz to BCF `--threads 4` | 1000 Genomes chr22, 3,202 samples | 66.9 s | 8.4 s | 7.93x |
-| vtools | `merge -Ob --threads 4` | 1000 Genomes chr22, 3,202 samples (sample halves) | 72.6 s | 29.8 s | 2.44x |
-| pasta | BCF to VCF | 1000 Genomes chr22, 3,202 samples (200,000 records) | 81.4 s | 5.6 s | 14.58x |
-| pasta | VCF.gz to BCF | 1000 Genomes chr22, 3,202 samples (200,000 records) | 124.1 s | 9.1 s | 13.70x |
-| pasta | Read VCF.gz, all genotypes | 1000 Genomes chr22, 3,202 samples (200,000 records) | 58.6 s | 6.6 s | 8.92x |
-| pasta | Read BCF, all genotypes | 1000 Genomes chr22, 3,202 samples (200,000 records) | 20.3 s | 3.7 s | 5.50x |
-| pasta | Read CRAM 3.1 | 2 M HG003 Illumina reads, chr20 (34 MB CRAM) | 11.2 s | 3.7 s | 3.05x |
-| pasta | BAM to CRAM 3.0 | 2 M HG003 Illumina reads, chr20 (109 MB BAM) | 15.4 s | 6.5 s | 2.37x |
+On one thread, `view -b` and `sort` are still twice as fast, `coverage` 2.3–2.8 times and
+`flagstat` 1.3 times. BAM to CRAM is 1.1 times as fast for Nanopore reads and 1.2 times for HiFi.
+Whole genomes, with `-@ 16`:
 
-More rows, and the cases where samtools or bcftools is faster, are in the
-[ntools](ntools/README.md#performance) and [vtools](vtools/README.md#performance) READMEs, and
-every noodles row in the [pasta](pasta/README.md#performance) README, including reading BAM, where
-pasta is 1.02–1.11x as fast as noodles with its optional `libdeflate` feature.
+| Command | Input | samtools | ntools | Speedup |
+|---|---|---:|---:|---:|
+| `stats` | HG002 PacBio Revio (63 GB BAM) | 2,170 s | 294 s | **7.38x** |
+| `view -c` | HG003 35x Illumina (14 GB CRAM 3.1) | 23.5 s | 5.1 s | **4.64x** |
+| `flagstat` | HG003 35x Illumina (14 GB CRAM 3.1) | 30.4 s | 7.6 s | **4.02x** |
+| `stats` | HG003 35x Illumina (44 GB BAM) | 1,441 s | 554 s | **2.60x** |
+| `view -b` | HG003 Nanopore R10.4.1 (69 GB CRAM) | 746 s | 445 s | **1.67x** |
+
+### pasta against noodles
+
+The library against [noodles](https://github.com/zaeleus/noodles) 0.122.0, each through its fastest
+public API that we found. noodles has a choice of DEFLATE codecs; the faster one is shown for each
+row. One thread unless the row says otherwise:
+
+| Task | Data | noodles | pasta | Speedup |
+|---|---|---:|---:|---:|
+| BCF to VCF | 1000 Genomes, 3,202 samples | 77.5 s | 0.69 s | **112x** |
+| Read every genotype, BCF | 1000 Genomes, 3,202 samples | 36.6 s | 0.67 s | **55x** |
+| Read every genotype, VCF.gz | 1000 Genomes, 3,202 samples | 36.5 s | 1.47 s | **25x** |
+| VCF.gz to BCF | 1000 Genomes, 3,202 samples | 73.1 s | 3.89 s | **18.8x** |
+| CRAM to BAM | Nanopore | 6.36 s | 2.62 s | **2.43x** |
+| CRAM to BAM | HiFi | 1.66 s | 0.91 s | **1.82x** |
+| BAM to CRAM | Nanopore | 8.68 s | 5.92 s | **1.47x** |
+| BAM to CRAM | HiFi, 2.2 GB BAM | 31.8 s | 26.6 s | **1.19x** |
+| BAM to CRAM | HiFi, 123 MB BAM | 2.09 s | 2.00 s | 1.04x |
+| BAM to BAM | Nanopore | 4.39 s | 2.10 s | **2.09x** |
+| BAM to BAM | HiFi | 1.94 s | 1.03 s | **1.88x** |
+| BAM to BAM, 8 threads | Nanopore | 0.57 s | 0.28 s | **2.00x** |
+| BAM to BAM, 8 threads | HiFi | 0.26 s | 0.14 s | **1.85x** |
+| BAM to SAM | Nanopore | 1.48 s | 1.00 s | **1.47x** |
+| BAM to SAM | HiFi | 0.52 s | 0.47 s | **1.12x** |
+| Count reads, 8 threads | Nanopore | 0.14 s | 0.12 s | **1.22x** |
+| Count reads, 8 threads | HiFi | 0.067 s | 0.056 s | **1.20x** |
+| Count reads | Nanopore | 0.93 s | 0.91 s | 1.03x |
+| Count reads | HiFi | 0.42 s | 0.40 s | 1.06x |
+
+With the codec noodles uses by default, reading BAM with pasta is 1.8–2 times as fast. pasta's BAM
+files of long reads are also smaller at the same level: noodles' are 9–58% larger, depending on the
+codec. Its CRAM files are 6–7% larger.
+
+### vtools against bcftools
+
+| Command | Input | bcftools | vtools | Speedup |
+|---|---|---:|---:|---:|
+| `stats -s - --threads 4` | 1000 Genomes chr22, 500 samples | 16.6 s | 1.3 s | **13.2x** |
+| `view` VCF.gz to VCF `--threads 4` | 1000 Genomes chr22, 500 samples | 19.5 s | 1.6 s | **12.0x** |
+| `concat` 4 chunks `-Ob` | 1000 Genomes chr22, 500 samples | 8.3 s | 0.7 s | **11.6x** |
+| `view` VCF.gz to BCF `--threads 4` | 1000 Genomes chr22, 3,202 samples | 66.9 s | 8.4 s | **7.93x** |
+| `merge -Ob --threads 4` | 1000 Genomes chr22, 3,202 samples (sample halves) | 72.6 s | 29.8 s | **2.44x** |
+
+### How these were measured
+
+Times are wall time on Intel CPUs, with the same threads in both tools and the input in memory or
+the file cache. The long-read and noodles tables use the source in this repository, which is ahead of
+release 0.10.0, on a CPU with AVX2, with BAM written at level 1 on both sides. The whole-genome rows
+are from ntools 0.2.0 and the bcftools rows from vtools 0.9.0, at each tool's default level.
+
+samtools, bcftools and noodles are level or faster in a few cases. Those and more results are in the
+[ntools](ntools/README.md#performance), [vtools](vtools/README.md#performance) and
+[pasta](pasta/README.md#performance) READMEs. To measure your own files, see the
+[I/O benchmarks](benchmarks/README.md).
+
+For multithreaded long-read input in your own program, start with
+`util::alignment::io::ParallelReader`. `fold_flags` handles FLAG and MAPQ across SAM, BAM and CRAM.
+`fold_records` lends native records to workers and merges results in input order. The
+[long-read examples](pasta/README.md#choosing-a-scan) include indexed scans and direct access to byte
+arrays in BAM and CRAM.
 
 ## Commands
 
@@ -155,13 +208,12 @@ Each tool's README lists every option: [ntools](ntools/README.md#commands) and
 ## Compression
 
 BGZF blocks and CRAM's gzip blocks are compressed and decompressed, and their CRC32s computed, by
-[zflate](https://github.com/DylanCosto/zflate), a Rust port of libdeflate. On an Intel Xeon Gold
-5418Y:
+[zflate](https://github.com/DylanCosto/zflate), a Rust port of libdeflate:
 
-- BAM (and compressed SAM) is written at level 5 unless a level is given, under 1% larger than by
-  ntools 0.2.0, which wrote at libdeflate's level 6: `view -b` of long reads is 1.3 times as fast
-  as in 0.2.0 single-threaded and 1.2 times at `-@ 8`, and `sort -@ 4` and `markdup` of short
-  reads 1.5 and 1.7 times.
+- BAM (and compressed SAM) is written at level 1 unless a level is given. On x86-64 CPUs with
+  AVX2, `view -b` is 2.7–3 times as fast as at level 5, the default before: files of Nanopore reads are 2% larger, of HiFi reads no larger, and of Illumina reads 16%
+  larger. On other CPUs it is 1.6 times as fast, with files of long reads 10–11% larger. Give
+  level 5 or more (`-l`, or `--output-fmt-option level=5`) for smaller files.
 - VCF.gz and BCF, and `ntools bgzip`'s output, are written at level 6 (HTSlib's zlib-style 5), 5%
   larger than at HTSlib's default, libdeflate's level 7: `ntools bgzip` is 1.3 times as fast as
   HTSlib's single-threaded and 1.6 times at `-@ 8`, and vtools writes BCF and VCF.gz with

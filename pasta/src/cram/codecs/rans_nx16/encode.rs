@@ -108,7 +108,14 @@ pub fn encode(mut flags: Flags, src: &[u8]) -> io::Result<Vec<u8>> {
     } else {
         let ctx = order_1::build_context(&src, state_count)?;
         order_1::write_context(&mut dst, &ctx)?;
-        order_1::encode(&src, &ctx, state_count, &mut dst)?;
+
+        // A small block's table and states alone may be no fewer bytes than the block, which is
+        // then stored as it is, below, without encoding it.
+        if ctx.len() + state_count * size_of::<u32>() < src.len() {
+            order_1::encode(&src, &ctx, state_count, &mut dst)?;
+        } else {
+            dst.resize(start + src.len(), 0);
+        }
     }
 
     // As htscodecs does, data that codes to no fewer bytes is stored as it is.

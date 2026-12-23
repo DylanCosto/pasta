@@ -85,7 +85,7 @@ The default comparison uses noodles-bam 0.101.0, noodles-sam 0.96.0,
 noodles-bgzf 0.55.0 and
 libdeflater 1.27.1. The second probe uses noodles' default codec. Run it with
 `--bench benchmarks/target/pure/release`. Both use the same Pasta source.
-The benchmark lockfile resolves zflate 1.0.1. The CLI lockfile pins 1.0.0.
+Both lockfiles resolve zflate 1.1.0.
 
 To test a local zflate checkout with the same dependencies, run both builds
 with a Cargo path override. Pass the **absolute** source directory. Check
@@ -145,7 +145,7 @@ python3 benchmarks/run.py --bench benchmarks/target/release --csv benchmarks/res
     --bam long-reads.bam --bai long-reads.bam.bai --workers 4 16 --only bam-index-core bam-index-decode
 python3 benchmarks/run.py --bench benchmarks/target/release --csv benchmarks/results/selective.csv \
     --cram long-reads.cram --crai long-reads.cram.crai --workers 4 16 --only cram-select cram-indexed
-python3 benchmarks/write.py sorted.bam --levels 5 6 7 --csv benchmarks/results/write.csv
+python3 benchmarks/write.py sorted.bam --levels 1 5 6 7 --csv benchmarks/results/write.csv
 python3 benchmarks/write.py long-reads.bam --workers 4 --levels 1 6 --csv benchmarks/results/write-4.csv
 ```
 

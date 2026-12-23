@@ -53,7 +53,7 @@ if __name__ == "__main__":
     parser.add_argument("--before", type=Path)
     parser.add_argument("--csv", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=7)
-    parser.add_argument("--levels", type=int, nargs="+", default=[5, 6])
+    parser.add_argument("--levels", type=int, nargs="+", default=[1, 5, 6])
     parser.add_argument("--workers", type=int, default=0, help="compression workers (0 for serial)")
     args = parser.parse_args()
     if not 0 <= args.workers <= 256:
