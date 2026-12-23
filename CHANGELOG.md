@@ -13,6 +13,9 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   after another, which keeps the tables of long reads in the CPU cache.
 - Reading BAM with one BGZF worker is 4-9% faster on long reads, as one or two workers read up to
   16 blocks ahead. A thread that finds the job queue full runs a queued job rather than wait.
+- BAQ (`mpileup -f`, `calmd -r`) keeps five backward rows and, for a long read, about the square
+  root of its forward rows, not two whole matrices. A read that took tens of GB takes some hundred
+  MB. The backward pass goes through four rows at once, which is about 15% faster on long reads.
 - `ntools reset` reverse-complements two bases at a time and is up to 3.5 times as fast.
 - `ntools fastq -T` and `fasta -T` format byte arrays such as `ML` from a table, and are up to 4.6
   times as fast on reads with base modifications.

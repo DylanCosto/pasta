@@ -54,8 +54,6 @@ fn band_index(bw: i32, i: i32, k: i32) -> usize {
     ((k - x + 1) * 3) as usize
 }
 
-/// `probaln_glocal`, with the backward pass and MAP: fills `state` and `q` (each `query.len()`
-/// long). Returns `false` on invalid input.
 /// Allocates `len` zeros, or returns `None` if the allocation fails.
 fn zeroed(len: usize) -> Option<Vec<f64>> {
     let mut v = Vec::new();
@@ -64,6 +62,329 @@ fn zeroed(len: usize) -> Option<Vec<f64>> {
     Some(v)
 }
 
+/// The sizes and probabilities of one alignment.
+struct Model<'a> {
+    reference: &'a [u8],
+    query: &'a [u8],
+    qual: &'a [f32],
+    bw: i32,
+    /// The transition probabilities.
+    m: [f64; 9],
+}
+
+impl Model<'_> {
+    /// The emission probabilities of query base `i` (1-based) by reference base (0-4).
+    fn emissions(&self, i: i32) -> [f64; 8] {
+        let quality = f64::from(self.qual[(i - 1) as usize]);
+        let base = self.query[(i - 1) as usize];
+        let mut table = [1.0; 8];
+
+        if base <= 3 {
+            table[..4].fill(quality * EM);
+            table[usize::from(base)] = 1.0 - quality;
+        }
+
+        table
+    }
+
+    /// The first and last reference bases (1-based) in the band of row `i`.
+    fn band(&self, i: i32) -> (i32, i32) {
+        let l_ref = self.reference.len() as i32;
+        (1.max(i - self.bw), l_ref.min(i + self.bw))
+    }
+
+    /// Fills the forward row of query base `i` (from 2), all zeros, from the one before it and
+    /// that row's scaling factor. Returns the sum of its values: its own scaling factor.
+    fn forward_row(&self, i: i32, prev: &[f64], cur: &mut [f64], scale: f64) -> f64 {
+        let (bw, m) = (self.bw, &self.m);
+        let emissions = self.emissions(i);
+        let (beg, end) = self.band(i);
+        let mm = 1.0 / scale;
+
+        let xm = [
+            mm * m[0],
+            mm * m[3],
+            mm * m[6],
+            EI * mm * m[1],
+            EI * mm * m[4],
+        ];
+
+        let xi = band_index(bw, i, beg);
+        let yi = band_index(bw, i - 1, beg - 1);
+
+        let mut l_x0 = m[2] * cur[xi];
+        let mut l_x2 = m[8] * cur[xi + 2];
+        let mut sum = 0.0;
+
+        if beg <= end {
+            // Slices of the band, so that the loop runs without bounds checks: cell k of this row
+            // is `cur[j]`, and cells k - 1 and k of the previous row are `prev[j]` and `prev[j + 1]`.
+            let n = (end - beg + 1) as usize;
+            let refs = &self.reference[(beg - 1) as usize..end as usize];
+            let prev = &prev[yi..yi + 3 * (n + 1)].as_chunks::<3>().0[..=n];
+            let cur = &mut cur[xi..xi + 3 * n].as_chunks_mut::<3>().0[..n];
+
+            for j in 0..n {
+                let (y, y1, x) = (&prev[j], &prev[j + 1], &mut cur[j]);
+                let z0 = xm[0] * y[0];
+                let z1 = xm[1] * y[1];
+                let z2 = xm[2] * y[2];
+                let z3 = xm[3] * y1[0];
+                let z4 = xm[4] * y1[1];
+                x[0] = emissions[usize::from(refs[j] & 7)] * (z0 + z1 + z2);
+                x[1] = z3 + z4;
+                x[2] = l_x0 + l_x2;
+                sum += x[0] + x[1] + x[2];
+                l_x0 = m[2] * x[0];
+                l_x2 = m[8] * x[2];
+            }
+        }
+
+        sum
+    }
+
+    /// Fills the backward rows of `N` query bases, `i` and the ones before it, all zeros, from the
+    /// row after them, which comes first in `rows`. `scales` has the scaling factors of all rows.
+    ///
+    /// Each cell of a row waits for the one to its right, so going through several rows at once
+    /// keeps the processor busy. Row 1, which has no deletions, must be computed on its own.
+    fn backward_rows<const N: usize>(
+        &self,
+        i: i32,
+        rows: &mut [Vec<f64>; BACKWARD_ROWS + 1],
+        scales: &[f64],
+    ) {
+        let (bw, m) = (self.bw, self.m);
+        let l_ref = self.reference.len() as i32;
+        let e1 = EI * m[1];
+        let e4 = EI * m[4];
+        let query: [i32; N] = std::array::from_fn(|r| i - r as i32);
+
+        let emissions = query.map(|i| self.emissions(i + 1));
+        let n = query.map(|i| 1.0 / scales[i as usize]);
+        // The last value of each row before scaling, for its next cell.
+        let mut last = [0.0; N];
+
+        // The match and the insertion at reference base `k` in row `r`, from the insertion at `k`
+        // and the match at `k + 1` in the row after it. Nothing reads the deletions.
+        let has_deletions = N > 1 || i > 1;
+        let cell =
+            move |r: usize, base: Option<u8>, insertion: f64, matched: f64, last: &mut f64| {
+                // At the end of the reference, the emission is 0.
+                let e = base.map_or(0.0, |base| emissions[r][usize::from(base & 7)] * matched);
+                let x1 = e * m[3] + e4 * insertion;
+                let x0 = e * m[0] + e1 * insertion + m[2] * *last;
+                *last = if has_deletions {
+                    e * m[6] + m[8] * *last
+                } else {
+                    0.0
+                };
+                [x0 * n[r], x1 * n[r]]
+            };
+
+        // The cells at the ends of the band that not all rows have
+        let ends = |r: usize, from: i32, to: i32, rows: &mut [Vec<f64>], last: &mut f64| {
+            let (done, rest) = rows.split_at_mut(r + 1);
+            let (next, cur) = (&done[r], &mut rest[0]);
+
+            for k in (to..=from).rev() {
+                let at = band_index(bw, query[r] + 1, k);
+                let base = self.reference.get(k as usize).copied();
+                let matched = if base.is_some() { next[at + 3] } else { 0.0 };
+                let x = cell(r, base, next[at + 1], matched, last);
+                let at = band_index(bw, query[r], k);
+                cur[at..at + 2].copy_from_slice(&x);
+            }
+        };
+
+        // The cells that all rows have, with the next reference base
+        let from = self.band(query[N - 1]).1.min(l_ref - 1);
+        let to = self.band(i).0;
+
+        for r in 0..N {
+            let (beg, end) = self.band(query[r]);
+            ends(r, end, (from + 1).max(beg), &mut rows[..], &mut last[r]);
+        }
+
+        if to <= from {
+            let cells = (from - to + 1) as usize;
+            let refs = &self.reference[to as usize..=from as usize];
+            let at = |i: i32| band_index(bw, i, to);
+            // The matches at `k + 1` in each row but the last
+            let mut matches: [f64; N] = std::array::from_fn(|r| match r {
+                0 => 0.0,
+                _ => rows[r][at(query[r - 1]) + 3 * cells],
+            });
+            let (next, cur) = rows.split_first_mut().expect("there are several rows");
+            let start = at(i + 1) + 1;
+            let next = &next[start..start + 3 * cells].as_chunks::<3>().0[..cells];
+            let mut cur = cur.iter_mut();
+            let cur: [&mut [[f64; 3]]; N] = std::array::from_fn(|r| {
+                let row = cur.next().expect("there are `N` rows");
+                let start = at(query[r]);
+                &mut row[start..start + 3 * cells].as_chunks_mut::<3>().0[..cells]
+            });
+
+            for j in (0..cells).rev() {
+                let base = refs[j];
+                let [mut insertion, _, mut matched] = next[j];
+
+                for r in 0..N {
+                    let x = cell(r, Some(base), insertion, matched, &mut last[r]);
+                    cur[r][j][..2].copy_from_slice(&x);
+                    insertion = x[1];
+
+                    if r + 1 < N {
+                        matched = std::mem::replace(&mut matches[r + 1], x[0]);
+                    }
+                }
+            }
+        }
+
+        for r in 0..N {
+            let (beg, end) = self.band(query[r]);
+            ends(
+                r,
+                end.min(from).min(to - 1),
+                beg,
+                &mut rows[..],
+                &mut last[r],
+            );
+        }
+    }
+
+    /// The most likely state of query base `i`, and its phred-scaled probability of being wrong,
+    /// from its forward and backward rows.
+    fn most_likely_state(&self, i: i32, f: &[f64], b: &[f64], scale: f64) -> (i32, u8) {
+        let (beg, end) = self.band(i);
+        let mm = 1.0 / scale;
+        let (mut sum, mut max) = (0.0, 0.0);
+        let mut max_k = -1;
+
+        if beg <= end {
+            // Slices of the band, so that the loop runs without bounds checks.
+            let cells = (end - beg + 1) as usize;
+            let u = band_index(self.bw, i, beg);
+            let f = &f[u..u + 3 * cells].as_chunks::<3>().0[..cells];
+            let b = &b[u..u + 3 * cells].as_chunks::<3>().0[..cells];
+
+            for j in 0..cells {
+                let z1 = mm * f[j][0] * b[j][0];
+                let z2 = mm * f[j][1] * b[j][1];
+                let which = i32::from(z2 > z1);
+                let zm = if z2 > z1 { z2 } else { z1 };
+
+                if zm > max {
+                    max = zm;
+                    max_k = ((beg - 1 + j as i32) << 2) | which;
+                }
+
+                sum += z1 + z2;
+            }
+        }
+
+        max /= sum;
+
+        // A certain base (max 1) has an infinite phred value. htslib's `(int)` makes it INT_MIN
+        // on x86-64, so its BAQ is 0 and the base loses its quality; the saturating cast gives
+        // it 99, as htslib does on arm64, and the base keeps its quality.
+        #[expect(clippy::cast_possible_truncation, reason = "saturates, as intended")]
+        let k = (-4.343 * (1.0 - max).ln() + 0.499) as i32;
+        (max_k, if k > 100 { 99 } else { k as u8 })
+    }
+}
+
+/// The backward rows computed together.
+const BACKWARD_ROWS: usize = 4;
+
+/// The most values (8 bytes each) of a forward matrix kept whole.
+const WHOLE_MATRIX: usize = 1 << 20;
+
+/// The forward rows of query bases (from 1), which the backward pass needs in reverse. A long read
+/// with a wide band has too many to keep, so above a limit only the first row of each block of rows
+/// is kept, and the others are computed again when the backward pass reaches their block.
+struct ForwardRows {
+    /// The values in a row: three for each reference base in the band, and padding.
+    i_dim: usize,
+    /// The rows in a block: about as many as there are blocks, or all of them.
+    block_len: usize,
+    /// The rows of the block that starts with query base `start`.
+    block: Vec<f64>,
+    start: usize,
+    /// The first row of each block, if there are several.
+    first_rows: Vec<f64>,
+}
+
+impl ForwardRows {
+    /// Zeros for `rows` rows, or `None` if they cannot be allocated.
+    fn new(rows: usize, i_dim: usize, whole_matrix: usize) -> Option<Self> {
+        let (block_len, blocks) = if rows * i_dim <= whole_matrix {
+            (rows, 0)
+        } else {
+            let len = rows.isqrt() + 1;
+            (len, rows.div_ceil(len))
+        };
+
+        Some(Self {
+            i_dim,
+            block_len,
+            block: zeroed(block_len * i_dim)?,
+            start: 1,
+            first_rows: zeroed(blocks * i_dim)?,
+        })
+    }
+
+    /// The row of query base `i`, which is in the current block.
+    fn row(&self, i: usize) -> &[f64] {
+        &self.block[(i - self.start) * self.i_dim..][..self.i_dim]
+    }
+
+    /// Sets the first row with `fill`.
+    fn set_first<T>(&mut self, fill: impl FnOnce(&mut [f64]) -> T) -> T {
+        let result = fill(&mut self.block[..self.i_dim]);
+
+        if let Some(first) = self.first_rows.get_mut(..self.i_dim) {
+            first.copy_from_slice(&self.block[..self.i_dim]);
+        }
+
+        result
+    }
+
+    /// Computes the row of query base `i` after that of `i - 1`, which has the scaling factor
+    /// `scale`, and returns its own.
+    fn push(&mut self, model: &Model<'_>, i: usize, scale: f64) -> f64 {
+        let n = self.i_dim;
+
+        if i - self.start < self.block_len {
+            let (prev, cur) = self.block.split_at_mut((i - self.start) * n);
+            return model.forward_row(i as i32, &prev[prev.len() - n..], &mut cur[..n], scale);
+        }
+
+        let first = &mut self.first_rows[(i - 1) / self.block_len * n..][..n];
+        let prev = &self.block[self.block.len() - n..];
+        let sum = model.forward_row(i as i32, prev, first, scale);
+        self.block.fill(0.0);
+        self.block[..n].copy_from_slice(first);
+        self.start = i;
+        sum
+    }
+
+    /// Goes back to the block before the current one, given the scaling factors of all rows.
+    fn previous_block(&mut self, model: &Model<'_>, scales: &[f64]) {
+        let n = self.i_dim;
+        self.start -= self.block_len;
+        self.block.fill(0.0);
+        let first = &self.first_rows[(self.start - 1) / self.block_len * n..][..n];
+        self.block[..n].copy_from_slice(first);
+
+        for i in self.start + 1..self.start + self.block_len {
+            self.push(model, i, scales[i - 1]);
+        }
+    }
+}
+
+/// `probaln_glocal`, with the backward pass and MAP: fills `state` and `q` (each `query.len()`
+/// long). Returns `false` on invalid input.
 fn probaln_glocal(
     reference: &[u8],
     query: &[u8],
@@ -71,6 +392,19 @@ fn probaln_glocal(
     c: &Params,
     state: &mut [i32],
     q: &mut [u8],
+) -> bool {
+    glocal(reference, query, iqual, c, state, q, WHOLE_MATRIX)
+}
+
+/// [`probaln_glocal`], keeping a forward matrix of up to `whole_matrix` values whole.
+fn glocal(
+    reference: &[u8],
+    query: &[u8],
+    iqual: &[u8],
+    c: &Params,
+    state: &mut [i32],
+    q: &mut [u8],
+    whole_matrix: usize,
 ) -> bool {
     let l_ref = reference.len() as i32;
     let l_query = query.len() as i32;
@@ -100,16 +434,20 @@ fn probaln_glocal(
         l_ref as usize * 3 + 6
     };
 
-    // htslib gives up (and leaves the read unchanged) when it cannot allocate the matrices,
-    // which a long read with a wide band can make very large.
-    let rows = l_query as usize + 1;
-    let Some(len) = rows.checked_mul(i_dim) else {
+    let rows = query.len();
+
+    // htslib gives up (and leaves the read unchanged) when the size of its matrices overflows.
+    if (rows + 1)
+        .checked_mul(i_dim)
+        .is_none_or(|len| len > isize::MAX as usize / size_of::<f64>())
+    {
+        return false;
+    }
+
+    let Some(mut f) = ForwardRows::new(rows, i_dim, whole_matrix) else {
         return false;
     };
-    let (Some(mut f), Some(mut b)) = (zeroed(len), zeroed(len)) else {
-        return false;
-    };
-    let mut s = vec![0f64; l_query as usize + 2];
+    let mut s = vec![0f64; rows + 2];
 
     let table = &*QUAL_TO_PROB;
     let qual: Vec<f32> = iqual.iter().map(|&q| table[usize::from(q)]).collect();
@@ -132,101 +470,43 @@ fn probaln_glocal(
     let b_m = f64::from((1.0f32 - d) / l_ref as f32);
     let b_i = f64::from(d / l_ref as f32);
 
-    let rf = |k: i32| reference[(k - 1) as usize];
-    let qy = |i: i32| query[(i - 1) as usize];
+    let model = Model {
+        reference,
+        query,
+        qual: &qual,
+        bw,
+        m,
+    };
 
-    // forward: f[0]
-    f[band_index(bw, 0, 0)] = 1.0;
     s[0] = 1.0;
 
     // f[1]
-    {
+    s[1] = f.set_first(|row| {
+        let emissions = model.emissions(1);
         let end = if l_ref < bw + 1 { l_ref } else { bw + 1 };
         let mut sum = 0.0;
 
         for k in 1..=end {
-            let e = if rf(k) > 3 || query[0] > 3 {
-                1.0
-            } else if rf(k) == query[0] {
-                1.0 - f64::from(qual[0])
-            } else {
-                f64::from(qual[0]) * EM
-            };
-
-            let u = i_dim + band_index(bw, 1, k);
-            f[u] = e * b_m;
-            f[u + 1] = EI * b_i;
-            sum += f[u] + f[u + 1];
+            let e = emissions[usize::from(reference[(k - 1) as usize] & 7)];
+            let u = band_index(bw, 1, k);
+            row[u] = e * b_m;
+            row[u + 1] = EI * b_i;
+            sum += row[u] + row[u + 1];
         }
 
-        s[1] = sum;
-    }
+        sum
+    });
 
     // f[2..l_query]
-    for i in 2..=l_query {
-        let qli = f64::from(qual[(i - 1) as usize]);
-        let qyi = qy(i);
-        let beg = 1.max(i - bw);
-        let end = l_ref.min(i + bw);
-
-        let e_table = [qli * EM, 1.0 - qli, 1.0, 1.0];
-        let mm = 1.0 / s[(i - 1) as usize];
-
-        let xm = [
-            mm * m[0],
-            mm * m[3],
-            mm * m[6],
-            EI * mm * m[1],
-            EI * mm * m[4],
-        ];
-
-        let (prev, cur) = f.split_at_mut(i as usize * i_dim);
-        let fi1 = &prev[(i as usize - 1) * i_dim..];
-        let fi = &mut cur[..i_dim];
-
-        let xi = band_index(bw, i, beg);
-        let yi = band_index(bw, i - 1, beg - 1);
-
-        let mut l_x0 = m[2] * fi[xi];
-        let mut l_x2 = m[8] * fi[xi + 2];
-        let mut sum = 0.0;
-
-        if beg <= end {
-            // Slices of the band, so that the loop runs without bounds checks: cell k of this row
-            // at `cur[3 * j..]` and cells k - 1 and k of the previous row at `prev[3 * j..][..5]`.
-            let n = (end - beg + 1) as usize;
-            let refs = &reference[(beg - 1) as usize..end as usize];
-            let prev = &fi1[yi..yi + 3 * n + 2];
-            let cur = &mut fi[xi..xi + 3 * n];
-
-            for ((&r, x), y) in refs
-                .iter()
-                .zip(cur.as_chunks_mut::<3>().0)
-                .zip(prev.windows(5).step_by(3))
-            {
-                let cond = usize::from(r > 3 || qyi > 3) * 2 + usize::from(r == qyi);
-                let z0 = xm[0] * y[0];
-                let z1 = xm[1] * y[1];
-                let z2 = xm[2] * y[2];
-                let z3 = xm[3] * y[3];
-                let z4 = xm[4] * y[4];
-                x[0] = e_table[cond] * (z0 + z1 + z2);
-                x[1] = z3 + z4;
-                x[2] = l_x0 + l_x2;
-                sum += x[0] + x[1] + x[2];
-                l_x0 = m[2] * x[0];
-                l_x2 = m[8] * x[2];
-            }
-        }
-
-        s[i as usize] = sum;
+    for i in 2..=rows {
+        s[i] = f.push(&model, i, s[i - 1]);
     }
 
     // f[l_query + 1]
     {
-        let mm = 1.0 / s[l_query as usize];
+        let mm = 1.0 / s[rows];
         let mut sum = 0.0;
-        let row = l_query as usize * i_dim;
+        let row = f.row(rows);
 
         for k in 1..=l_ref {
             let u = band_index(bw, l_query, k);
@@ -235,17 +515,17 @@ fn probaln_glocal(
                 continue;
             }
 
-            sum += mm * f[row + u] * s_m + mm * f[row + u + 1] * s_i;
+            sum += mm * row[u] * s_m + mm * row[u + 1] * s_i;
         }
 
-        s[l_query as usize + 1] = sum;
+        s[rows + 1] = sum;
     }
 
     // The likelihood: htslib returns it, and a NaN or infinite one (all scaling factors zero,
     // as when every quality is 0) converts to INT_MIN, which its caller takes as a failure.
     {
         let (mut p, mut pr1) = (1f64, 0f64);
-        for &si in &s[..=l_query as usize + 1] {
+        for &si in &s {
             p *= si;
             if p < 1e-100 {
                 pr1 += -4.343 * p.ln();
@@ -258,134 +538,53 @@ fn probaln_glocal(
         }
     }
 
-    // backward: b[l_query]
-    {
-        let row = l_query as usize * i_dim;
-        let (sl, sl1) = (s[l_query as usize], s[l_query as usize + 1]);
+    // The backward row b[i + 1], and those before it that are computed together.
+    let mut b: [Vec<f64>; BACKWARD_ROWS + 1] = std::array::from_fn(|_| vec![0f64; i_dim]);
 
-        for k in 1..=l_ref {
-            let u = band_index(bw, l_query, k);
+    // b[l_query]
+    for k in 1..=l_ref {
+        let u = band_index(bw, l_query, k);
 
-            if u < 3 || u >= i_dim {
-                continue;
-            }
-
-            b[row + u] = s_m / sl / sl1;
-            b[row + u + 1] = s_i / sl / sl1;
+        if u < 3 || u >= i_dim {
+            continue;
         }
+
+        b[0][u] = s_m / s[rows] / s[rows + 1];
+        b[0][u + 1] = s_i / s[rows] / s[rows + 1];
     }
 
-    // b[l_query - 1..1]
-    for i in (1..l_query).rev() {
-        let beg = 1.max(i - bw);
-        let end = l_ref.min(i + bw);
-        let y_scale = if i > 1 { 1.0 } else { 0.0 };
-        let qli1 = f64::from(qual[i as usize]);
-        let qyi1 = query[i as usize];
-        let e_table = [qli1 * EM, 1.0 - qli1, 1.0, 1.0];
-
-        let (cur, next) = b.split_at_mut((i as usize + 1) * i_dim);
-        let bi = &mut cur[i as usize * i_dim..];
-        let bi1 = &next[..i_dim];
-
-        let xi = band_index(bw, i, end) as isize;
-        let yi = band_index(bw, i + 1, end) as isize;
-
-        // HTSlib reads `xi[5]` through a pointer into the whole matrix: when the band reaches
-        // the end of a short reference, that is past this row, in the next one.
-        let mut xi_5 = match bi.get((xi + 5) as usize) {
-            Some(&v) => v,
-            None => bi1[(xi + 5) as usize - i_dim],
-        };
-        let e1 = EI * m[1];
-        let e4 = EI * m[4];
-        let n = 1.0 / s[i as usize];
-
-        let (x, yy) = (xi as usize, yi as usize);
-        let mut hi = end;
-
-        // At the end of the reference (the band of the last rows), the emission is 0.
-        if hi >= beg && hi >= l_ref {
-            bi[x + 1] = e4 * bi1[yy + 1];
-            bi[x] = e1 * bi1[yy + 1] + m[2] * xi_5;
-            bi[x + 2] = m[8] * xi_5 * y_scale;
-            xi_5 = bi[x + 2];
-            bi[x + 1] *= n;
-            bi[x] *= n;
-            bi[x + 2] *= n;
-            hi -= 1;
+    let mut map = |i: usize, b: &[f64]| {
+        if i < f.start {
+            f.previous_block(&model, &s);
         }
 
-        if beg <= hi {
-            // Slices of the band, walked from its end, so that the loop runs without bounds
-            // checks: cell k of this row at `cur[3 * j..]`, and cell k of the next row at
-            // `next[3 * j..]` from its second value.
-            let cells = (hi - beg + 1) as usize;
-            let (x, yy) = (band_index(bw, i, hi), band_index(bw, i + 1, hi));
-            let refs = &reference[beg as usize..=hi as usize];
-            let cur = &mut bi[x + 3 - 3 * cells..x + 3];
-            let next = &bi1[yy + 4 - 3 * cells..yy + 4];
+        (state[i - 1], q[i - 1]) = model.most_likely_state(i as i32, f.row(i), b, s[i]);
+    };
 
-            for ((&r, x), y) in refs
-                .iter()
-                .rev()
-                .zip(cur.as_chunks_mut::<3>().0.iter_mut().rev())
-                .zip(next.as_chunks::<3>().0.iter().rev())
-            {
-                let e = e_table[usize::from(r > 3 || qyi1 > 3) * 2 + usize::from(r == qyi1)] * y[2];
+    map(rows, &b[0]);
 
-                x[1] = e * m[3] + e4 * y[0];
-                x[0] = e * m[0] + e1 * y[0] + m[2] * xi_5;
-                x[2] = (e * m[6] + m[8] * xi_5) * y_scale;
-                xi_5 = x[2];
-                x[1] *= n;
-                x[0] *= n;
-                x[2] *= n;
-            }
-        }
-    }
+    // b[l_query - 1..1], and the MAP of each row
+    let mut i = rows - 1;
 
-    // MAP
-    for i in 1..=l_query {
-        let row = i as usize * i_dim;
-        let beg = 1.max(i - bw);
-        let end = l_ref.min(i + bw);
-        let mm = 1.0 / s[i as usize];
-        let (mut sum, mut max) = (0.0, 0.0);
-        let mut max_k = -1;
-        if beg <= end {
-            // Slices of the band, so that the loop runs without bounds checks.
-            let cells = (end - beg + 1) as usize;
-            let u = row + band_index(bw, i, beg);
-            let (fs, bs) = (&f[u..u + 3 * cells], &b[u..u + 3 * cells]);
+    while i > 0 {
+        let n = if i > BACKWARD_ROWS { BACKWARD_ROWS } else { 1 };
 
-            for ((k, x), y) in (beg..=end)
-                .zip(fs.as_chunks::<3>().0)
-                .zip(bs.as_chunks::<3>().0)
-            {
-                let z1 = mm * x[0] * y[0];
-                let z2 = mm * x[1] * y[1];
-                let which = i32::from(z2 > z1);
-                let zm = if which == 1 { z2 } else { z1 };
-
-                if zm > max {
-                    max = zm;
-                    max_k = ((k - 1) << 2) | which;
-                }
-
-                sum += z1 + z2;
-            }
+        for row in &mut b[1..=n] {
+            row.fill(0.0);
         }
 
-        max /= sum;
-        state[(i - 1) as usize] = max_k;
+        if n == 1 {
+            model.backward_rows::<1>(i as i32, &mut b, &s);
+        } else {
+            model.backward_rows::<BACKWARD_ROWS>(i as i32, &mut b, &s);
+        }
 
-        // A certain base (max 1) has an infinite phred value. htslib's `(int)` makes it INT_MIN
-        // on x86-64, so its BAQ is 0 and the base loses its quality; the saturating cast gives
-        // it 99, as htslib does on arm64, and the base keeps its quality.
-        #[expect(clippy::cast_possible_truncation, reason = "saturates, as intended")]
-        let k = (-4.343 * (1.0 - max).ln() + 0.499) as i32;
-        q[(i - 1) as usize] = if k > 100 { 99 } else { k as u8 };
+        for row in &b[1..=n] {
+            map(i, row);
+            i -= 1;
+        }
+
+        b.swap(0, n);
     }
 
     true
@@ -958,6 +1157,105 @@ mod tests {
         ));
         assert!(q.contains(&99));
         assert!(!q.contains(&0));
+    }
+
+    #[test]
+    fn test_glocal_in_blocks_matches_the_whole_matrix() {
+        let mut x = 1u32;
+        let mut random = |n: u32| {
+            x = x.wrapping_mul(69_069).wrapping_add(1);
+            (x >> 16) % n
+        };
+
+        for l_query in (1..40).chain([99, 100, 101, 257, 1000]) {
+            for bw in [2, 7, 60] {
+                let reference: Vec<u8> = (0..l_query + random(9) as usize)
+                    .map(|_| random(5) as u8)
+                    .collect();
+                // A read of the reference with a few other bases.
+                let query: Vec<u8> = (0..l_query)
+                    .map(|i| match random(8) {
+                        0 => random(5) as u8,
+                        _ => reference[i],
+                    })
+                    .collect();
+                let qual: Vec<u8> = (0..l_query).map(|_| 2 + random(50) as u8).collect();
+                let params = Params {
+                    d: 0.001,
+                    e: 0.1,
+                    bw,
+                };
+
+                let run = |whole_matrix| {
+                    let (mut state, mut q) = (vec![0; l_query], vec![0; l_query]);
+                    let is_ok = glocal(
+                        &reference,
+                        &query,
+                        &qual,
+                        &params,
+                        &mut state,
+                        &mut q,
+                        whole_matrix,
+                    );
+                    (is_ok, state, q)
+                };
+
+                assert!(run(0) == run(usize::MAX), "{l_query} bases, band {bw}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_backward_rows_match_single_rows() {
+        for (l_ref, l_query, bw) in [
+            (60, 60, 7),
+            (12, 30, 18),
+            (30, 12, 18),
+            (9, 9, 7),
+            (9, 9, 9),
+        ] {
+            let reference: Vec<u8> = (0..l_ref).map(|i| (i * i % 11 % 5) as u8).collect();
+            let query: Vec<u8> = (0..l_query).map(|i| (i * i % 13 % 5) as u8).collect();
+            let qual: Vec<f32> = (0..l_query).map(|i| 0.01 * (1 + i % 7) as f32).collect();
+            let i_dim = (2 * bw + 1).min(l_ref) as usize * 3 + 6;
+            let model = Model {
+                reference: &reference,
+                query: &query,
+                qual: &qual,
+                bw,
+                m: [0.9, 0.05, 0.04, 0.8, 0.2, 0.0, 0.7, 0.0, 0.3],
+            };
+            let scales: Vec<f64> = (0..l_query + 2)
+                .map(|i| 0.5 + 0.01 * f64::from(i))
+                .collect();
+
+            let mut rows = std::array::from_fn(|_| vec![0.0; i_dim]);
+            for k in 1..=l_ref {
+                let u = band_index(bw, l_query, k);
+                if (3..i_dim).contains(&u) {
+                    rows[0][u] = 0.1 * f64::from(k);
+                    rows[0][u + 1] = 0.2;
+                }
+            }
+
+            let mut single = rows.clone();
+            let mut i = l_query - 1;
+
+            while i > BACKWARD_ROWS as i32 {
+                rows[1..].iter_mut().for_each(|row| row.fill(0.0));
+                model.backward_rows::<BACKWARD_ROWS>(i, &mut rows, &scales);
+
+                for row in &rows[1..] {
+                    single[1].fill(0.0);
+                    model.backward_rows::<1>(i, &mut single, &scales);
+                    single.swap(0, 1);
+                    assert!(row == &single[0], "{l_ref} {l_query} {bw}, row {i}");
+                    i -= 1;
+                }
+
+                rows.swap(0, BACKWARD_ROWS);
+            }
+        }
     }
 
     #[test]
