@@ -11,6 +11,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   threshold needs the quality of each base, not base by base.
 - `ntools stats` counts bases and qualities by cycle over many reads at a time, a block of cycles
   after another, which keeps the tables of long reads in the CPU cache.
+- Reading BAM with one BGZF worker is 4-9% faster on long reads, as one or two workers read up to
+  16 blocks ahead. A thread that finds the job queue full runs a queued job rather than wait.
 
 ## [0.11.0] - 2026-12-22
 
