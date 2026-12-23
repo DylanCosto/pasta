@@ -148,7 +148,7 @@ impl NameDecoder {
         if self.dst.len() > self.expected_size
             || self.tokens.len() > 4 * self.expected_size + b.len()
         {
-            return Err(invalid_size());
+            return Err(invalid_data("tok3 names are larger than their block"));
         }
 
         Ok(())
@@ -317,7 +317,7 @@ impl TokenReader {
             Token::String(start, end) => {
                 // The other tokens are bounded by the streams.
                 if dst.len() + (end - start) > expected_size {
-                    return Err(invalid_size());
+                    return Err(invalid_data("tok3 string is larger than its block"));
                 }
 
                 dst.extend_from_within(start..end);
@@ -401,7 +401,7 @@ fn decode_token_byte_streams(
                 .get_mut(dup_type)?;
 
             if stream.len > remaining {
-                return Err(invalid_size());
+                return Err(invalid_data("tok3 streams are too large"));
             }
 
             // The duplicate can be read as any type, so an implicit stream is materialized.
@@ -697,13 +697,9 @@ I17_08765:2:124:45613:16161#9\0\
     /// bounded by the size of the block.
     #[test]
     fn test_decode_with_more_than_the_block_holds() {
-        fn t(src: &[Vec<u8>], expected_size: usize) {
+        fn t(src: &[Vec<u8>], expected_size: usize, message: &str) {
             let e = decode(&src.concat(), expected_size).unwrap_err();
-            let message = e.to_string();
-            assert!(
-                ["tok3 size mismatch", "invalid tok3 name count"].contains(&message.as_str()),
-                "{message}"
-            );
+            assert_eq!(e.to_string(), message);
         }
 
         // token 0: types = [diff; 2], distances = [0, 1]
@@ -723,11 +719,31 @@ I17_08765:2:124:45613:16161#9\0\
             end.clone(),
         ];
         assert_eq!(decode(&src.concat(), 6).unwrap(), b"nd\0nd\0");
-        t(&src, 5);
-        t(&src, 7);
+        t(&src, 4, "tok3 string is larger than its block");
+        t(&src, 5, "tok3 names are larger than their block");
+        t(&src, 7, "tok3 size mismatch");
 
-        // 2^32 - 1 names, each the one before it or a duplicate of the first.
-        t(&[build_header(u32::MAX), token_0.clone()], 6);
+        // The same with a duplicate of the first name, which is copied whole.
+        let types = build_stream(0x80, &[0x06, 0x05]);
+        let distances = build_stream(0x06, &[0, 0, 0, 0]);
+        let duplicates = build_stream(0x05, &[1, 0, 0, 0]);
+        let src = [
+            build_header(2),
+            types,
+            duplicates,
+            distances,
+            token_1.clone(),
+            end.clone(),
+        ];
+        assert_eq!(decode(&src.concat(), 6).unwrap(), b"nd\0nd\0");
+        t(&src, 5, "tok3 names are larger than their block");
+
+        // 2^20 names, each the one before it or a duplicate of the first.
+        t(
+            &[build_header(1 << 20), token_0.clone()],
+            6,
+            "invalid tok3 name count",
+        );
 
         // The implicit types of many names, copied.
         t(
@@ -737,10 +753,15 @@ I17_08765:2:124:45613:16161#9\0\
                 [0xc0, 0x00, 0x00].repeat(32),
             ],
             1 << 20,
+            "tok3 streams are too large",
         );
 
         // Tokens that write nothing: types = [nop; 2].
         let nops = build_stream(0x80, &[0x0b, 0x0b]);
-        t(&[build_header(2), token_0, nops.repeat(40), end], 6);
+        t(
+            &[build_header(2), token_0, nops.repeat(40), end],
+            6,
+            "tok3 names are larger than their block",
+        );
     }
 }

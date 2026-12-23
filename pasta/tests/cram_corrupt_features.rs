@@ -94,8 +94,9 @@ fn test_feature_count_is_not_trusted() -> Result<(), Box<dyn Error>> {
     let mut src = write_cram(SERIES, &records)?;
     assert_eq!(read_cram(&src)?.len(), records.len());
 
-    // A single count of 2^31 - 1.
-    let counts = [0xf7, 0xff, 0xff, 0xff, 0x0f, 0x00];
+    // A single count of 2^20 + 1, one more than a small slice can have. No larger, as the memory
+    // for it should not be reserved.
+    let counts = [0xf0, 0x01, 0x00, 0x00, 0x01, 0x00];
     replace(&mut src, SERIES, &[1, 0, 1, 0, 1, 0], &counts)?;
     let e = read_cram(&src).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);

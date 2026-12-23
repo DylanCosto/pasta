@@ -296,6 +296,7 @@ mod tests {
             let start = stream.len() - payload.len();
 
             assert_eq!(decode(stream, len)?.len(), len);
+            assert!(decode(stream, len + 1).is_err());
 
             for i in (start..stream.len()).step_by(11).take(64) {
                 for mask in [0x01, 0x80, 0xff] {
