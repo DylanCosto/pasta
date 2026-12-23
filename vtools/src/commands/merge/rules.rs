@@ -20,7 +20,7 @@ pub(super) enum Method {
 }
 
 /// The values an INFO rule collects (`rule->vals`), by the tag's type.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum RuleValues {
     Int(Vec<i32>),
     Float(Vec<f32>),
@@ -28,7 +28,7 @@ pub(super) enum RuleValues {
 }
 
 /// One `TAG:METHOD` of `-i` (`info_rule_t`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct InfoRule {
     pub(super) tag: Vec<u8>,
     /// The tag's dictionary ID in the output header.

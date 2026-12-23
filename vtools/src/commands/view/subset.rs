@@ -88,7 +88,7 @@ impl VariantTypes {
 }
 
 /// bcftools view's record selection state.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Subsetter {
     pub min_alleles: i64,
     pub max_alleles: i64,

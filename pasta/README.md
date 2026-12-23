@@ -245,8 +245,11 @@ The pool starts only when another block is needed.
 Against [noodles](https://github.com/zaeleus/noodles) 0.122.0, on an Intel CPU with AVX2. Both
 libraries are built into one program with fat LTO and one codegen unit. Each workload uses the fastest
 public API we found in each library, and both give the same records, bases, qualities and genotypes.
-Times are wall time on one core unless the row says otherwise: medians of 3 or 5 interleaved runs, or
-one or two runs of noodles on variants. BAM is written at level 1 by both. `+ libdeflate` is noodles
+Three outputs are not the same bytes: noodles prints more digits of Float tags in SAM than HTSlib
+and pasta do, and small Float values in VCF without an exponent, and turning CRAM into BAM, it
+leaves out the `MD` and `NM` tags that pasta computes. Times are wall time on one core unless the
+row says otherwise: medians of 3 or 5 interleaved runs (15 for reading CRAM of long reads), or one
+or two runs of noodles on variants. BAM is written at level 1 by both. `+ libdeflate` is noodles
 with noodles-bgzf's optional `libdeflate` feature; without it, noodles uses zlib-rs. Rows with no
 figure for plain noodles were timed only with the feature on.
 
@@ -277,8 +280,8 @@ chr22 with 3,202 samples as VCF.gz and BCF (77 MB and 59 MB).
 | CRAM 3.1 to BAM | Nanopore | 6.36 s | 6.70 s | 2.62 s | **2.43x** | **2.56x** |
 | CRAM 3.1 to BAM | HiFi | 1.66 s | 2.07 s | 0.91 s | **1.82x** | **2.28x** |
 | CRAM 3.1 to BAM | Illumina | 3.81 s | 4.49 s | 2.52 s | **1.51x** | **1.78x** |
-| Read CRAM 3.1, base by base | Nanopore |  | 3.81 s | 1.89 s |  | **2.01x** |
-| Read CRAM 3.1, base by base | HiFi |  | 0.80 s | 0.71 s |  | **1.12x** |
+| Read CRAM 3.1, base by base | Nanopore |  | 3.37 s | 1.81 s |  | **1.87x** |
+| Read CRAM 3.1, base by base | HiFi |  | 0.74 s | 0.76 s |  | 0.97x |
 | Read CRAM 3.1, base by base | Illumina |  | 2.54 s | 2.12 s |  | **1.20x** |
 | BAM to CRAM | Nanopore |  | 8.68 s | 5.92 s |  | **1.47x** |
 | BAM to CRAM | HiFi |  | 2.09 s | 2.00 s |  | 1.04x |
@@ -300,8 +303,9 @@ chr22 with 3,202 samples as VCF.gz and BCF (77 MB and 59 MB).
 
 ### Where noodles is as fast
 
-Nowhere by more than noise on these files. With libdeflate, BAM to SAM of Illumina reads is level
-(0.99x), and BAM to CRAM of the small HiFi file nearly so (1.04x).
+With libdeflate, noodles reads the CRAM file of HiFi reads base by base 3% faster than pasta (0.97x;
+faster in all 15 runs). BAM to SAM of Illumina reads is level (0.99x), and BAM to CRAM of the small
+HiFi file nearly so (1.04x).
 
 ## Changes from noodles
 

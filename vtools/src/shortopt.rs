@@ -93,6 +93,8 @@ struct Spec {
     longs: Vec<(String, usize)>,
     /// Whether `--help` may be abbreviated (when bcftools has it).
     help_prefixes: bool,
+    /// Whether `--threads` may be: with `sort`, a vtools addition, `--t` is `--temp-dir`.
+    threads_prefixes: bool,
 }
 
 /// A long name looked up as getopt does.
@@ -111,6 +113,7 @@ impl Spec {
             shorts: Vec::new(),
             longs: Vec::new(),
             help_prefixes: LONG_HELP.contains(&name),
+            threads_prefixes: name != "sort",
         };
         for arg in cmd.get_arguments().filter(|a| !a.is_positional()) {
             let action = arg.get_action();
@@ -166,10 +169,11 @@ impl Spec {
         let mut found: Option<(usize, &str)> = None;
         let mut names = Vec::new();
         let mut ambiguous = false;
-        let candidates = self
-            .longs
-            .iter()
-            .filter(|(l, _)| (self.help_prefixes || l != "help") && l.starts_with(name));
+        let candidates = self.longs.iter().filter(|(l, _)| {
+            (self.help_prefixes || l != "help")
+                && (self.threads_prefixes || l != "threads")
+                && l.starts_with(name)
+        });
         for (l, i) in candidates {
             names.push(l.as_str());
             match found {

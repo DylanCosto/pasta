@@ -25,6 +25,27 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   times as fast on reads with base modifications.
 - pasta: `sam::io::writer::write_u8_array` writes the values of a `B:C` array.
 - `ntools checksum` copies no records and decodes bases faster.
+- VCF lines with one sample parse faster: `vtools view` of long-read calls
+  takes 15-26% less time.
+- `vtools filter --threads` evaluates expressions and sets FILTER on worker
+  threads for expressions that depend only on the record, and formats the
+  output there.
+- `vtools view --threads` selects and subsets records on worker threads:
+  `-s`, `-G`, `-v`, `-m`, `-c`, `-g` and the other options of that kind ran on
+  one thread.
+- With `-r` and whole sequences (`-r chr20`), `vtools view`, `query` and `filter`
+  read parts of the sequence at the same time with `--threads`, and so do `isec`,
+  `concat -a` and `annotate -a`.
+- `vtools sort --threads` decompresses and compresses on worker threads.
+- `vtools query --threads` prints every kind of field, and evaluates
+  expressions that depend only on the record, on worker threads.
+- `vtools norm` reads less of the reference around records that are far
+  apart, and aligns long alleles (structural variants) without moving them
+  once for every 100 bases.
+- `vtools merge`, `isec`, `concat -a`, and `annotate -a` with a VCF read
+  parts of the genome at the same time with `--threads`. The output is that of a
+  run without threads. Memory grows with the threads and the samples:
+  630 MB for 3,202 samples and 4 threads, where records are dense.
 
 ### Fixed
 
@@ -48,6 +69,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - The iterators over the CIGAR operations and data of lazy SAM and BAM records end after an error.
   They could repeat it forever, so debug-printing a SAM record with a malformed CIGAR ran out of
   memory.
+- `vtools annotate --threads` kept every record it had read when lines were
+  short: 2.8 GB for 5.8 M long-read calls, now 140 MB.
 
 ## [0.11.0] - 2026-12-22
 

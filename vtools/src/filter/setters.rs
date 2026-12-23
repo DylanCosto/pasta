@@ -1,6 +1,6 @@
 //! Reading values from a record into value tokens (bcftools' `filters_set_*`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::bail;
 use pasta::variant::{
@@ -9,6 +9,7 @@ use pasta::variant::{
         self, INT8_MISSING, INT8_VECTOR_END, INT16_MISSING, INT16_VECTOR_END, INT32_MISSING,
         INT32_VECTOR_END,
     },
+    log,
     utils::{self, AcSource},
     vcf,
 };
@@ -27,13 +28,6 @@ fn chrom<'h>(header: &'h Header, rec: &Record) -> &'h [u8] {
 
 fn lossy(s: &[u8]) -> String {
     String::from_utf8_lossy(s).into_owned()
-}
-
-/// Prints a warning to stderr the first time `flag` is used, as bcftools' static flags do.
-fn warn_once(flag: &AtomicBool, args: std::fmt::Arguments<'_>) {
-    if !flag.swap(true, Ordering::Relaxed) {
-        eprint!("{args}");
-    }
 }
 
 /// Sets a value token from the record.
@@ -1107,10 +1101,10 @@ pub(super) fn cache_genotypes(ctx: &mut Context, header: &Header, rec: &mut Reco
             }
             let allele = (v >> 1) - 1;
             if !(0..=63).contains(&allele) {
-                warn_once(
+                log::line_once(
                     &GT_ALLELES_WARNED,
                     format_args!(
-                        "Too many alleles, skipping GT filtering at this site {}:{}. (This warning is printed only once.)\n",
+                        "Too many alleles, skipping GT filtering at this site {}:{}. (This warning is printed only once.)",
                         lossy(chrom(header, rec)),
                         rec.pos() + 1
                     ),
@@ -1177,10 +1171,10 @@ fn cache_ac_stats(ctx: &mut Context, header: &Header, rec: &mut Record) -> anyho
             }
             let ial = (v >> 1) - 1;
             let Some(slot) = usize::try_from(ial).ok().filter(|&a| a < n_allele) else {
-                warn_once(
+                log::line_once(
                     &AC_ALLELE_WARNED,
                     format_args!(
-                        "The allele index too large ({ial}), skipping GT parsing at this site {}:{}. (This warning is printed only once.)\n",
+                        "The allele index too large ({ial}), skipping GT parsing at this site {}:{}. (This warning is printed only once.)",
                         lossy(chrom(header, rec)),
                         rec.pos() + 1
                     ),

@@ -282,6 +282,15 @@ impl Regions {
         self.seqs[iseq].regs.push((start, end));
     }
 
+    /// Returns whether every region is a whole sequence.
+    pub(super) fn are_whole_sequences(&self) -> bool {
+        self.file.is_none()
+            && self
+                .seqs
+                .iter()
+                .all(|s| s.regs.first() == Some(&(0, MAX_CSI_COOR - 1)))
+    }
+
     fn seq_index_or_add(&mut self, chr: &[u8]) -> usize {
         if let Some(&i) = self.seq_hash.get(chr) {
             return i;

@@ -21,6 +21,7 @@ use std::{
     io::{self, IsTerminal},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
 
 use anyhow::{Context, bail};
@@ -29,7 +30,7 @@ use pasta::variant::{
     Header, Record,
     index::split_idx_name,
     io::{WriteError, WriteOptions, Writer, reader::is_stream},
-    readlist,
+    log, readlist,
     regidx::{self, RegIdx},
     synced::{
         IndexRequirement, Overlap, Pairing, Regions, SyncedError, SyncedReader, SyncedReaders,
@@ -49,11 +50,15 @@ use crate::options::{last_index, later_file_sticky};
 use crate::{
     commands::{
         head::apply_verbosity,
-        norm::{emit::Emitter, input::ParallelVcf},
+        norm::{
+            emit::{Emitter, Encoding},
+            input::ParallelVcf,
+        },
     },
     convert::Convert,
     filter::{Filter, FilterLogic},
     output::{self, OutputSetting},
+    parts::{self, Progress, Records, Work},
     raw_input::{Format, RawInput, report_exec_format_error},
     version,
 };
@@ -290,6 +295,88 @@ enum Source {
 enum Input {
     Single(Box<SyncedReader>, Option<Box<ParallelVcf>>),
     Pair(Box<SyncedReaders>),
+}
+
+/// Where the main loop writes.
+enum Sink<'a> {
+    Output(&'a mut Writer, &'a mut Emitter),
+    /// The lines of a part of the inputs, which the main thread writes.
+    Part(&'a mut Records, Encoding),
+}
+
+/// A worker for parts of the input and an annotation VCF.
+struct Part {
+    annotator: Annotator,
+    input: Input,
+    encoding: Encoding,
+}
+
+impl Work for Part {
+    type Output = Records;
+
+    fn inputs(&mut self) -> &mut SyncedReaders {
+        match &mut self.input {
+            Input::Pair(sr) => sr,
+            Input::Single(..) => unreachable!("parts are of two files"),
+        }
+    }
+
+    fn run(&mut self, out: &mut Records) -> anyhow::Result<()> {
+        self.annotator
+            .main_loop(&mut self.input, &mut Sink::Part(out, self.encoding))
+    }
+}
+
+/// The options a worker needs to open the inputs and annotate as the main thread does.
+struct Setup {
+    args: Args,
+    matches: ArgMatches,
+    pair_logic: Option<Pairing>,
+    filter_expr: Option<(String, FilterLogic)>,
+    hdr_out: Header,
+    encoding: Encoding,
+}
+
+impl Setup {
+    /// Whether every file of the options can be read again.
+    fn rereadable(&self) -> bool {
+        let args = &self.args;
+        let files = [
+            &args.header_lines,
+            &args.rename_annots,
+            &args.rename_chrs,
+            &args.samples_file,
+        ];
+        let filter = self.filter_expr.as_ref();
+        files
+            .into_iter()
+            .flatten()
+            .chain(&args.columns_file)
+            .all(|f| !is_stream(f))
+            && filter.is_none_or(|(expr, _)| !expr.contains('@'))
+    }
+
+    /// Opens the inputs again; `None` when that fails.
+    fn open(&self) -> Option<Part> {
+        let mut sr = SyncedReaders::new();
+        sr.set_index_requirement(IndexRequirement::Required);
+        sr.add_reader(self.args.inputs.first()?).ok()?;
+        let (mut annotator, input, _) = init_data(
+            &self.args,
+            &self.matches,
+            sr,
+            AnnotKind::Vcf,
+            &mut self.pair_logic.clone(),
+            self.filter_expr.clone(),
+        )
+        .ok()?;
+        annotator.ctx.hdr_out = self.hdr_out.clone();
+        Some(Part {
+            annotator,
+            input,
+            encoding: self.encoding,
+        })
+    }
 }
 
 /// The annotation state (bcftools' `args_t`).
@@ -555,33 +642,85 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
         .output
         .as_deref()
         .map_or_else(|| "-".to_owned(), |p| p.display().to_string());
-    let (mut annotator, mut input, hdr_out) =
-        init_data(&args, matches, sr, kind, &mut pair_logic, filter_expr)?;
+    let given_pair_logic = pair_logic;
+    let (mut annotator, mut input, hdr_out) = init_data(
+        &args,
+        matches,
+        sr,
+        kind,
+        &mut pair_logic,
+        filter_expr.clone(),
+    )?;
 
     let options = output::write_options(out_type, level, threads);
     let mut writer = open_writer(&args, &hdr_out, &options, write_index, &output_name)?;
     annotator.ctx.hdr_out = hdr_out;
-    let mut emitter = Emitter::new(
-        &annotator.ctx.hdr_out,
-        &writer,
-        threads,
-        output_name.clone(),
-    )
-    .with_write_error(format!(
-        "[main_vcfannotate] Error: failed to write to {output_name}"
-    ));
-    if let Input::Single(r, par) = &mut input {
-        *par = ParallelVcf::new(r, threads).map(Box::new);
-    }
-    let result = annotator.main_loop(&mut input, &mut writer, &mut emitter);
-    if let Err(e) = result {
-        // With threads, write first what a serial run would have written.
-        emitter.abort(&annotator.ctx.hdr_out, &mut writer);
-        writer.abandon();
-        return Err(e);
+    let write_error = format!("[main_vcfannotate] Error: failed to write to {output_name}");
+    let setup = Setup {
+        args,
+        matches: matches.clone(),
+        pair_logic: given_pair_logic,
+        filter_expr,
+        hdr_out: annotator.ctx.hdr_out.clone(),
+        encoding: Encoding::of(&writer),
+    };
+    let progress = match annotate_parts(&mut input, setup, threads, &mut writer, &write_error) {
+        Ok(progress) => progress,
+        Err(e) => {
+            writer.abandon();
+            return Err(e);
+        }
+    };
+    if progress != Progress::Everything {
+        let hdr_out = &annotator.ctx.hdr_out;
+        let mut emitter = Emitter::new(hdr_out, &writer, threads, output_name.clone())
+            .with_write_error(write_error);
+        if let Input::Single(r, par) = &mut input {
+            *par = ParallelVcf::new(r, threads).map(Box::new);
+        }
+        let result = annotator
+            .main_loop(&mut input, &mut Sink::Output(&mut writer, &mut emitter))
+            .and_then(|()| emitter.finish(&annotator.ctx.hdr_out, &mut writer));
+        if let Err(e) = result {
+            // With threads, write first what a serial run would have written.
+            emitter.abort(&annotator.ctx.hdr_out, &mut writer);
+            writer.abandon();
+            return Err(e);
+        }
     }
     close_writer(writer, write_index, &output_name)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Annotates parts of the input from a VCF at the same time, with threads.
+fn annotate_parts(
+    input: &mut Input,
+    setup: Setup,
+    threads: usize,
+    writer: &mut Writer,
+    write_error: &str,
+) -> anyhow::Result<Progress> {
+    let Input::Pair(sr) = input else {
+        return Ok(Progress::Nothing);
+    };
+    if threads < 2 || !setup.rereadable() {
+        return Ok(Progress::Nothing);
+    }
+    let Some(parts) = parts::plan(sr, threads) else {
+        return Ok(Progress::Nothing);
+    };
+    let setup = Arc::new(setup);
+    let opener = Arc::clone(&setup);
+    parts::run(
+        parts,
+        sr,
+        move || opener.open(),
+        |lines: &mut Records| {
+            lines
+                .write(&setup.hdr_out, writer)
+                .map_err(|e| output::write_failure(e, || anyhow::anyhow!("{write_error}")))
+        },
+    )
 }
 
 /// Opens the output, sets up `-W`, and writes the header (the output part of bcftools'
@@ -1033,12 +1172,7 @@ fn init_mark_sites(
 
 impl Annotator {
     /// The main loop of `main_vcfannotate`.
-    fn main_loop(
-        &mut self,
-        input: &mut Input,
-        writer: &mut Writer,
-        emitter: &mut Emitter,
-    ) -> anyhow::Result<()> {
+    fn main_loop(&mut self, input: &mut Input, sink: &mut Sink<'_>) -> anyhow::Result<()> {
         let mut rec = Record::new();
         let mut arec = Record::new();
         let mut spare: Vec<Record> = Vec::new();
@@ -1089,9 +1223,9 @@ impl Annotator {
                     );
                 }
                 if !self.force_warned {
-                    eprintln!(
+                    log::line(format_args!(
                         "Warning: Encountered an error, proceeding only because --force was given.\n         Note that this can result in a segfault or a silent corruption of the output file!"
-                    );
+                    ));
                     self.force_warned = true;
                 }
                 rec.clear_errors();
@@ -1109,7 +1243,7 @@ impl Annotator {
                 if !pass {
                     write = self.keep_sites;
                     if write {
-                        rec = self.emit(emitter, writer, rec)?;
+                        rec = self.emit(sink, rec)?;
                     }
                     continue;
                 }
@@ -1124,10 +1258,9 @@ impl Annotator {
                 write = false;
             }
             if write {
-                rec = self.emit(emitter, writer, rec)?;
+                rec = self.emit(sink, rec)?;
             }
         }
-        emitter.finish(&self.ctx.hdr_out, writer)?;
         let pending = match input {
             Input::Single(r, _) => r.take_pending_error(),
             Input::Pair(sr) => sr.take_pending_error(),
@@ -1148,21 +1281,26 @@ impl Annotator {
             bail!("Error: {e}");
         }
         if !self.errnum_warned {
-            eprintln!("Warning: Encountered an error, proceeding only because --force was given.");
+            log::line(format_args!(
+                "Warning: Encountered an error, proceeding only because --force was given."
+            ));
             self.errnum_warned = true;
         }
         Ok(())
     }
 
     /// Writes a record and returns one to read the next into.
-    fn emit(
-        &mut self,
-        emitter: &mut Emitter,
-        writer: &mut Writer,
-        rec: Record,
-    ) -> anyhow::Result<Record> {
-        let back = emitter.write(&self.ctx.hdr_out, writer, rec)?;
-        Ok(back.or_else(|| emitter.spare()).unwrap_or_default())
+    fn emit(&mut self, sink: &mut Sink<'_>, mut rec: Record) -> anyhow::Result<Record> {
+        match sink {
+            Sink::Output(writer, emitter) => {
+                let back = emitter.write(&self.ctx.hdr_out, writer, rec)?;
+                Ok(back.or_else(|| emitter.spare()).unwrap_or_default())
+            }
+            Sink::Part(lines, encoding) => {
+                lines.push(&self.ctx.hdr_out, &mut rec, *encoding)?;
+                Ok(rec)
+            }
+        }
     }
 
     /// bcftools' `annotate_line`; returns whether an annotation overlapped.

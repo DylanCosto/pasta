@@ -14,6 +14,8 @@ use pasta::variant::{
     synced::{Regions, SyncedError, SyncedReader},
 };
 
+use crate::pipeline::Reopen;
+
 /// HTSlib's `SR_*` variant classes used for pairing (`bcf_sr_sort.c`).
 const SR_REF: u8 = 1;
 const SR_SNP: u8 = 2;
@@ -49,6 +51,8 @@ struct Sorted {
 
 /// The input files of a query.
 pub struct Inputs {
+    /// The name of a single input.
+    path: Option<String>,
     lanes: Vec<Lane>,
     /// The index of each region sequence, by name: the files are read one sequence at a time
     /// in this order.
@@ -61,9 +65,12 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    /// Wraps a single input.
-    pub fn single(reader: SyncedReader) -> Self {
-        Self::new(vec![reader], None)
+    /// Wraps a single input, opened from `path`.
+    pub fn single(path: &str, reader: SyncedReader) -> Self {
+        Self {
+            path: Some(path.to_owned()),
+            ..Self::new(vec![reader], None)
+        }
     }
 
     /// Reads several inputs in step. All of them were opened with regions; without explicit
@@ -113,6 +120,7 @@ impl Inputs {
             })
             .collect();
         Self {
+            path: None,
             lanes,
             seq_index,
             sorted: None,
@@ -123,7 +131,7 @@ impl Inputs {
     }
 
     /// A single input for parallel batches before the first call to `next_record_boxed`.
-    pub(super) fn batch_input(&mut self) -> Option<&mut SyncedReader> {
+    pub(super) fn batch_input(&mut self) -> Option<(&mut SyncedReader, Reopen)> {
         let [lane] = self.lanes.as_mut_slice() else {
             return None;
         };
@@ -136,7 +144,11 @@ impl Inputs {
         {
             return None;
         }
-        lane.reader.is_plain_stream().then_some(&mut lane.reader)
+        let reopen = Reopen {
+            path: self.path.clone()?,
+            apply_filters: None,
+        };
+        Some((&mut lane.reader, reopen))
     }
 
     /// Returns the first input's header.

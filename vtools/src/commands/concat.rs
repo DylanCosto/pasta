@@ -28,8 +28,9 @@ use pasta::variant::{
 
 use crate::options::last_index;
 use crate::{
-    commands::norm::emit::Emitter,
+    commands::norm::emit::{Emitter, Encoding},
     output::{self, OutputSetting},
+    parts::{self, Progress, Records, Work},
     raw_input::{
         Compression, Format, FrameCopier, InflatingReader, RawInput, report_exec_format_error,
         strerror,
@@ -606,7 +607,7 @@ pub fn run(mut args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             };
             state
                 .init_overlaps(files, opts.regions, opts.regions_overlap, remove_dups)
-                .and_then(|()| state.concat_overlaps(files, &mut writer, duplicates))
+                .and_then(|pairing| state.concat_overlaps(files, &mut writer, duplicates, pairing))
         } else {
             ligate::Ligate::new(
                 &mut state,
@@ -836,13 +837,7 @@ impl Concat {
 
     /// Writes a record, translated to the output header.
     fn translate(&self, rec: &mut Record, hdr: &mut Header) -> anyhow::Result<()> {
-        if self.sites_only {
-            rec.subset(&[]);
-        }
-        if rec.translate(&self.out_hdr, hdr).is_err() {
-            return Err(ExitOne.into());
-        }
-        Ok(())
+        translate(rec, hdr, &self.out_hdr, self.sites_only)
     }
 
     /// Plain concatenation (bcftools' `concat` without `-a` or `-l`). With `--threads`,
@@ -1060,7 +1055,7 @@ impl Concat {
         regions: Option<(String, ListSource)>,
         overlap: Overlap,
         remove_dups: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<Pairing>> {
         if let Some((spec, source)) = regions {
             let Ok(r) = Regions::new(spec.as_bytes(), source) else {
                 bail!("Failed to read the regions: {spec}");
@@ -1068,55 +1063,151 @@ impl Concat {
             files.set_regions_overlap(overlap);
             files.set_regions(r);
         }
-        if let Some(d) = remove_dups {
-            files.set_pairing(match d {
-                "snps" => Pairing::SNPS,
-                "indels" => Pairing::INDELS,
-                "both" => Pairing::BOTH,
-                "any" | "all" => Pairing::ANY,
-                "none" | "exact" => Pairing::empty(),
-                _ => bail!("The -D string \"{d}\" not recognised."),
-            });
+        let pairing = match remove_dups {
+            None => None,
+            Some("snps") => Some(Pairing::SNPS),
+            Some("indels") => Some(Pairing::INDELS),
+            Some("both") => Some(Pairing::BOTH),
+            Some("any" | "all") => Some(Pairing::ANY),
+            Some("none" | "exact") => Some(Pairing::empty()),
+            Some(d) => bail!("The -D string \"{d}\" not recognised."),
+        };
+        if let Some(pairing) = pairing {
+            files.set_pairing(pairing);
         }
         for f in &self.fnames {
             if let Err(e) = files.add_reader_again(f) {
                 bail!("Failed to open {f}: {e}");
             }
         }
-        Ok(())
+        Ok(pairing)
     }
 
     /// `-a`: records of all files in position order (bcftools' `concat` with the synced
-    /// reader).
+    /// reader), reading parts of the inputs at the same time with threads.
     fn concat_overlaps(
         &mut self,
         files: &mut SyncedReaders,
         writer: &mut Writer,
         duplicates: Duplicates,
+        pairing: Option<Pairing>,
     ) -> anyhow::Result<()> {
-        while next_line(files)? {
-            for i in 0..files.reader_count() {
-                let Some((line, hdr)) = files.line_with_header_mut(i) else {
-                    continue;
+        let written = LastWrite::Named("concat");
+        let overlaps = Overlaps {
+            out_hdr: self.out_hdr.clone(),
+            sites_only: self.sites_only,
+            duplicates,
+        };
+        let progress = match parts::plan(files, self.threads) {
+            Some(parts) => {
+                let overlaps = overlaps.clone();
+                let fnames = self.fnames.clone();
+                let encoding = Encoding::of(writer);
+                let make = move || {
+                    let mut files = SyncedReaders::new();
+                    files.set_index_requirement(IndexRequirement::Required);
+                    if let Some(pairing) = pairing {
+                        files.set_pairing(pairing);
+                    }
+                    for f in &fnames {
+                        files.add_reader_again(f).ok()?;
+                    }
+                    Some(OverlapsPart {
+                        overlaps: overlaps.clone(),
+                        files,
+                        encoding,
+                    })
                 };
-                self.translate(line, hdr)?;
-                let written = LastWrite::Named("concat");
-                self.last_write.set(written);
-                if let Err(e) = writer.write_record(&self.out_hdr, line) {
-                    return Err(output::write_failure(e, || {
-                        written.failure(&self.output_name)
-                    }));
-                }
-                if duplicates == Duplicates::Remove {
-                    break;
-                }
+                parts::run(parts, files, make, |records| {
+                    self.last_write.set(written);
+                    records.write(&self.out_hdr, writer).map_err(|e| {
+                        output::write_failure(e, || written.failure(&self.output_name))
+                    })
+                })?
             }
+            None => Progress::Nothing,
+        };
+        if progress != Progress::Everything {
+            overlaps.run(files, |out_hdr, line| {
+                self.last_write.set(written);
+                writer
+                    .write_record(out_hdr, line)
+                    .map_err(|e| output::write_failure(e, || written.failure(&self.output_name)))
+            })?;
         }
         if let Some(e) = files.take_pending_error() {
             bail!("Error: {e}");
         }
         Ok(())
     }
+}
+
+/// What `-a` does to the records.
+#[derive(Clone)]
+struct Overlaps {
+    out_hdr: Header,
+    sites_only: bool,
+    duplicates: Duplicates,
+}
+
+impl Overlaps {
+    /// Reads the inputs to the end of their regions.
+    fn run(
+        &self,
+        files: &mut SyncedReaders,
+        mut write: impl FnMut(&Header, &mut Record) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        while next_line(files)? {
+            for i in 0..files.reader_count() {
+                let Some((line, hdr)) = files.line_with_header_mut(i) else {
+                    continue;
+                };
+                translate(line, hdr, &self.out_hdr, self.sites_only)?;
+                write(&self.out_hdr, line)?;
+                if self.duplicates == Duplicates::Remove {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A worker for parts of the inputs of `-a`.
+struct OverlapsPart {
+    overlaps: Overlaps,
+    files: SyncedReaders,
+    encoding: Encoding,
+}
+
+impl Work for OverlapsPart {
+    type Output = Records;
+
+    fn inputs(&mut self) -> &mut SyncedReaders {
+        &mut self.files
+    }
+
+    fn run(&mut self, out: &mut Records) -> anyhow::Result<()> {
+        let encoding = self.encoding;
+        self.overlaps
+            .run(&mut self.files, |hdr, line| out.push(hdr, line, encoding))
+    }
+}
+
+/// Translates a record to the output header, without its samples for `sites_only`.
+fn translate(
+    rec: &mut Record,
+    hdr: &mut Header,
+    out_hdr: &Header,
+    sites_only: bool,
+) -> anyhow::Result<()> {
+    if sites_only {
+        rec.subset(&[]);
+    }
+    if rec.translate(out_hdr, hdr).is_err() {
+        return Err(ExitOne.into());
+    }
+    Ok(())
 }
 
 /// Moves the synced reader to the next position (`bcf_sr_next_line`): `false` at the end.

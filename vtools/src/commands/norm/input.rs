@@ -27,6 +27,9 @@ use crate::{
     workers::{self, ReportPanic},
 };
 
+/// The most records kept for reuse between batches.
+const MAX_SPARE_RECORDS: usize = 8192;
+
 struct Job {
     seq: u64,
     input: Vec<u8>,
@@ -209,7 +212,10 @@ impl ParallelVcf {
                 let Some(front) = self.ready.pop_front() else {
                     return Ok(false);
                 };
-                spare.push(std::mem::replace(rec, front));
+                let old = std::mem::replace(rec, front);
+                if spare.len() < MAX_SPARE_RECORDS {
+                    spare.push(old);
+                }
                 return Ok(true);
             }
             if let Some(e) = self.error.take() {
@@ -249,7 +255,10 @@ impl ParallelVcf {
             if buf.is_empty() {
                 break;
             }
-            let n = spare.len().min(4096);
+            // A record for each line: with fewer, the records of long files would pile up here.
+            let n = spare
+                .len()
+                .min(memchr::memchr_iter(b'\n', &buf).count() + 1);
             let job = Job {
                 seq: self.next_seq,
                 input: buf,
@@ -328,5 +337,47 @@ impl ParallelVcf {
         // Later batches parse against the updated header.
         self.snapshot = Arc::new(reader.header().clone());
         self.recycled.push(input);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use pasta::variant::synced::SyncedOptions;
+
+    use super::*;
+    use crate::raw_input::TestDir;
+
+    /// `annotate` passes each record on to the output workers and reads the next into a record
+    /// they are done with, so that every record returned here is one more for reuse.
+    #[test]
+    fn records_for_reuse_do_not_pile_up() {
+        let dir = TestDir::new("spare-records");
+        let path = dir.join("in.vcf");
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=1>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        const RECORDS: usize = 200_000;
+        for pos in 1..=RECORDS {
+            let _ = writeln!(text, "1\t{pos}\t.\tA\tC\t.\t.\t.");
+        }
+        std::fs::write(&path, text).expect("write the input");
+        let path = path.to_string_lossy();
+        let mut reader = SyncedReader::open(&path, SyncedOptions::default()).expect("open");
+        let mut input = ParallelVcf::new(&mut reader, 2).expect("the workers start");
+        let (mut rec, mut spare) = (Record::new(), Vec::new());
+        let (mut n, mut most) = (0, 0);
+        while input
+            .next(&mut reader, &mut rec, &mut spare)
+            .expect("a record")
+        {
+            rec = Record::new();
+            n += 1;
+            most = most.max(spare.len());
+        }
+        assert_eq!(n, RECORDS);
+        assert!(most <= MAX_SPARE_RECORDS, "{most} records kept");
     }
 }

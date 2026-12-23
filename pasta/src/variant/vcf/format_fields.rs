@@ -93,7 +93,7 @@ pub(super) fn parse_format<H: HeaderAccess>(
         }
         if nsamples == 1 && h.get().keep_samples.is_none() && fmt.len() > 1 {
             let start = v.indiv.len();
-            if single_integer_sample(&s[q + 1..end], fmt, &mut v.indiv) {
+            if single_sample(&s[q + 1..end], fmt, &mut v.indiv) {
                 v.n_sample = 1;
                 return Ok(());
             }
@@ -128,10 +128,11 @@ fn diploid_gt_only(samples: &[u8], nsamples: usize, key: i32, v: &mut Record) ->
 }
 
 /// With only one sample a field's width is known as soon as it has
-/// been read. Encode short integer vectors and diploid calls directly
-/// without measuring every field first. The caller discards the result
-/// on any mismatch, leaving all diagnostics to the general parser.
-fn single_integer_sample(sample: &[u8], fields: &[FmtAux], dst: &mut Vec<u8>) -> bool {
+/// been read. Encode text, diploid calls and vectors of a few numbers
+/// directly, without measuring every field first. The caller discards
+/// the result on any mismatch, leaving all diagnostics to the general
+/// parser.
+fn single_sample(sample: &[u8], fields: &[FmtAux], dst: &mut Vec<u8>) -> bool {
     let mut seen = 0u128;
     let mut pos = 0;
     for (i, f) in fields.iter().enumerate() {
@@ -189,6 +190,55 @@ fn single_integer_sample(sample: &[u8], fields: &[FmtAux], dst: &mut Vec<u8>) ->
                 pos += 1;
             }
             enc_vint(dst, &values[..n], None);
+        } else if f.is_gt {
+            return false;
+        } else if f.htype() == 2 {
+            let mut values = [0.0; 8];
+            let mut n = 0;
+            loop {
+                let Some(value) = values.get_mut(n) else {
+                    return false;
+                };
+                let next = at(sample, pos + 1);
+                match at(sample, pos) {
+                    b'.' if !next.is_ascii_digit() => {
+                        *value = encoding::float_missing();
+                        pos += 1;
+                    }
+                    b'0'..=b'9' => {
+                        let (d, end, failed) = number::str2dbl(sample, pos);
+                        if failed {
+                            return false;
+                        }
+                        *value = d as f32;
+                        pos = end;
+                    }
+                    _ => return false,
+                }
+                n += 1;
+                if sample.get(pos) != Some(&b',') {
+                    break;
+                }
+                pos += 1;
+            }
+            encoding::enc_vfloat(dst, &values[..n]);
+        } else if f.htype() == 3 {
+            let text = &sample[pos..];
+            let len = text
+                .iter()
+                .position(|&c| matches!(c, b':' | b'\t' | 0))
+                .unwrap_or(text.len());
+            if len == 0 {
+                return false;
+            }
+            // HTSlib measures every field but the first with its colon, which leaves a NUL
+            // after the text.
+            enc_size(dst, len + usize::from(i > 0), BcfType::Char as u8);
+            dst.extend_from_slice(&text[..len]);
+            if i > 0 {
+                dst.push(0);
+            }
+            pos += len;
         } else {
             return false;
         }

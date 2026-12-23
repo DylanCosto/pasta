@@ -325,23 +325,33 @@ fn parse_fields<H: HeaderAccess>(
     finish(h, v)
 }
 
-/// At most nine decimal digits fit in u32 and are exact as f64. Other
-/// forms use the general C-style number parser, including valid prefixes.
+/// Up to 15 decimal digits are exact as f64, as is the power of ten below them, so one
+/// division rounds as `strtod` does. Other forms use the general C-style number parser,
+/// including valid prefixes.
 #[inline]
 fn parse_qual(s: &[u8], p: usize, q: usize) -> f32 {
+    const POW10: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
     if !not_dot(s, p) {
         return encoding::float_missing();
     }
-    if q - p <= 9 {
-        let mut value = 0u32;
-        for &c in &s[p..q] {
+    let text = &s[p..q];
+    if text.len() <= 15 && text.first().is_none_or(u8::is_ascii_digit) {
+        let mut value = 0u64;
+        let mut point = None;
+        for (i, &c) in text.iter().enumerate() {
             let d = c.wrapping_sub(b'0');
-            if d > 9 {
+            if d <= 9 {
+                value = 10 * value + u64::from(d);
+            } else if c == b'.' && point.is_none() {
+                point = Some(i);
+            } else {
                 return number::strtod(s, p).0 as f32;
             }
-            value = 10 * value + u32::from(d);
         }
-        return value as f32;
+        let decimals = point.map_or(0, |i| text.len() - 1 - i);
+        return (value as f64 / POW10[decimals]) as f32;
     }
     number::strtod(s, p).0 as f32
 }
@@ -758,6 +768,19 @@ mod tests {
             "999999999",
             "1000000000",
             "1.2",
+            "1.",
+            "1..2",
+            "1.2.3",
+            "32.52",
+            "0.1",
+            "0.30000001",
+            "8388608.5",
+            "16777217.00001",
+            "1234567.8901234",
+            "12345678.9012345",
+            "0.0000000000001",
+            "1.2e3",
+            ".",
             ".3",
             "1e-8",
             "1e9999",
@@ -774,7 +797,9 @@ mod tests {
             check(token);
         }
         for i in 0..1000u32 {
-            check(&(i.wrapping_mul(17005297) % 1000000000).to_string());
+            let n = i.wrapping_mul(17005297) % 1000000000;
+            check(&n.to_string());
+            check(&format!("{}.{}", n % 10007, i));
         }
     }
 }

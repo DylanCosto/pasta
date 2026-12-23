@@ -22,8 +22,9 @@ use self::inputs::Inputs;
 use crate::options::{last_index, later};
 use crate::{
     commands::head::apply_verbosity,
-    convert::Convert,
+    convert::{Convert, SiteFormat},
     filter::{self, FilterLogic, RecordFilter},
+    pipeline::Print,
     raw_input::strerror,
 };
 
@@ -515,7 +516,7 @@ fn open_inputs(
     if others.is_empty() {
         let reader =
             SyncedReader::open(fname, selection.options()?).map_err(|e| fail(fname, &e))?;
-        return Ok(Inputs::single(reader));
+        return Ok(Inputs::single(fname, reader));
     }
     // Several inputs need an index (HTSlib's `require_index`): open them with regions, the
     // explicit ones or, until all sequence names are known, none.
@@ -542,11 +543,65 @@ struct Query<'a> {
     out_name: &'a str,
 }
 
-/// A query set up for one set of inputs.
+/// A query set up for one set of inputs: what prints the records.
 struct Prepared {
+    /// The samples to print (`-s`), in order.
+    order: Option<Vec<usize>>,
     conv: Convert,
+    /// The format when it has only fixed columns, which needs none of `conv`.
+    site_format: Option<SiteFormat>,
     filter: Option<(Box<dyn RecordFilter + Send>, FilterLogic)>,
-    filter_unpack: Unpack,
+    /// How much of each record the format and the filter read.
+    max_unpack: Unpack,
+    scope: Scope,
+    /// The filter's result for each sample.
+    smpl_pass: Vec<bool>,
+}
+
+impl Prepared {
+    /// Whether a copy on another thread prints the same for a record.
+    fn is_record_local(&self) -> bool {
+        self.conv.is_record_local()
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|(filter, _)| filter.is_record_local())
+    }
+}
+
+impl Print for Prepared {
+    fn max_unpack(&self) -> Unpack {
+        self.max_unpack
+    }
+
+    fn print(
+        &mut self,
+        header: &Header,
+        rec: &mut Record,
+        out: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        // The filter and the format each decode what they read.
+        let mut have_mask = false;
+        if let Some((filter, logic)) = &mut self.filter {
+            let pass = filter.pass(header, rec)?;
+            self.smpl_pass.clear();
+            if let Some(mask) = filter.sample_mask() {
+                self.smpl_pass.extend_from_slice(mask);
+                have_mask = true;
+            }
+            let n_sample = rec.sample_count().min(self.smpl_pass.len());
+            let mask = have_mask.then_some(&mut self.smpl_pass[..n_sample]);
+            if !keep(pass, *logic, self.scope, mask) {
+                return Ok(());
+            }
+        }
+        if let Some(format) = &self.site_format {
+            format.append(header, rec, out);
+            return Ok(());
+        }
+        let mask = have_mask.then_some(&self.smpl_pass[..]);
+        self.conv.append_line(header, rec, mask, out)
+    }
 }
 
 impl Query<'_> {
@@ -568,7 +623,13 @@ impl Query<'_> {
             }
             order = Some(sample_order(reader.header(), list, source)?);
         }
-        let header = reader.header();
+        let prepared = self.prepare(reader.header(), order)?;
+        reader.set_max_unpack(prepared.max_unpack);
+        Ok(prepared)
+    }
+
+    /// Sets up the format and the filter for a header.
+    fn prepare(&self, header: &Header, order: Option<Vec<usize>>) -> anyhow::Result<Prepared> {
         let mut conv = Convert::new(header, order.as_deref(), self.format_str)?;
         if self.force_newline {
             conv.force_newline(header)?;
@@ -576,13 +637,8 @@ impl Query<'_> {
         if self.allow_undef_tags {
             conv.set_allow_undef_tags();
         }
-        let mut max_unpack = conv.max_unpack();
         let filter = match self.filter_expr {
-            Some((expr, logic)) => {
-                let f = filter::init(header, expr)?;
-                max_unpack |= f.max_unpack();
-                Some((f, logic))
-            }
+            Some((expr, logic)) => Some((filter::init(header, expr)?, logic)),
             None => None,
         };
         let filter_unpack = filter
@@ -595,11 +651,20 @@ impl Query<'_> {
         if let Some(text) = self.print_filtered {
             conv.set_print_filtered(text.as_bytes());
         }
-        reader.set_max_unpack(max_unpack);
+        let max_unpack = conv.max_unpack() | filter_unpack;
+        let scope = if max_unpack.contains(Unpack::FMT) {
+            Scope::Samples
+        } else {
+            Scope::Site
+        };
         Ok(Prepared {
+            order,
+            site_format: conv.site_format(),
             conv,
             filter,
-            filter_unpack,
+            max_unpack,
+            scope,
+            smpl_pass: Vec::new(),
         })
     }
 
@@ -643,77 +708,43 @@ impl Query<'_> {
         print_header: u8,
         out: &mut impl Write,
     ) -> anyhow::Result<()> {
-        let Prepared {
-            conv,
-            filter,
-            filter_unpack,
-        } = prepared;
         let mut str = Vec::new();
         if print_header > 0 {
             if print_header > 1 {
-                conv.set_no_hdr_indices();
+                prepared.conv.set_no_hdr_indices();
             }
-            conv.header_line(reader.header(), &mut str);
+            prepared.conv.header_line(reader.header(), &mut str);
             self.write(out, &str)?;
         }
-        // Only independent site fields can bypass the general converter.
-        // Keep the synced reader for multiple files, regions and targets.
-        let projection = conv.site_format();
+        // The records of one input read straight through, or of whole sequences read through
+        // its index, are parsed and printed on the workers.
         if self.threads > 0
-            && self.samples.is_none()
-            && filter.is_none()
-            && let Some(format) = projection.as_ref()
-            && let Some(input) = reader.batch_input()
-            && crate::pipeline::stream_query(input, self.threads, format.clone(), |data| {
-                self.write(out, data)
-            })? == crate::pipeline::Streamed::Done
+            && prepared.is_record_local()
+            && let order = prepared.order.clone()
+            && let Some((input, reopen)) = reader.batch_input()
+            && crate::pipeline::stream_query(
+                input,
+                self.threads,
+                &reopen,
+                prepared,
+                &|header| Ok(Box::new(self.prepare(header, order.clone())?)),
+                |data| self.write(out, data),
+            )? == crate::pipeline::Streamed::Done
         {
             if let Some(e) = reader.take_pending_error() {
                 bail!("Error: {e}");
             }
             return Ok(());
         }
-        let scope =
-            if conv.max_unpack().contains(Unpack::FMT) || filter_unpack.contains(Unpack::FMT) {
-                Scope::Samples
-            } else {
-                Scope::Site
-            };
         let mut rec = Box::new(Record::new());
-        let mut smpl_pass: Vec<bool> = Vec::new();
         loop {
             match reader.next_record_boxed(&mut rec) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => bail!("Error: {e}"),
             }
-            // The filter and the format each decode what they read.
-            let header = reader.header();
-            let mut have_mask = false;
-            if let Some((flt, logic)) = filter {
-                let pass = flt.pass(header, &mut rec)?;
-                smpl_pass.clear();
-                if let Some(mask) = flt.sample_mask() {
-                    smpl_pass.extend_from_slice(mask);
-                    have_mask = true;
-                }
-                let n_sample = rec.sample_count().min(smpl_pass.len());
-                let mask = have_mask.then_some(&mut smpl_pass[..n_sample]);
-                if !keep(pass, *logic, scope, mask) {
-                    continue;
-                }
-            }
-            if let Some(format) = &projection {
-                str.clear();
-                format.append(header, &mut rec, &mut str);
-            } else {
-                conv.line(
-                    header,
-                    &mut rec,
-                    have_mask.then_some(&smpl_pass[..]),
-                    &mut str,
-                )?;
-            }
+            str.clear();
+            prepared.print(reader.header(), &mut rec, &mut str)?;
             if !str.is_empty() {
                 self.write(out, &str)?;
             }

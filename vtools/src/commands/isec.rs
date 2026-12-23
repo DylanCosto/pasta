@@ -20,9 +20,10 @@ use pasta::variant::{
 
 use crate::options::later;
 use crate::{
-    commands::head::apply_verbosity,
+    commands::{head::apply_verbosity, norm::emit::Encoding},
     filter::{self, FilterLogic, RecordFilter},
     output::{self, OutputSetting, WriteIndex},
+    parts::{self, Progress, Records, Work},
     raw_input::strerror,
     version,
 };
@@ -356,6 +357,8 @@ fn parse_overlap(s: Option<&str>, default: Overlap, what: &str) -> anyhow::Resul
 /// A file being written: its name, writer, and the index it should get.
 struct OutFile {
     name: String,
+    /// The reader whose records and header it has.
+    reader: usize,
     writer: Writer,
     index: IndexPlan,
 }
@@ -377,18 +380,106 @@ enum IndexPlan {
 /// A file's filter expression and whether it includes or excludes.
 type BoxedFilter = (Box<dyn RecordFilter + Send>, FilterLogic);
 
-/// The state of bcftools' `args_t` that the main loop needs.
-struct Isec {
+/// The inputs and their filters.
+struct Shared {
     sr: SyncedReaders,
-    op: Op,
     filters: Vec<Option<BoxedFilter>>,
+}
+
+/// Which records go where.
+#[derive(Clone)]
+struct Plan {
+    op: Op,
     /// The files to write with `-p` (all when `None`).
     write: Option<Vec<bool>>,
     iwrite: usize,
-    nwrite: usize,
-    prefix: Option<String>,
     /// Whether the records of one file go to standard output or `-o` (`out_std`).
     out_std: bool,
+    /// Whether there is a list of sites.
+    sites: bool,
+    /// The `-p` outputs that are written, by bcftools' file number.
+    outs: Vec<bool>,
+}
+
+/// Takes the output of the main loop.
+trait Output {
+    /// Writes a record to standard output or `-o`.
+    fn std_record(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<()>;
+    /// Writes a record to `-p` output `k`.
+    fn prefix_record(&mut self, k: usize, header: &Header, rec: &mut Record) -> anyhow::Result<()>;
+    /// Writes a line of the list of sites.
+    fn site(&mut self, line: &[u8]) -> anyhow::Result<()>;
+}
+
+/// The output of a part of the inputs, which the main thread writes.
+#[derive(Default)]
+struct PartOutput {
+    std: Records,
+    outs: Vec<Records>,
+    sites: Vec<u8>,
+}
+
+/// A worker's output.
+struct Buffers<'a> {
+    part: &'a mut PartOutput,
+    encoding: Encoding,
+}
+
+impl Output for Buffers<'_> {
+    fn std_record(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<()> {
+        self.part.std.push(header, rec, self.encoding)
+    }
+
+    fn prefix_record(&mut self, k: usize, header: &Header, rec: &mut Record) -> anyhow::Result<()> {
+        if self.part.outs.len() <= k {
+            self.part.outs.resize_with(k + 1, Records::default);
+        }
+        self.part.outs[k].push(header, rec, self.encoding)
+    }
+
+    fn site(&mut self, line: &[u8]) -> anyhow::Result<()> {
+        self.part.sites.extend_from_slice(line);
+        Ok(())
+    }
+}
+
+/// A worker for parts of the inputs.
+struct Worker {
+    shared: Shared,
+    plan: Plan,
+    encoding: Encoding,
+}
+
+impl Work for Worker {
+    type Output = PartOutput;
+
+    fn inputs(&mut self) -> &mut SyncedReaders {
+        &mut self.shared.sr
+    }
+
+    fn run(&mut self, out: &mut PartOutput) -> anyhow::Result<()> {
+        let encoding = self.encoding;
+        self.shared.main_loop(
+            &self.plan,
+            &mut Buffers {
+                part: out,
+                encoding,
+            },
+        )
+    }
+}
+
+/// The state of bcftools' `args_t` that the main loop needs.
+struct Isec {
+    shared: Shared,
+    plan: Plan,
+    nwrite: usize,
+    prefix: Option<String>,
+    files: Files,
+}
+
+/// The open outputs.
+struct Files {
     std_writer: Option<Writer>,
     out_name: String,
     /// The index file of the standard output or `-o` output, when `-W` asks for one.
@@ -561,9 +652,39 @@ pub fn run(mut args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
         }
     }
 
+    let setup = Setup {
+        files,
+        pairing,
+        apply_filters: args.apply_filters.clone(),
+        filters: flt.clone(),
+    };
     let mut isec = init(&args, sr, op, flt, write_index, &settings, targets)?;
-    isec.run(&args, write_index, &settings)?;
+    isec.run(&args, write_index, &settings, setup)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// What a worker needs to open the inputs as the main thread does.
+#[derive(Clone)]
+struct Setup {
+    files: Vec<String>,
+    pairing: Pairing,
+    apply_filters: Option<String>,
+    filters: Vec<(Option<String>, FilterLogic)>,
+}
+
+impl Setup {
+    /// Opens the inputs again; `None` when one cannot be opened.
+    fn open(self) -> Option<Shared> {
+        let mut sr = SyncedReaders::new();
+        sr.set_pairing(self.pairing);
+        sr.set_apply_filters(self.apply_filters.as_deref().map(str::as_bytes));
+        sr.set_index_requirement(IndexRequirement::Required);
+        for f in &self.files {
+            sr.add_reader(f).ok()?;
+        }
+        let filters = init_filters(&sr, self.filters).ok()?;
+        Some(Shared { sr, filters })
+    }
 }
 
 /// The filters of the files: one `-i/-e` for all of them, or one each.
@@ -670,20 +791,25 @@ fn init(
     }
 
     let mut isec = Isec {
-        sr,
-        op,
-        filters,
-        write,
-        iwrite,
+        shared: Shared { sr, filters },
+        plan: Plan {
+            op,
+            write,
+            iwrite,
+            out_std: (nwrite == 1 && args.prefix.is_none()) || (targets.is_some() && nreaders == 1),
+            sites: false,
+            outs: Vec::new(),
+        },
         nwrite,
         prefix: args.prefix.clone(),
-        out_std: (nwrite == 1 && args.prefix.is_none()) || (targets.is_some() && nreaders == 1),
-        std_writer: None,
-        out_name: String::new(),
-        out_index_name: String::new(),
-        sites: None,
-        sites_name: String::new(),
-        outs: Vec::new(),
+        files: Files {
+            std_writer: None,
+            out_name: String::new(),
+            out_index_name: String::new(),
+            sites: None,
+            sites_name: String::new(),
+            outs: Vec::new(),
+        },
     };
 
     if let Some(prefix) = &args.prefix {
@@ -697,9 +823,9 @@ fn init(
             },
             None => Box::new(BufWriter::new(output::stdout())),
         };
-        if !isec.out_std {
-            isec.sites = Some(sites);
-            isec.sites_name = args
+        if !isec.plan.out_std {
+            isec.files.sites = Some(sites);
+            isec.files.sites_name = args
                 .output
                 .as_deref()
                 .map_or_else(|| "standard output".to_owned(), |p| p.display().to_string());
@@ -718,7 +844,7 @@ impl Isec {
         write_index: Option<WriteIndex>,
         settings: &[OutputSetting],
     ) -> anyhow::Result<()> {
-        let nreaders = self.sr.reader_count();
+        let nreaders = self.shared.sr.reader_count();
         let readme_name = format!("{prefix}/README.txt");
         mkdir_p(&readme_name)?;
         let mut log = match File::create(&readme_name) {
@@ -750,8 +876,12 @@ impl Isec {
                 (true, false) => (IndexPlan::Impossible, 0),
             }
         };
-        let nfiles = if self.op == Op::Venn { 4 } else { nreaders };
-        self.outs = (0..nfiles).map(|_| None).collect();
+        let nfiles = if self.plan.op == Op::Venn {
+            4
+        } else {
+            nreaders
+        };
+        self.files.outs = (0..nfiles).map(|_| None).collect();
         for (i, j, legend) in self.prefix_outputs() {
             let name = format!("{prefix}/{i:04}.{suffix}");
             mkdir_p(&name)?;
@@ -764,9 +894,9 @@ impl Isec {
                 Err(_) => bail!("Could not open {name}"),
             };
             if !args.no_version {
-                version::append_version(self.sr.header_mut(j), "isec")?;
+                version::append_version(self.shared.sr.header_mut(j), "isec")?;
             }
-            let header = self.sr.header(j);
+            let header = self.shared.sr.header(j);
             if writer.write_header(header).is_err() {
                 bail!("[init_data] Error: cannot write to {name}");
             }
@@ -780,8 +910,9 @@ impl Isec {
                 writer.start_index(header)?;
             }
             writeln!(log, "{name}\t{legend}")?;
-            self.outs[i] = Some(OutFile {
+            self.files.outs[i] = Some(OutFile {
                 name,
+                reader: j,
                 writer,
                 index,
             });
@@ -790,20 +921,20 @@ impl Isec {
         let sites_name = format!("{prefix}/sites.txt");
         mkdir_p(&sites_name)?;
         match File::create(&sites_name) {
-            Ok(f) => self.sites = Some(Box::new(BufWriter::new(f))),
+            Ok(f) => self.files.sites = Some(Box::new(BufWriter::new(f))),
             Err(e) => bail!("{sites_name}: {}", strerror(&e)),
         }
-        self.sites_name = sites_name;
+        self.files.sites_name = sites_name;
         Ok(())
     }
 
     /// The `-p` outputs to open: their number, the reader whose header they take, and their
     /// README legend.
     fn prefix_outputs(&self) -> Vec<(usize, usize, String)> {
-        let fname = |i: usize| self.sr.file_name(i).to_owned();
-        let wants = |i: usize| self.write.as_ref().is_none_or(|w| w[i]);
+        let fname = |i: usize| self.shared.sr.file_name(i).to_owned();
+        let wants = |i: usize| self.plan.write.as_ref().is_none_or(|w| w[i]);
         let mut open: Vec<(usize, usize, String)> = Vec::new();
-        if self.op == Op::Venn {
+        if self.plan.op == Op::Venn {
             let (a, b) = (fname(0), fname(1));
             if wants(0) {
                 open.push((0, 0, format!("for records private to\t{a}")));
@@ -826,11 +957,11 @@ impl Isec {
                 ));
             }
         } else {
-            for i in 0..self.sr.reader_count() {
+            for i in 0..self.shared.sr.reader_count() {
                 if !wants(i) {
                     continue;
                 }
-                if self.op == Op::Complement && i > 0 {
+                if self.plan.op == Op::Complement && i > 0 {
                     break;
                 }
                 open.push((i, i, format!("for stripped\t{}", fname(i))));
@@ -876,58 +1007,45 @@ impl Isec {
         args: &Args,
         write_index: Option<WriteIndex>,
         settings: &[OutputSetting],
+        setup: Setup,
     ) -> anyhow::Result<()> {
-        let nreaders = self.sr.reader_count();
-        let out_std = self.out_std;
+        let out_std = self.plan.out_std;
         if out_std {
             self.open_out_std(args, write_index, settings)?;
         }
         if self.nwrite == 0 && !out_std && self.prefix.is_none() {
             eprintln!("Note: -w option not given, printing list of sites...");
         }
-        // VCF lines of records that are never written need no FORMAT parsing (pairing reads
-        // up to INFO/END), unless a filter may look at them.
-        for i in 0..nreaders {
-            let written = if out_std {
-                i == self.iwrite
-            } else {
-                self.prefix.is_some()
-                    && self.write.as_ref().is_none_or(|w| w[i])
-                    && (self.op != Op::Complement || i == 0)
-            };
-            if !written && self.filters.get(i).is_none_or(Option::is_none) {
-                self.sr.set_reader_max_unpack(i, Unpack::SHR);
-            }
-        }
-
-        let result = self.main_loop(nreaders);
+        self.plan.sites = self.files.sites.is_some();
+        self.plan.outs = self.files.outs.iter().map(Option::is_some).collect();
+        let result = self.read_inputs(isec_threads(args), setup);
         if let Err(e) = result {
             self.abandon();
             return Err(e);
         }
-        if let Some(e) = self.sr.take_pending_error() {
+        if let Some(e) = self.shared.sr.take_pending_error() {
             self.abandon();
             bail!("Error: {e}");
         }
-        if let Some(w) = self.std_writer.take() {
+        if let Some(w) = self.files.std_writer.take() {
             match w.finish() {
                 Ok(()) => {}
                 Err(WriteError::Index(_)) => bail!("Error: cannot write to index"),
                 Err(WriteError::SaveIndex(_)) => {
-                    bail!("Error: cannot write to index {}", self.out_index_name)
+                    bail!("Error: cannot write to index {}", self.files.out_index_name)
                 }
                 Err(e @ WriteError::Deferred(_)) => {
-                    let name = &self.out_name;
+                    let name = &self.files.out_name;
                     return Err(output::write_failure(e, || {
                         anyhow::anyhow!("[isec_vcf] Error: cannot write to {name}")
                     }));
                 }
                 Err(e) => {
                     // bcftools names standard output "-" here.
-                    let name = if self.out_name == "standard output" {
+                    let name = if self.files.out_name == "standard output" {
                         "-"
                     } else {
-                        &self.out_name
+                        &self.files.out_name
                     };
                     return Err(output::write_failure(e, || {
                         anyhow::anyhow!("[isec_vcf] Error: close failed .. {name}")
@@ -936,12 +1054,13 @@ impl Isec {
             }
         }
         // destroy_data: close (and index) each -p output in turn.
-        for k in 0..self.outs.len() {
+        for k in 0..self.files.outs.len() {
             let Some(OutFile {
                 name,
                 writer,
                 index,
-            }) = self.outs[k].take()
+                ..
+            }) = self.files.outs[k].take()
             else {
                 continue;
             };
@@ -962,13 +1081,59 @@ impl Isec {
                 }
             }
         }
-        if let Some(s) = &mut self.sites
+        if let Some(s) = &mut self.files.sites
             && let Err(e) = s.flush()
         {
-            let name = &self.sites_name;
+            let name = &self.files.sites_name;
             return Err(output::write_failure(e, || {
                 anyhow::anyhow!("[isec_vcf] Error: close failed .. {name}")
             }));
+        }
+        Ok(())
+    }
+
+    /// The main loop, over parts of the inputs at the same time with threads.
+    fn read_inputs(&mut self, threads: usize, setup: Setup) -> anyhow::Result<()> {
+        let Self {
+            shared,
+            plan,
+            files,
+            ..
+        } = self;
+        shared.limit_unpack(plan);
+        let writer = files
+            .std_writer
+            .as_ref()
+            .or_else(|| files.outs.iter().flatten().map(|o| &o.writer).next());
+        let encoding = writer.map_or(Encoding::Vcf, Encoding::of);
+        // The workers would read a file in an expression again, which a pipe does not allow.
+        let reads_file = setup
+            .filters
+            .iter()
+            .any(|(expr, _)| expr.as_ref().is_some_and(|e| e.contains('@')));
+        let progress = match parts::plan(&shared.sr, threads) {
+            Some(parts) if !reads_file => {
+                let headers: Vec<Header> = (0..shared.sr.reader_count())
+                    .map(|i| shared.sr.header(i).clone())
+                    .collect();
+                let worker_plan = plan.clone();
+                let make = move || {
+                    let mut shared = setup.clone().open()?;
+                    shared.limit_unpack(&worker_plan);
+                    Some(Worker {
+                        shared,
+                        plan: worker_plan.clone(),
+                        encoding,
+                    })
+                };
+                parts::run(parts, &mut shared.sr, make, |part| {
+                    files.write_part(&headers, plan, part)
+                })?
+            }
+            _ => Progress::Nothing,
+        };
+        if progress != Progress::Everything {
+            shared.main_loop(plan, files)?;
         }
         Ok(())
     }
@@ -982,7 +1147,7 @@ impl Isec {
     ) -> anyhow::Result<()> {
         let (ty, level) = output::resolve(settings, args.output.as_deref())?;
         let out_path = args.output.as_deref().map(output::data_path);
-        self.out_name = args
+        self.files.out_name = args
             .output
             .as_deref()
             .map_or_else(|| "standard output".to_owned(), |p| p.display().to_string());
@@ -991,43 +1156,65 @@ impl Isec {
             &output::write_options(ty, level, isec_threads(args)),
         ) {
             Ok(w) => w,
-            Err(e) => bail!("Can't write to {}: {}", self.out_name, strerror(&e)),
+            Err(e) => bail!("Can't write to {}: {}", self.files.out_name, strerror(&e)),
         };
         if !args.no_version {
-            version::append_version(self.sr.header_mut(self.iwrite), "isec")?;
+            version::append_version(self.shared.sr.header_mut(self.plan.iwrite), "isec")?;
         }
-        let header = self.sr.header(self.iwrite);
+        let header = self.shared.sr.header(self.plan.iwrite);
         if writer.write_header(header).is_err() {
-            bail!("[isec_vcf] Error: cannot write to {}", self.out_name);
+            bail!("[isec_vcf] Error: cannot write to {}", self.files.out_name);
         }
         if let Some(fmt) = write_index {
             let ok = match output::index_request(fmt, ty, args.output.as_deref()) {
                 Some(req) => {
-                    self.out_index_name = req.path.display().to_string();
+                    self.files.out_index_name = req.path.display().to_string();
                     writer.request_index(req).is_ok()
                 }
                 None => false,
             };
             if !ok {
-                bail!("Error: failed to initialise index for {}", self.out_name);
+                bail!(
+                    "Error: failed to initialise index for {}",
+                    self.files.out_name
+                );
             }
             writer.start_index(header)?;
         }
-        self.std_writer = Some(writer);
+        self.files.std_writer = Some(writer);
         Ok(())
     }
 
     /// Drops all output without flushing, as bcftools' `error()` exits.
     fn abandon(&mut self) {
-        if let Some(w) = self.std_writer.take() {
+        if let Some(w) = self.files.std_writer.take() {
             w.abandon();
         }
-        for out in self.outs.iter_mut().filter_map(Option::take) {
+        for out in self.files.outs.iter_mut().filter_map(Option::take) {
             out.writer.abandon();
         }
         // stdio streams are flushed at exit.
-        if let Some(s) = &mut self.sites {
+        if let Some(s) = &mut self.files.sites {
             let _ = s.flush();
+        }
+    }
+}
+
+impl Shared {
+    /// VCF lines of records that are never written need no FORMAT parsing (pairing reads up to
+    /// INFO/END), unless a filter may look at them.
+    fn limit_unpack(&mut self, plan: &Plan) {
+        for i in 0..self.sr.reader_count() {
+            let written = if plan.out_std {
+                i == plan.iwrite
+            } else {
+                !plan.outs.is_empty()
+                    && plan.write.as_ref().is_none_or(|w| w[i])
+                    && (plan.op != Op::Complement || i == 0)
+            };
+            if !written && self.filters.get(i).is_none_or(Option::is_none) {
+                self.sr.set_reader_max_unpack(i, Unpack::SHR);
+            }
         }
     }
 
@@ -1054,11 +1241,13 @@ impl Isec {
         Ok(n)
     }
 
-    fn main_loop(&mut self, nreaders: usize) -> anyhow::Result<()> {
+    /// Reads the inputs to the end of their regions.
+    fn main_loop(&mut self, plan: &Plan, out: &mut impl Output) -> anyhow::Result<()> {
+        let nreaders = self.sr.reader_count();
         let mut site = Vec::new();
         loop {
             let n = match self.sr.next_line() {
-                Ok(0) => break,
+                Ok(0) => return Ok(()),
                 Ok(n) => n,
                 Err(e) => bail!("Error: {e}"),
             };
@@ -1067,7 +1256,7 @@ impl Isec {
                 continue; // filtered in all files
             };
             let n = n as i64;
-            let keep = match &self.op {
+            let keep = match &plan.op {
                 Op::Complement => n == 1 && self.sr.has_line(0),
                 Op::Equal(k) => n == *k,
                 Op::Plus(k) => n >= *k,
@@ -1078,18 +1267,13 @@ impl Isec {
             if !keep {
                 continue;
             }
-            if let Some(w) = &mut self.std_writer {
-                if let Some((rec, header)) = self.sr.line_with_header(self.iwrite)
-                    && let Err(e) = w.write_record(header, rec)
-                {
-                    let name = &self.out_name;
-                    return Err(output::write_failure(e, || {
-                        anyhow::anyhow!("[isec_vcf] Error: cannot write to {name}")
-                    }));
+            if plan.out_std {
+                if let Some((rec, header)) = self.sr.line_with_header(plan.iwrite) {
+                    out.std_record(header, rec)?;
                 }
                 continue;
             }
-            if let Some(sites) = &mut self.sites {
+            if plan.sites {
                 site.clear();
                 let (rec, header) = self
                     .sr
@@ -1101,46 +1285,98 @@ impl Isec {
                     site.push(if self.sr.has_line(i) { b'1' } else { b'0' });
                 }
                 site.push(b'\n');
-                if let Err(e) = sites.write_all(&site) {
-                    let (len, name) = (site.len(), &self.sites_name);
-                    return Err(output::write_failure(e, || {
-                        anyhow::anyhow!("[isec_vcf] Error: failed to write {len} bytes to {name}")
-                    }));
+                out.site(&site)?;
+            }
+            if plan.outs.is_empty() {
+                continue;
+            }
+            if plan.op == Op::Venn && self.sr.has_line(0) && self.sr.has_line(1) {
+                // Shared by both: each file's record goes to its own "shared" output.
+                self.write_to(plan, out, 2, 0)?;
+                self.write_to(plan, out, 3, 1)?;
+                continue;
+            }
+            for i in 0..nreaders {
+                if self.sr.has_line(i) {
+                    self.write_to(plan, out, i, i)?;
                 }
             }
-            if self.prefix.is_some() {
-                self.write_prefix(nreaders)?;
-            }
         }
-        Ok(())
-    }
-
-    /// Writes the current records to the `-p` outputs.
-    fn write_prefix(&mut self, nreaders: usize) -> anyhow::Result<()> {
-        if self.op == Op::Venn && self.sr.has_line(0) && self.sr.has_line(1) {
-            // Shared by both: each file's record goes to its own "shared" output.
-            self.write_to(2, 0)?;
-            return self.write_to(3, 1);
-        }
-        for i in 0..nreaders {
-            if self.sr.has_line(i) {
-                self.write_to(i, i)?;
-            }
-        }
-        Ok(())
     }
 
     /// Writes reader `i`'s record to `-p` output `k`, unless `-w` leaves file `i` out.
-    fn write_to(&mut self, k: usize, i: usize) -> anyhow::Result<()> {
-        if self.write.as_ref().is_some_and(|w| !w[i]) {
+    fn write_to(
+        &mut self,
+        plan: &Plan,
+        out: &mut impl Output,
+        k: usize,
+        i: usize,
+    ) -> anyhow::Result<()> {
+        if plan.write.as_ref().is_some_and(|w| !w[i]) || plan.outs.get(k) != Some(&true) {
             return Ok(());
         }
-        let Some(out) = self.outs.get_mut(k).and_then(Option::as_mut) else {
-            return Ok(());
-        };
         let (rec, header) = self.sr.line_with_header(i).expect("the reader has a line");
+        out.prefix_record(k, header, rec)
+    }
+}
+
+impl Files {
+    /// bcftools' error for a record that cannot be written to standard output or `-o`.
+    fn std_error(&self, e: WriteError) -> anyhow::Error {
+        output::write_failure(e, || {
+            anyhow::anyhow!("[isec_vcf] Error: cannot write to {}", self.out_name)
+        })
+    }
+
+    /// Writes the output of a part, and empties it.
+    fn write_part(
+        &mut self,
+        sr: &[Header],
+        plan: &Plan,
+        part: &mut PartOutput,
+    ) -> anyhow::Result<()> {
+        if let Some(w) = &mut self.std_writer
+            && let Err(e) = part.std.write(&sr[plan.iwrite], w)
+        {
+            return Err(self.std_error(e));
+        }
+        for line in part.sites.split_inclusive(|&c| c == b'\n') {
+            self.site(line)?;
+        }
+        part.sites.clear();
+        for (k, records) in part.outs.iter_mut().enumerate() {
+            let Some(out) = self.outs.get_mut(k).and_then(Option::as_mut) else {
+                continue;
+            };
+            if records.write(&sr[out.reader], &mut out.writer).is_err() {
+                bail!("[isec_vcf] Error: cannot write");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Output for Files {
+    fn std_record(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<()> {
+        let w = self.std_writer.as_mut().expect("the output is open");
+        w.write_record(header, rec).map_err(|e| self.std_error(e))
+    }
+
+    fn prefix_record(&mut self, k: usize, header: &Header, rec: &mut Record) -> anyhow::Result<()> {
+        let out = self.outs[k].as_mut().expect("the output is open");
         if out.writer.write_record(header, rec).is_err() {
             bail!("[isec_vcf] Error: cannot write");
+        }
+        Ok(())
+    }
+
+    fn site(&mut self, line: &[u8]) -> anyhow::Result<()> {
+        let sites = self.sites.as_mut().expect("the list of sites is open");
+        if let Err(e) = sites.write_all(line) {
+            let (len, name) = (line.len(), &self.sites_name);
+            return Err(output::write_failure(e, || {
+                anyhow::anyhow!("[isec_vcf] Error: failed to write {len} bytes to {name}")
+            }));
         }
         Ok(())
     }

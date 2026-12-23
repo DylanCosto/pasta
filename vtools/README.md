@@ -26,11 +26,11 @@ cargo install --locked --path vtools
 | `filter` | `filter` | `-i/-e` with bcftools' whole expression language (no Perl): INFO and FORMAT tags with vector and sample subscripts (`TAG[1]`, `TAG[0,2-]`, `FMT/AD[0:1]`, `AD[*:GT]`, `GT[@samples.txt]`), GT classes (`het`, `hom`, `hap`, `mis`, `ref`, `alt`, `RR`, `RA`, `AA`, `aA`, `R`, `A`) and genotype strings, `QUAL`, `FILTER` (`=`, `!=`, `~`, `!~`), `ID` (also `@file`), `CHROM`, `POS`, `REF`, `ALT`, `TYPE`, `ILEN`, `N_ALT`, `N_SAMPLES`, `N_MISSING`, `F_MISSING`, computed `AC`, `AN`, `AF`, `MAC`, `MAF`, functions `MAX`, `MIN`, `AVG/MEAN`, `MEDIAN`, `STDEV`, `SUM`, `ABS`, `COUNT`, `STRLEN`, `PHRED`, `binom`, `fisher`, `N_PASS`, `F_PASS`, `SMPL_*`/`s*`, arithmetic (`+ - * / %`), regexes (`~`, `!~`, `/i`), `&`/`&&` and `\|`/`\|\|` per-sample logic, `"."` as missing; `-s/--soft-filter` (`+` for `FilterN`), `-m/--mode +x`, `-g/--SnpGap INT[:TYPE]`, `-G/--IndelGap`, `--mask`, `-M/--mask-file` (`^`, `--mask-overlap`), `-S/--set-GTs .\|0`; `-r`, `-R`, positional regions, `--regions-overlap`, `-t`, `-T`, `--targets-overlap`; `-o`, `-O`, `--threads`, `-W/--write-index`, `--no-version`, `-v/--verbosity` |
 | `head` | `head` | `-h/--headers`, `-n/--records`, `-s/--samples` (the later of `-n` and `-s` sets the count), `-v/--verbosity`; numbers as `strtoull` reads them (`0x10`, `010`, `-1`) |
 | `annotate` | `annotate` | Annotations from a VCF/BCF (read in step through the indexes, `--pair-logic`/`--collapse snps\|indels\|both\|all\|any\|some\|exact\|none\|id`) or a tab-delimited file (tabix-indexed and streamed, or held in memory when it has END/TO columns, plain or bgzipped, BED by extension; `--min-overlap`, `--single-overlaps`); `-c` with every column form (`CHROM`, `POS`, `FROM`/`BEG`, `TO`/`END`, `REF`, `ALT`, `ID`, `QUAL`, `FILTER`, `INFO`, `FORMAT`, `[INFO/]TAG`, `FMT/TAG`, `-` to skip, `^` exclusions, `+`/`-`/`=`/`.` modes, `~ID`, `~INFO/END`, `~TAG`, `-POS`, `NEW:=OLD`, `ID:=TAG`, `INFO/TAG:=ID\|FILTER`, sample columns), `-C`, `-l` (`first`, `append`, `append-missing`, `unique`, `sum`, `avg`, `min`, `max`), `-x` (`ID`, `QUAL`, `FILTER`, `INFO`, `FORMAT`, `INFO/TAG`, `FMT/TAG`, `FILTER/NAME`, `^` keep lists, `##key` and structured header lines), `-k`, `-h`, `-H`, `-I [+]FORMAT`, `-m [+-]TAG`, `-i/-e` with `{}` values from the annotation line, `-s/-S`, `--rename-chrs`, `--rename-annots`, `--force`, `-r/-R/--regions-overlap`, `-o/-O/--threads/-W/--no-version/-v`. With `--threads`, a single VCF input is parsed and the output formatted or encoded on worker threads |
-| `query` | `query` | `-f` with every field of bcftools' format strings (`%CHROM`, `%POS`, `%POS0`, `%END`, `%END0`, `%ID`, `%REF`, `%ALT{N}`, `%FIRST_ALT`, `%QUAL`, `%FILTER`, `%TYPE`, `%IS_TS`, `%MASK`, `%LINE`, `%INFO`, `%INFO/TAG{N}`, `%TAG`, `%FORMAT`, and in `[ ]` `%SAMPLE`, `%GT`, `%TGT`, `%IUPACGT`, `%TAG{N}`, `%PBINOM(TAG)`, `%TBCSQ`; `%N_PASS(EXPR)` and filter functions such as `%MAX(FMT/DP)`; the hidden `%VKX`, `%RSX`, `%_CHROM_POS_ID`), `\n`/`\t` escapes; `-H/-HH`; `-i/-e` with per-sample results and `-F`; `-l`; `-s/-S` (`^`, `--force-samples`); `-r/-R/-t/-T`, `--regions-overlap`, `--targets-overlap`; `-u`; `-N`; `-o`; `-v`; several input files; the hidden `-a`; `--verbosity`; `--threads` (decompression and eligible site queries, a vtools addition) |
+| `query` | `query` | `-f` with every field of bcftools' format strings (`%CHROM`, `%POS`, `%POS0`, `%END`, `%END0`, `%ID`, `%REF`, `%ALT{N}`, `%FIRST_ALT`, `%QUAL`, `%FILTER`, `%TYPE`, `%IS_TS`, `%MASK`, `%LINE`, `%INFO`, `%INFO/TAG{N}`, `%TAG`, `%FORMAT`, and in `[ ]` `%SAMPLE`, `%GT`, `%TGT`, `%IUPACGT`, `%TAG{N}`, `%PBINOM(TAG)`, `%TBCSQ`; `%N_PASS(EXPR)` and filter functions such as `%MAX(FMT/DP)`; the hidden `%VKX`, `%RSX`, `%_CHROM_POS_ID`), `\n`/`\t` escapes; `-H/-HH`; `-i/-e` with per-sample results and `-F`; `-l`; `-s/-S` (`^`, `--force-samples`); `-r/-R/-t/-T`, `--regions-overlap`, `--targets-overlap`; `-u`; `-N`; `-o`; `-v`; several input files; the hidden `-a`; `--verbosity`; `--threads` (a vtools addition) |
 | `convert` | `convert` | VCF/BCF output (`-O`, `-o`, `--threads`, `-W`, `--no-version`); `-i/-e`, `-s/-S`, `-r/-R/-t/-T` and overlap options; `--gvcf2vcf -f`; `-g/--gensample` (`--tag GT\|PL\|GP`, `--3N6`, `--vcf-ids`, `--sex`, `--keep-duplicates`) and `-G/--gensample2vcf`; `-h/--haplegendsample` and `-H/--haplegendsample2vcf`; `--hapsample` and `--hapsample2vcf` (`--haploid2diploid`, `--vcf-ids`, `--sex`); `--tsv2vcf -f` with `-c` columns (`ID`, `CHROM`, `POS`, `AA`, `REF`, `ALT`, `-`) and `-s/-S`; `-v/--verbosity` |
 | `index` | `index` | CSI (`-c`, default, `-m` min shift) for BCF and bgzipped VCF, TBI (`-t`) for VCF (`-c`, `-t`, and `-m` apply in command-line order, as in bcftools: `-t -c` still writes TBI); `-o/--output-file`, `-f`, `--threads`, `-v`; the BGZF and EOF-marker checks on standard input (a pipe cannot be checked); `-n`, `-s`, `-a` statistics from an existing index (`FILE##idx##INDEX` names it, or a `.csi`/`.tbi` name alone) |
 | `isec` | `isec` | Two or more bgzipped and indexed files (`-l` file list); `-n [+-=~]N` (`~` bitmask), `-C`, and the four-way split of two files; `-p DIR` (`0000.*` files, `sites.txt`, `README.txt`, the indexes bcftools makes) with `-w LIST`, or one file's records with `-w N` (`-o`, `-O v\|z\|b\|u[0-9]`, `-W[=csi\|tbi]`), or the sites list; `-c none\|snps\|indels\|both\|all\|any\|some\|id` (cumulative); `-f`; `-r`, `-R`, `--regions-overlap`, `-t`, `-T` (`^`), `--targets-overlap`; `--threads`, `--no-version`, `-v`. `-i/-e` (one, or one per file, `-` for none) |
-| `sort` | `sort` | `-m` (k/M/G), `-T`, `-o`, `-O`, `-W/--write-index`, `-v`. Sorts in memory when the input fits in `-m`; otherwise sorted blocks spill to BGZF temporary files merged as bcftools merges them (32 files per layer), with the last block kept in memory. Memory is counted as bcftools counts its packed records, so a given `-m` spills the same blocks and prints the same `Merging N temporary files` |
+| `sort` | `sort` | `-m` (k/M/G), `-T`, `-o`, `-O`, `-W/--write-index`, `-v`, and `--threads` (a vtools addition, for decompressing and compressing). Sorts in memory when the input fits in `-m`; otherwise sorted blocks spill to BGZF temporary files merged as bcftools merges them (32 files per layer), with the last block kept in memory. Memory is counted as bcftools counts its packed records, so a given `-m` spills the same blocks and prints the same `Merging N temporary files` |
 | `reheader` | `reheader` | `-h`, `-s/-N` (names or `old new` pairs, with `\` escapes), `-n`, `-f` (`.fai`: update lengths, drop and add contigs), `-o`, `--threads`, `-T` (ignored), `-v`. Bgzipped VCF and BCF keep their compressed record blocks; BCF records are still read and checked against the new header |
 | `concat` | `concat` | Plain concatenation (bgzipped VCF to `-Oz` and BCF to `-Ob` copy the compressed blocks of unchanged records), `-n/--naive`, `--naive-force`, `-a` (HTSlib's synced reader with `-d snps\|indels\|both\|all\|exact\|none`, `-D`, `-r`, `-R`, `--regions-overlap`), `-l/--ligate` with `--ligate-force`, `--ligate-warn`, `-c`, `-q`; `-f`, `-G`, `-o`, `-O`, `--threads`, `-W`, `--no-version`, `-v 0\|1` |
 | `tabix` | `tabix` (bcftools' minimal subcommand) | Index (`-p gff\|bed\|sam\|vcf` or by file name, `-s`, `-b`, `-e`, `-0`, `-S`, `-c`, `-m` for CSI, `-f`), query regions, `-a` to print all lines |
@@ -90,8 +90,13 @@ Compatibility). Warnings and errors on stderr are worded as HTSlib and bcftools 
 is what bcftools uses its threads for, vtools parses VCF lines, decodes BCF records, and formats
 or encodes output on the workers, while keeping the output (and stderr) identical to a serial
 run: a line that needs a header change (an undefined contig or tag) is handed back to the main
-thread, which updates the header as HTSlib does. A failed write (a full disk) stops the
-compression threads at once and is reported as bcftools reports it: with the command's error for
+thread, which updates the header as HTSlib does. `merge`, `isec`, `concat -a`, and `annotate -a`
+with a VCF go further: each worker opens the indexed inputs and does one part of the genome after
+another (not with targets, or regions other than whole sequences such as `-r chr20`; `merge` not
+with `-r` or `-g`). `view`, `query` and `filter` do so with whole sequences. Each worker holds a
+decompressed part, so memory grows with the threads, and with the samples where records are dense:
+`merge --threads 4` of two files with 3,202 samples in all takes 630 MB. A failed write (a full
+disk) stops the compression threads at once and is reported as bcftools reports it: with the command's error for
 a record it cannot write (`[main_vcfview] Error: cannot write to FILE`, exit status 255), also
 when the threads notice it only while the output is closed. Only a failure on the last block or
 the end-of-file marker gets the command's close message (`Error: close failed FILE`). A write to
@@ -106,14 +111,14 @@ alignment inputs. Options that need an index (`-r`, `merge` without `--no-index`
 as in bcftools, and commands that read an input twice (`concat`, `annotate -a`) read a pipe on
 from where the first reading left it, as bcftools does.
 
-### Parallel site queries
+### Parallel queries
 
-`vtools query --threads 4 -f '%CHROM\t%POS\t%REF\t%ALT\n' calls.bcf`
-can decode and format batches in parallel for a single sequential input.
-Batches are written in file order. The same path supports ID, QUAL, FILTER
-and other fixed site fields. Sample expressions, record filters and indexed
-queries use the general reader. The worker setting applies separately to
-decompression and record processing.
+`vtools query --threads 4 -f '%CHROM\t%POS[\t%GT]\n' calls.bcf`
+decodes, filters and prints batches of records on worker threads for a single
+sequential input or for whole sequences (`-r chr1,chr2`), and writes them in
+file order. Formats and `-i`/`-e` expressions with functions (such as
+`N_PASS`), other regions, and targets use the general reader on one thread. The
+worker setting applies separately to decompression and record processing.
 
 For very wide VCF inputs, a query that needs only fields through QUAL can
 skip copying the sample columns. It uses the streaming reader while BGZF
@@ -143,7 +148,8 @@ Intentional differences:
 - `%MASK` prints nothing, as in bcftools, which never gives the format engine its readers.
   (`query` with several input files reads them in step through their indexes and prints the
   first file's records, ordered as bcftools' synced reader pairs them.)
-- `query --threads` decompresses on worker threads; bcftools query has no such option.
+- `query --threads` decompresses and prints on worker threads; bcftools query has no such
+  option.
 - Positions from 2^31 on (possible in VCF text): `query` (`%POS`, `%POS0`, `%END`, `%END0`) and
   `convert -g/--hapsample` (the position and the `CHROM:POS_REF_ALT` IDs) print them as they
   are; bcftools prints them through 32-bit integers, as negative or wrapped numbers.
@@ -1018,8 +1024,8 @@ Command lines (all commands; see the getopt paragraph under Commands). Deliberat
   stops with clap's message and exit status 255, not clap's 2.
 - `--threads` with a negative count in `view`, `norm` ("Failed to create threads") and `convert`
   ("Could not initialize --threads N") fails as in bcftools; `filter`, and the vtools additions
-  `query --threads` and `consensus --threads`, run without threads, as HTSlib's
-  `hts_set_threads` ignores it.
+  `query --threads`, `sort --threads` and `consensus --threads`, run without threads, as
+  HTSlib's `hts_set_threads` ignores it.
 - `reheader -o` into a directory that does not exist fails with the error (exit status 255);
   bcftools 1.24 crashes (segmentation fault) after failing to open the output.
 - vtools reads the whole command line before it checks any option's value, so when a command line
@@ -1118,39 +1124,65 @@ option). Deliberate differences, where bcftools has bugs:
 
 ## Performance
 
-Wall time of vtools 0.9.0 against bcftools/HTSlib 1.24, which compresses with libdeflate, on an
-Intel server CPU: medians of 5 warm runs, and of 3 on the cohort. Commands are single-threaded
-unless the row says `--threads`. `kg` is 1000 Genomes chr22 with 500 samples (1.1 M records), `giab` the one-sample
-GIAB HG002 calls (4.0 M records), and the cohort rows use chr22 of the 3,202-sample 1000 Genomes
-30x panel. vtools writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than
-bcftools at its default ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)).
+Wall time of vtools 0.11.0 against bcftools/HTSlib 1.24, which compresses with libdeflate, on an
+Intel CPU: medians of 3 to 5 alternating runs with the input in the file cache. Compressed output is
+written at level 5 by both tools, and the outputs are the same as VCF text. Commands are
+single-threaded unless the row says `--threads`. Rows marked † were timed with the changes made after
+0.11.0. `ONT` is a whole genome of one-sample small variants
+called from Nanopore reads, in Clair3's format (5.8 M records, VCF.gz), `kg` is 1000 Genomes chr22
+with 500 samples (1.1 M records), `giab` the one-sample GIAB HG002 calls (4.0 M records), and the
+cohort rows use the first 200,000 records of chr22 of the 3,202-sample 1000 Genomes 30x panel. vtools
+writes VCF.gz and BCF at level 6 unless a level is given, 5% larger than bcftools at its default
+([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)).
 
 | Operation | bcftools (s) | vtools (s) | Speedup |
 |---|---:|---:|---:|
-| view VCF.gz to VCF, kg | 20.540 | 7.310 | 2.81x |
-| view VCF.gz to VCF, kg, --threads 4 | 19.510 | 1.630 | 11.97x |
-| view VCF.gz to BCF, kg, --threads 4 | 11.330 | 1.330 | 8.52x |
-| view -f PASS -i 'FMT/DP>40', giab | 4.290 | 4.530 | 0.95x |
-| query -f '%CHROM %POS[ %GT]', kg | 13.870 | 6.830 | 2.03x |
-| filter -s LowAF -e 'AF<0.01', kg | 9.130 | 4.710 | 1.94x |
-| index -t, kg vcf.gz | 3.950 | 1.130 | 3.50x |
-| concat 4 chunks -Ob, kg | 8.250 | 0.710 | 11.62x |
-| sort -Ob, giab | 27.780 | 21.200 | 1.31x |
-| norm -m-any -Ob, kg | 9.140 | 6.050 | 1.51x |
-| stats -s -, kg | 6.330 | 3.000 | 2.11x |
-| stats -s -, kg vcf.gz, --threads 4 | 16.620 | 1.260 | 13.19x |
-| mpileup -f -a AD,DP, short reads 1 Mb, --threads 4 | 3.290 | 0.890 | 3.70x |
-| call -m, one-sample mpileup (1 M records) | 2.050 | 1.590 | 1.29x |
-| view VCF.gz to BCF, cohort, --threads 4 | 66.940 | 8.440 | 7.93x |
-| merge sample halves -Ob, cohort, --threads 4 | 72.600 | 29.750 | 2.44x |
-| concat --ligate 2 chunks -Ob, cohort | 89.050 | 66.750 | 1.33x |
+| view VCF.gz to VCF, ONT † | 3.50 | 2.82 | 1.24x |
+| view VCF.gz to VCF, ONT, --threads 4 † | 3.21 | 0.678 | 4.74x |
+| view VCF.gz to BCF, ONT, --threads 4 † | 2.35 | 0.771 | 3.05x |
+| query -f '%CHROM %POS %REF %ALT %QUAL[ %GT %DP %AF]', ONT † | 3.54 | 2.78 | 1.27x |
+| the same, --threads 4 (bcftools query has no threads) † | 3.52 | 0.676 | 5.20x |
+| filter -s LowQ -e 'QUAL<20 \|\| FMT/DP<10' -Oz, ONT † | 6.86 | 5.87 | 1.17x |
+| the same, --threads 4 † | 3.90 | 1.02 | 3.84x |
+| norm -f -Oz, ONT † | 8.84 | 7.28 | 1.21x |
+| norm -f -Oz, ONT, --threads 4 † | 5.93 | 3.65 | 1.63x |
+| norm -f, 30,000 structural variants of one sample † | 0.481 | 0.390 | 1.23x |
+| merge 3 samples -Oz, ONT, --threads 4 † | 21.49 | 5.87 | 3.66x |
+| annotate -a giab, ONT, --threads 4 † | 10.63 | 2.73 | 3.89x |
+| stats, ONT, --threads 4 † | 1.52 | 0.277 | 5.50x |
+| sort -Ob, ONT † | 8.22 | 4.43 | 1.85x |
+| sort -Ob, ONT, --threads 4 (bcftools sort has no threads) † | 8.25 | 2.26 | 3.66x |
+| mpileup -f -a AD,DP, ONT reads, 600 kb, --threads 4 | 2.27 | 0.596 | 3.82x |
+| mpileup -f -a AD,DP, HiFi reads, 600 kb, --threads 4 | 1.61 | 0.490 | 3.28x |
+| mpileup -f -a AD,DP, short reads, 600 kb, --threads 4 | 2.05 | 0.634 | 3.23x |
+| view VCF.gz to VCF, kg | 10.77 | 1.40 | 7.71x |
+| view VCF.gz to VCF, kg, --threads 4 | 10.22 | 0.313 | 32.7x |
+| view VCF.gz to BCF, kg, --threads 4 | 5.40 | 0.647 | 8.35x |
+| view -f PASS -i 'FMT/DP>40', giab | 5.23 | 4.25 | 1.23x |
+| query -f '%CHROM %POS[ %GT]', kg | 8.60 | 3.95 | 2.18x |
+| filter -s LowAF -e 'AF<0.01', kg | 3.48 | 2.47 | 1.41x |
+| index -t, kg vcf.gz | 2.22 | 0.465 | 4.77x |
+| concat 4 chunks -Ob, kg | 3.28 | 0.341 | 9.61x |
+| sort -Ob, giab | 13.97 | 11.96 | 1.17x |
+| norm -m-any -Ob, kg | 3.73 | 2.49 | 1.50x |
+| stats -s -, kg | 3.74 | 1.55 | 2.41x |
+| stats -s -, kg vcf.gz, --threads 4 | 8.58 | 0.579 | 14.82x |
+| call -m, one-sample mpileup | 1.07 | 0.919 | 1.17x |
+| view VCF.gz to BCF, cohort, --threads 4 | 6.42 | 0.785 | 8.19x |
+| merge sample halves -Ob, cohort, --threads 4 † | 6.97 | 2.38 | 2.93x |
+
+Concatenating two overlapping chunks of the full cohort chr22 with `concat --ligate -Ob` took 66.8 s
+against 89.1 s (1.33x) in vtools 0.9.0; it has not been timed since.
 
 ### Where bcftools is faster
 
-- `view -f PASS -i 'FMT/DP>40'` on giab (0.95x): with one sample each record carries little work,
-  and vtools' filter evaluation costs about 50 ns per record more than bcftools'.
-- Within 5% of bcftools, though not slower: on giab, `view` BCF to VCF and
-  `query -f '[%GT %DP %AD]'`; and `call -m -g 10` on a small input.
+- No command in the table above. Four short commands, each timed only once and with 0.11.0, were level or a
+  little behind: `reheader` (0.92x), and on structural variants `stats -s -` (0.94x), `view -i`
+  (0.98x) and `stats` of two files (0.99x).
+- Memory: with `--threads 4`, commands that read parts of the genome at the same time take several times
+  bcftools': `merge` of the three ONT files 369 MB against 73 MB, `annotate -a` 290 MB against 56 MB,
+  `isec -w1` 284 MB against 50 MB, and `view -r` of two whole chromosomes 212 MB against 36 MB. `merge`
+  of the cohort takes 630 MB against 17 MB. `annotate -x` on the ONT calls takes 137 MB against 22 MB.
 - Memory: `csq` takes about twice bcftools' (287 MB against 139 MB; 748 MB against 460 MB with
   `-Ot`). `norm -m-any`, `annotate -a` with a tab file, `roh -s` with one sample,
   `query -f '%LINE'` on giab, and `mpileup -f` take 7 to 17 MB more. With `--threads`, memory

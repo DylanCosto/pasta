@@ -25,8 +25,8 @@ impl SiteFilter {
         Ok(Self { filter, scalar })
     }
 
-    pub(crate) fn is_record_local_numeric(&self) -> bool {
-        self.filter.is_record_local_numeric()
+    pub(crate) fn is_record_local(&self) -> bool {
+        self.filter.is_record_local()
     }
 
     pub(crate) fn test(&mut self, header: &Header, rec: &mut Record) -> anyhow::Result<bool> {
@@ -55,7 +55,7 @@ impl ScalarFormat {
         let [field, limit, op] = filter.tokens.as_slice() else {
             return None;
         };
-        if !filter.is_record_local_numeric()
+        if !filter.is_record_local()
             || field.op != Op::Val
             || field.idx != 0
             || field.nsamples == 0
@@ -64,6 +64,8 @@ impl ScalarFormat {
             || !limit.is_constant
             || limit.setter.is_some()
             || limit.key.is_some()
+            || limit.is_str
+            || [field, limit, op].iter().any(|t| t.comparator.is_some())
             || token::is_absent(limit.threshold)
         {
             return None;

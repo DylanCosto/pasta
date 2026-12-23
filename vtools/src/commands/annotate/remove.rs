@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use anyhow::bail;
-use pasta::variant::{Header, HeaderRecordType, Record, record::PassOnEmpty};
+use pasta::variant::{Header, HeaderRecordType, Record, log, record::PassOnEmpty};
 
 /// One removal (bcftools' `rm_tag_t` with its handler).
 #[derive(Debug)]
@@ -165,10 +165,10 @@ pub(super) fn init_remove_annots(
                             lossy(s)
                         );
                     } else {
-                        eprintln!(
+                        log::line(format_args!(
                             "Warning: The filter \"{}\" is not defined in the header",
                             lossy(s)
-                        );
+                        ));
                     }
                     out.tags
                         .push(Removal::Filter(Some((s.to_vec(), id.map(|i| i as i32)))));
@@ -186,10 +186,10 @@ pub(super) fn init_remove_annots(
                             lossy(s)
                         );
                     }
-                    eprintln!(
+                    log::line(format_args!(
                         "Warning: The tag \"{}\" not defined in the header",
                         lossy(s)
-                    );
+                    ));
                     if k == HeaderRecordType::Info {
                         info_conflict(s)?;
                         out.tags.push(Removal::InfoTag(s.to_vec()));

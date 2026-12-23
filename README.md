@@ -107,15 +107,16 @@ ntools is faster than samtools 1.24 at every command below. With 8 threads (`-@ 
 
 On one thread, `view -b` and `sort` are still twice as fast, `coverage` 2.3–2.8 times and
 `flagstat` 1.3 times. BAM to CRAM is 1.1 times as fast for Nanopore reads and 1.2 times for HiFi.
-Whole genomes, with `-@ 16`:
+Larger files, with `-@ 8`:
 
 | Command | Input | samtools | ntools | Speedup |
 |---|---|---:|---:|---:|
-| `stats` | HG002 PacBio Revio (63 GB BAM) | 2,170 s | 294 s | **7.38x** |
-| `view -c` | HG003 35x Illumina (14 GB CRAM 3.1) | 23.5 s | 5.1 s | **4.64x** |
-| `flagstat` | HG003 35x Illumina (14 GB CRAM 3.1) | 30.4 s | 7.6 s | **4.02x** |
-| `stats` | HG003 35x Illumina (44 GB BAM) | 1,441 s | 554 s | **2.60x** |
-| `view -b` | HG003 Nanopore R10.4.1 (69 GB CRAM) | 746 s | 445 s | **1.67x** |
+| `stats` | HG002 PacBio Revio, parts of 4 chromosomes (2.1 GB BAM) | 47.1 s | 14.7 s | **3.21x** |
+| `stats` | HG003 Nanopore, chr20 (2.5 GB BAM) | 28.1 s | 10.5 s | **2.67x** |
+| `view -b` | HG003 Nanopore, chr20 (1.5 GB CRAM) | 6.22 s | 3.14 s | **1.98x** |
+| `flagstat` | HG003 Nanopore, chr20 (1.5 GB CRAM) | 0.32 s | 0.12 s | **2.76x** |
+| `view -c` | HG003 Nanopore, chr20 (1.5 GB CRAM) | 0.32 s | 0.12 s | **2.70x** |
+| `flagstat` | HG002 PacBio Revio (2.1 GB BAM) | 1.27 s | 0.95 s | **1.33x** |
 
 ### pasta against noodles
 
@@ -153,18 +154,24 @@ codec. Its CRAM files are 6–7% larger.
 
 | Command | Input | bcftools | vtools | Speedup |
 |---|---|---:|---:|---:|
-| `stats -s - --threads 4` | 1000 Genomes chr22, 500 samples | 16.6 s | 1.3 s | **13.2x** |
-| `view` VCF.gz to VCF `--threads 4` | 1000 Genomes chr22, 500 samples | 19.5 s | 1.6 s | **12.0x** |
-| `concat` 4 chunks `-Ob` | 1000 Genomes chr22, 500 samples | 8.3 s | 0.7 s | **11.6x** |
-| `view` VCF.gz to BCF `--threads 4` | 1000 Genomes chr22, 3,202 samples | 66.9 s | 8.4 s | **7.93x** |
-| `merge -Ob --threads 4` | 1000 Genomes chr22, 3,202 samples (sample halves) | 72.6 s | 29.8 s | **2.44x** |
+| `stats --threads 4` | Nanopore calls, 5.8 M records | 1.52 s | 0.295 s | **5.17x** |
+| `mpileup --threads 4` | Nanopore reads, 600 kb | 2.27 s | 0.596 s | **3.82x** |
+| `view` VCF.gz to VCF `--threads 4` | Nanopore calls, 5.8 M records | 3.21 s | 0.917 s | **3.50x** |
+| `mpileup --threads 4` | HiFi reads, 600 kb | 1.61 s | 0.490 s | **3.28x** |
+| `sort -Ob` | Nanopore calls, 5.8 M records | 8.22 s | 5.32 s | **1.55x** |
+| `stats -s - --threads 4` | 1000 Genomes chr22, 500 samples | 8.58 s | 0.579 s | **14.82x** |
+| `view` VCF.gz to VCF `--threads 4` | 1000 Genomes chr22, 500 samples | 10.22 s | 0.313 s | **32.7x** |
+| `concat` 4 chunks `-Ob` | 1000 Genomes chr22, 500 samples | 3.28 s | 0.341 s | **9.61x** |
+| `view` VCF.gz to BCF `--threads 4` | 200,000 records of 1000 Genomes, 3,202 samples | 6.42 s | 0.785 s | **8.19x** |
+| `merge -Ob --threads 4` | the same, sample halves | 6.97 s | 3.38 s | **2.06x** |
 
 ### How these were measured
 
 Times are wall time on Intel CPUs, with the same threads in both tools and the input in memory or
 the file cache. The long-read and noodles tables are from release 0.11.0, on a CPU with AVX2, with
-BAM written at level 1 on both sides. The whole-genome rows are from ntools 0.2.0 and the bcftools
-rows from vtools 0.9.0, at each tool's default level.
+BAM written at level 1 on both sides. So are the larger files, from HG002 and HG003, and the bcftools
+rows, with VCF.gz and BCF written at level 5 on both sides. Whole genomes were last timed with ntools
+0.2.0; those rows are in the ntools README.
 
 samtools, bcftools and noodles are level or faster in a few cases. Those and more results are in the
 [ntools](ntools/README.md#performance), [vtools](vtools/README.md#performance) and

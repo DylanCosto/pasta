@@ -5,7 +5,8 @@
 //! files are grouped into output lines by their alleles and the `-m` rules (`maux`), then each
 //! line's fields are merged: alleles normalized across files, Number=A/G/R values remapped,
 //! INFO combined by the `-i` rules (`site`), and FORMAT values laid out sample by sample
-//! (`format`). gVCF blocks are cut where records of other files interrupt them (`gvcf`).
+//! (`format`). gVCF blocks are cut where records of other files interrupt them (`gvcf`). With
+//! `--threads`, parts of the genome are merged at the same time (`crate::parts`).
 
 mod alleles;
 mod format;
@@ -39,11 +40,15 @@ use self::{
 use super::{
     call::vcmp::Vcmp,
     head::apply_verbosity,
-    norm::{emit::Emitter, reference::Reference},
+    norm::{
+        emit::{Emitter, Encoding},
+        reference::Reference,
+    },
 };
 use crate::options::later;
 use crate::{
     output::{self, OutputSetting},
+    parts::{self, Parts, Progress, Records, Work},
     raw_input::strerror,
     version,
 };
@@ -336,7 +341,7 @@ enum FilterLogic {
 }
 
 /// The options the merging needs (from bcftools' `args_t`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Opts {
     collapse: Collapse,
     merge_by_id: bool,
@@ -445,6 +450,88 @@ impl IdMaps {
     }
 }
 
+/// Where the output lines go.
+enum Sink {
+    Output(Box<Output>),
+    /// The lines of a part of the genome, which the main thread writes.
+    Part(Records, Encoding),
+}
+
+/// The output file.
+struct Output {
+    writer: Writer,
+    /// Formats the output lines on worker threads with `--threads`.
+    emitter: Option<Emitter>,
+    threads: usize,
+    name: String,
+}
+
+impl Output {
+    /// Starts the threads that format VCF lines; BCF records are already encoded.
+    fn start_emitter(&mut self, header: &Header) {
+        if self.threads > 0 && self.emitter.is_none() && self.writer.output_type().is_vcf() {
+            let name = &self.name;
+            self.emitter = Some(
+                Emitter::new(header, &self.writer, self.threads, name.clone())
+                    .with_write_error(format!("[merge_line] Error: cannot write to {name}")),
+            );
+        }
+    }
+
+    /// bcftools' error for a line that cannot be written.
+    fn write_error(&self, e: WriteError) -> anyhow::Error {
+        output::write_failure(e, || {
+            anyhow::anyhow!("[merge_line] Error: cannot write to {}", self.name)
+        })
+    }
+}
+
+/// What a worker needs to merge as the main thread does.
+#[derive(Clone)]
+struct Setup {
+    files: Vec<String>,
+    apply_filters: Option<String>,
+    encoding: Encoding,
+    out_hdr: Header,
+    opts: Opts,
+    rules: Vec<InfoRule>,
+    missing_rules: Vec<(Vec<u8>, MissingRule)>,
+}
+
+impl Setup {
+    /// Opens the inputs again to merge parts of them; `None` when one cannot be opened.
+    fn open(&self) -> Option<Merger> {
+        let mut sr = SyncedReaders::new();
+        sr.set_apply_filters(self.apply_filters.as_deref().map(str::as_bytes));
+        sr.set_index_requirement(IndexRequirement::Required);
+        for f in &self.files {
+            sr.add_reader(f).ok()?;
+        }
+        let sink = Sink::Part(Records::default(), self.encoding);
+        Some(Merger::new(self, sr, sink))
+    }
+}
+
+impl Work for Merger {
+    type Output = Records;
+
+    fn inputs(&mut self) -> &mut SyncedReaders {
+        &mut self.inp.sr
+    }
+
+    fn run(&mut self, out: &mut Records) -> anyhow::Result<()> {
+        let mut swap = |merger: &mut Self| {
+            if let Sink::Part(lines, _) = &mut merger.sink {
+                std::mem::swap(lines, out);
+            }
+        };
+        swap(self);
+        let result = self.merge_records();
+        swap(self);
+        result
+    }
+}
+
 /// The merge (bcftools' `args_t` while merging).
 struct Merger {
     inp: Inputs,
@@ -456,10 +543,7 @@ struct Merger {
     missing_rules: Vec<(Vec<u8>, MissingRule)>,
     regs: Option<RegIdx>,
     fai: Option<Reference>,
-    writer: Writer,
-    /// Writes the output lines, formatting or encoding them on worker threads with `--threads`.
-    emitter: Option<Emitter>,
-    output_name: String,
+    sink: Sink,
     vcmp: Vcmp,
     ids: IdMaps,
     seen: Seen,
@@ -657,7 +741,17 @@ pub fn run(mut args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
             "Expected two or more files to merge, got only one. Use --force-single to proceed anyway"
         );
     }
-    merge_vcf(&args, sr, opts, regs, fai, &settings, threads, write_index)
+    merge_vcf(
+        &args,
+        sr,
+        &files,
+        opts,
+        regs,
+        fai,
+        &settings,
+        threads,
+        write_index,
+    )
 }
 
 /// The regions as an index, for trimming gVCF blocks and checking merged lines (bcftools'
@@ -686,6 +780,7 @@ fn load_regidx(spec: &str, source: ListSource) -> anyhow::Result<RegIdx> {
 fn merge_vcf(
     args: &Args,
     sr: SyncedReaders,
+    files: &[String],
     mut opts: Opts,
     regs: Option<RegIdx>,
     fai: Option<Reference>,
@@ -741,59 +836,44 @@ fn merge_vcf(
         writer.start_index(&out_hdr)?;
     }
 
-    let n = sr.reader_count();
-    let ma = Maux::new(&sr);
-    if ma.nout_smpl != out_hdr.sample_count() {
+    let nout_smpl = Maux::new(&sr).nout_smpl;
+    if nout_smpl != out_hdr.sample_count() {
         // bcftools fails an assertion here.
         writer.abandon();
         bail!(
             "Error: the header has {} samples, the files {}",
             out_hdr.sample_count(),
-            ma.nout_smpl
+            nout_smpl
         );
     }
-    // Worker threads format VCF lines; BCF records are already encoded by then.
-    let emitter = (threads > 0 && writer.output_type().is_vcf()).then(|| {
-        Emitter::new(&out_hdr, &writer, threads, output_name.clone())
-            .with_write_error(format!("[merge_line] Error: cannot write to {output_name}"))
-    });
-    let out_hdr_ids = (out_hdr.id(b"END"), out_hdr.id(b"AN"), out_hdr.id(b"AC"));
-    let mut merger = Merger {
-        inp: Inputs {
-            sr,
-            gvcf_lines: (0..n).map(|_| Record::new()).collect(),
-            gvcf_ref: vec![None; n],
-        },
+    let setup = Setup {
+        files: files.to_vec(),
+        apply_filters: args.apply_filters.clone(),
+        encoding: Encoding::of(&writer),
         out_hdr,
-        out: Record::new(),
-        ma,
         opts,
         rules,
         missing_rules,
-        regs,
-        fai,
-        emitter,
-        writer,
-        output_name,
-        vcmp: Vcmp::default(),
-        ids: IdMaps {
-            maps: vec![Vec::new(); n],
-            end: out_hdr_ids.0,
-            an: out_hdr_ids.1,
-            ac: out_hdr_ids.2,
-        },
-        seen: Seen::default(),
-        fmt: format::FormatState::default(),
-        site: site::SiteState::default(),
-        scratch_i: Vec::new(),
-        scratch_f: Vec::new(),
-        trim_mask: Vec::new(),
     };
+    // gVCF blocks and regions tie the records of one part to those before it.
+    let parts = if setup.opts.do_gvcf || regs.is_some() {
+        None
+    } else {
+        parts::plan(&sr, threads)
+    };
+    let output = Output {
+        writer,
+        emitter: None,
+        threads,
+        name: output_name,
+    };
+    let mut merger = Merger::new(&setup, sr, Sink::Output(Box::new(output)));
+    merger.regs = regs;
+    merger.fai = fai;
     if merger.opts.do_gvcf {
         merger.enable_gvcf();
     }
-    merger.out.clear();
-    merger.run_and_finish()
+    merger.run_and_finish(parts.map(|p| (p, setup)))
 }
 
 /// Opens the output (bcftools' `hts_open` of `-o`).
@@ -854,38 +934,72 @@ fn output_header(
 }
 
 impl Merger {
-    /// Merges the inputs and closes the output, abandoning it on an error (the end of
-    /// bcftools' `merge_vcf`).
-    fn run_and_finish(mut self) -> anyhow::Result<ExitCode> {
-        let result = self.run().and_then(|()| {
-            let Self {
-                emitter,
-                out_hdr,
-                writer,
-                ..
-            } = &mut self;
+    /// A merge of the inputs `sr`.
+    fn new(setup: &Setup, sr: SyncedReaders, sink: Sink) -> Self {
+        let n = sr.reader_count();
+        let ma = Maux::new(&sr);
+        let out_hdr = setup.out_hdr.clone();
+        let mut out = Record::new();
+        out.clear();
+        Self {
+            ids: IdMaps {
+                maps: vec![Vec::new(); n],
+                end: out_hdr.id(b"END"),
+                an: out_hdr.id(b"AN"),
+                ac: out_hdr.id(b"AC"),
+            },
+            inp: Inputs {
+                sr,
+                gvcf_lines: (0..n).map(|_| Record::new()).collect(),
+                gvcf_ref: vec![None; n],
+            },
+            out_hdr,
+            out,
+            ma,
+            opts: setup.opts.clone(),
+            rules: setup.rules.clone(),
+            missing_rules: setup.missing_rules.clone(),
+            regs: None,
+            fai: None,
+            sink,
+            vcmp: Vcmp::default(),
+            seen: Seen::default(),
+            fmt: format::FormatState::default(),
+            site: site::SiteState::default(),
+            scratch_i: Vec::new(),
+            scratch_f: Vec::new(),
+            trim_mask: Vec::new(),
+        }
+    }
+
+    /// Merges the inputs, in the parts given if any, and closes the output, abandoning it on
+    /// an error (the end of bcftools' `merge_vcf`).
+    fn run_and_finish(mut self, parts: Option<(Parts, Setup)>) -> anyhow::Result<ExitCode> {
+        let result = self.merge(parts);
+        let Self {
+            sink: Sink::Output(output),
+            out_hdr,
+            ..
+        } = self
+        else {
+            unreachable!("parts are not finished")
+        };
+        let Output {
+            mut writer,
+            mut emitter,
+            name,
+            ..
+        } = *output;
+        let result = result.and_then(|()| {
             emitter
                 .as_mut()
-                .map_or(Ok(()), |e| e.finish(out_hdr, writer))
+                .map_or(Ok(()), |e| e.finish(&out_hdr, &mut writer))
         });
-        if result.is_err() {
-            // Write what a serial run would have written before the error.
-            let Self {
-                emitter,
-                out_hdr,
-                writer,
-                ..
-            } = &mut self;
-            if let Some(e) = emitter {
-                e.abort(out_hdr, writer);
-            }
-        }
-        let Self {
-            writer,
-            output_name,
-            ..
-        } = self;
         if let Err(e) = result {
+            // Write what a serial run would have written before the error.
+            if let Some(emitter) = &mut emitter {
+                emitter.abort(&out_hdr, &mut writer);
+            }
             writer.abandon();
             if e.downcast_ref::<ExitOne>().is_some() {
                 return Ok(ExitCode::from(1));
@@ -896,20 +1010,56 @@ impl Merger {
             Ok(()) => Ok(ExitCode::SUCCESS),
             Err(WriteError::Index(_)) => bail!("Error: cannot write to index"),
             Err(e @ WriteError::Deferred(_)) => Err(output::write_failure(e, || {
-                anyhow::anyhow!("[merge_line] Error: cannot write to {output_name}")
+                anyhow::anyhow!("[merge_line] Error: cannot write to {name}")
             })),
             Err(e) => Err(output::write_failure(e, || {
-                anyhow::anyhow!("[merge_vcf] Error: close failed .. {output_name}")
+                anyhow::anyhow!("[merge_vcf] Error: close failed .. {name}")
             })),
         }
     }
 
-    /// The main loop of bcftools' `merge_vcf`.
-    fn run(&mut self) -> anyhow::Result<()> {
+    /// Merges everything (the main loop of bcftools' `merge_vcf`).
+    fn merge(&mut self, parts: Option<(Parts, Setup)>) -> anyhow::Result<()> {
+        let Self {
+            inp, sink, out_hdr, ..
+        } = self;
+        let Sink::Output(output) = sink else {
+            unreachable!("a worker merges only parts")
+        };
+        let progress = match parts {
+            Some((parts, setup)) => parts::run(
+                parts,
+                &mut inp.sr,
+                move || setup.open(),
+                |lines: &mut Records| {
+                    lines
+                        .write(out_hdr, &mut output.writer)
+                        .map_err(|e| output.write_error(e))
+                },
+            )?,
+            None => Progress::Nothing,
+        };
+        if progress != Progress::Everything {
+            output.start_emitter(out_hdr);
+            self.merge_records()?;
+        }
+        if let Some(e) = self.inp.sr.take_pending_error() {
+            bail!("Error: {e}");
+        }
+        if self.opts.do_gvcf {
+            self.gvcf_flush(Flush::All)?;
+        }
+        Ok(())
+    }
+
+    /// Merges the records of the inputs' regions.
+    fn merge_records(&mut self) -> anyhow::Result<()> {
+        // The IDs are looked up at the first record, whatever part came before.
         let mut rid_tab = vec![0i32; self.ma.n];
+        self.ma.chr = None;
         loop {
             match self.inp.sr.next_line() {
-                Ok(0) => break,
+                Ok(0) => return Ok(()),
                 Ok(_) => {}
                 Err(e) => bail!("Error: {e}"),
             }
@@ -928,13 +1078,6 @@ impl Merger {
             }
             self.clean_buffer();
         }
-        if let Some(e) = self.inp.sr.take_pending_error() {
-            bail!("Error: {e}");
-        }
-        if self.opts.do_gvcf {
-            self.gvcf_flush(Flush::All)?;
-        }
-        Ok(())
     }
 
     /// Decodes the records at this position.
@@ -1003,19 +1146,27 @@ impl Merger {
     fn write_out(&mut self) -> anyhow::Result<()> {
         // Encode the line built field by field, so that it is written from its blocks.
         self.out.sync();
-        match &mut self.emitter {
-            None => {
-                if let Err(e) = self.writer.write_record(&self.out_hdr, &mut self.out) {
-                    return Err(output::write_failure(e, || {
-                        anyhow::anyhow!("[merge_line] Error: cannot write to {}", self.output_name)
-                    }));
-                }
+        match &mut self.sink {
+            Sink::Part(lines, encoding) => {
+                lines.push(&self.out_hdr, &mut self.out, *encoding)?;
             }
-            Some(emitter) => {
-                let next = emitter.spare().unwrap_or_default();
-                let rec = std::mem::replace(&mut self.out, next);
-                if let Some(rec) = emitter.write(&self.out_hdr, &mut self.writer, rec)? {
-                    self.out = rec;
+            Sink::Output(output) => {
+                let Output {
+                    writer, emitter, ..
+                } = &mut **output;
+                match emitter {
+                    None => {
+                        if let Err(e) = writer.write_record(&self.out_hdr, &mut self.out) {
+                            return Err(output.write_error(e));
+                        }
+                    }
+                    Some(emitter) => {
+                        let next = emitter.spare().unwrap_or_default();
+                        let rec = std::mem::replace(&mut self.out, next);
+                        if let Some(rec) = emitter.write(&self.out_hdr, writer, rec)? {
+                            self.out = rec;
+                        }
+                    }
                 }
             }
         }

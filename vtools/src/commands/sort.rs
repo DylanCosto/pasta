@@ -41,6 +41,7 @@ Options:
     -o, --output FILE              Output file name [stdout]
     -O, --output-type u|b|v|z[0-9] u/b: un/compressed BCF, v/z: un/compressed VCF, 0-9: compression level [v]
     -T, --temp-dir DIR             Temporary files [/tmp/bcftools.XXXXXX]
+        --threads INT              Decompress and compress with INT worker threads [0]
     -v, --verbosity INT            Verbosity level
     -W, --write-index[=FMT]        Automatically index the output files [off]
 
@@ -90,6 +91,10 @@ pub struct Args {
         allow_hyphen_values = true
     )]
     temp_dir: Option<String>,
+
+    /// Decompress and compress with INT worker threads (a vtools addition).
+    #[arg(long = "threads", value_name = "INT", allow_hyphen_values = true)]
+    threads: Option<String>,
 
     /// Verbosity level.
     #[arg(
@@ -562,6 +567,7 @@ pub fn run(args: Args) -> anyhow::Result<ExitCode> {
     eprintln!("Writing to {}", tmp.path.display());
     let output = Output {
         path: args.output.as_deref(),
+        threads: output::threads(args.threads.as_deref()).unwrap_or(0),
         settings: &settings,
         write_index,
     };
@@ -599,6 +605,7 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
 /// Where and how the sorted records are written.
 struct Output<'a> {
     path: Option<&'a Path>,
+    threads: usize,
     settings: &'a [OutputSetting],
     write_index: Option<output::WriteIndex>,
 }
@@ -618,7 +625,7 @@ fn sort_to_output(
         blocks: Vec::new(),
         layers: [0; MERGE_LAYERS],
     };
-    let mut header = sorter.read_input(fname, tmp)?;
+    let mut header = sorter.read_input(fname, out.threads, tmp)?;
 
     let (out_type, level) = output::resolve(settings, out.path)?;
     let out_name = out
@@ -627,7 +634,7 @@ fn sort_to_output(
     let out_path = out.path.map(output::data_path);
     let mut writer = Writer::create(
         out_path.as_deref(),
-        &output::write_options(out_type, level, 0),
+        &output::write_options(out_type, level, out.threads),
     )
     .map_err(|e| {
         output::log_open_failure(&out_name, &e);
@@ -726,8 +733,13 @@ struct Sorter {
 impl Sorter {
     /// Reads every record into the arena, spilling sorted blocks when it is full (bcftools'
     /// `sort_blocks`). Returns the header, with any contigs and tags the records added.
-    fn read_input(&mut self, fname: &str, tmp: &mut TempDir) -> anyhow::Result<Header> {
-        let mut reader = Reader::open(fname, 0).map_err(|e| open_error(fname, &e))?;
+    fn read_input(
+        &mut self,
+        fname: &str,
+        threads: usize,
+        tmp: &mut TempDir,
+    ) -> anyhow::Result<Header> {
+        let mut reader = Reader::open(fname, threads).map_err(|e| open_error(fname, &e))?;
         let mut header = reader
             .read_header()
             .map_err(|_| fail(format!("Could not read VCF/BCF headers from {fname}")))?;
@@ -1106,7 +1118,7 @@ mod tests {
             layers: [0; MERGE_LAYERS],
         };
         sorter
-            .read_input(input.to_str().unwrap(), &mut tmp)
+            .read_input(input.to_str().unwrap(), 0, &mut tmp)
             .unwrap();
         let files = sorter.blocks.len() + usize::from(!sorter.arena.entries.is_empty());
         tmp.clean();

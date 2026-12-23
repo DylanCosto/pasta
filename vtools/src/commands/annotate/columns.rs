@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use anyhow::bail;
 use pasta::variant::{
-    Header, HeaderRecord, HeaderRecordType, Number, Quoting, ValueType,
+    Header, HeaderRecord, HeaderRecordType, Number, Quoting, ValueType, log,
     readlist::{self, ListSource},
     synced::Pairing,
 };
@@ -772,9 +772,9 @@ fn info_column(
                 "Error: the =INFO/TAG feature is currently supported only with TAB annotation files and has limitations\n       (the annotation type is modified to \"Number=.\" and allele ordering is disregarded)"
             );
         }
-        eprintln!(
+        log::line(format_args!(
             "Warning: the =INFO/TAG feature modifies the annotation to \"Number=.\" and disregards allele ordering"
-        );
+        ));
     }
     let mut col = Column::new(icol, replace, b"", b"", None);
     let mut explicit_dst = false;

@@ -1,5 +1,7 @@
 //! Allele lists and their merging (bcftools merge's `merge_alleles` and `normalize_alleles`).
 
+use pasta::variant::log;
+
 /// A list of alleles, REF first, whose buffers are kept for reuse when it is cleared.
 #[derive(Debug, Default)]
 pub(super) struct Alleles {
@@ -157,11 +159,11 @@ pub(super) fn merge_alleles(
     let mut uppercased = false;
     if pa != pb {
         if !pa.eq_ignore_ascii_case(pb) {
-            eprintln!(
+            log::line(format_args!(
                 "The REF prefixes differ: {} vs {} ({rla},{rlb})",
                 String::from_utf8_lossy(ra),
                 String::from_utf8_lossy(rb)
-            );
+            ));
             return Err(RefPrefixesDiffer);
         }
         for i in 0..na {

@@ -6,6 +6,7 @@ use std::{
     io::{self, IsTerminal},
     path::PathBuf,
     process::ExitCode,
+    sync::Arc,
 };
 
 use anyhow::{Context, bail};
@@ -704,6 +705,11 @@ fn synced_options(
     })
 }
 
+/// The input file, `-` for standard input.
+fn input_name(args: &Args) -> &str {
+    args.inputs.first().map_or("-", String::as_str)
+}
+
 /// Opens the input, reporting a failure as bcftools does.
 fn open_reader(fname: &str, options: SyncedOptions) -> anyhow::Result<SyncedReader> {
     match SyncedReader::open(fname, options) {
@@ -783,13 +789,14 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
         sub.calc_ac = true;
     }
 
-    let (fname, positional_regions) = match args.inputs.split_first() {
-        Some((fname, regions)) => (fname.as_str(), regions),
+    let fname = input_name(&args);
+    let positional_regions = match args.inputs.split_first() {
+        Some((_, regions)) => regions,
         None if io::stdin().is_terminal() => {
             eprint!("{USAGE}");
             return Ok(ExitCode::from(1));
         }
-        None => ("-", &[][..]),
+        None => &[][..],
     };
     let options = synced_options(&args, matches, positional_regions, threads)?;
     let threads = options.threads;
@@ -834,7 +841,7 @@ pub fn run(args: Args, matches: &ArgMatches) -> anyhow::Result<ExitCode> {
     let result = write_records(
         &mut reader,
         &mut writer,
-        &mut sub,
+        sub,
         filter_expr,
         &sample_names,
         header_output,
@@ -907,7 +914,7 @@ fn finish(
 fn write_records(
     reader: &mut SyncedReader,
     writer: &mut Writer,
-    sub: &mut Subsetter,
+    mut sub: Subsetter,
     filter_expr: Option<(&str, FilterLogic)>,
     sample_names: &[Vec<u8>],
     header_output: HeaderOutput,
@@ -975,34 +982,35 @@ fn write_records(
         return Ok(0);
     }
 
-    let hsub_ref = hsub.as_ref();
-    let hnull_ref = hnull.as_ref();
-    let subset_mode = hnull.is_some() || hsub.is_some();
-    let streamed = if threads > 0
-        && !sub.is_active()
-        && !subset_mode
-        && filter
-            .as_ref()
-            .is_none_or(|(f, _)| f.is_record_local_numeric())
-        && let Some(stream_filter) = reader.stream_filter()
-    {
+    let subset = Subset {
+        sub,
+        hsub: hsub.map(Arc::new),
+        hnull: hnull.map(Arc::new),
+    };
+    let streamed = if threads > 0 && filter.as_ref().is_none_or(|(f, _)| f.is_record_local()) {
         pipeline::stream(
             reader,
             writer,
             threads,
-            stream_filter,
+            &pipeline::Reopen {
+                path: input_name(args).to_owned(),
+                apply_filters: args.apply_filters.as_ref().map(|f| f.clone().into_bytes()),
+            },
             filter_expr,
+            if subset.sub.is_active() {
+                pipeline::Change::Subset(subset.clone())
+            } else {
+                pipeline::Change::None
+            },
             &mut filter,
         )
     } else {
-        Ok(pipeline::Streamed::NoThreads)
+        Ok(pipeline::Streamed::Rest)
     };
-    // Without threads, or when none could be started.
+    // What the workers left, or everything without them.
     let result = match streamed {
         Ok(pipeline::Streamed::Done) => Ok(()),
-        Ok(pipeline::Streamed::NoThreads) => {
-            serial(reader, writer, sub, &mut filter, hsub_ref, hnull_ref)
-        }
+        Ok(pipeline::Streamed::Rest) => serial(reader, writer, subset, &mut filter),
         Err(e) => Err(e),
     };
     let code = match result {
@@ -1052,17 +1060,43 @@ impl From<anyhow::Error> for ViewError {
     }
 }
 
+/// The selection and subsetting of the records. The threads share the headers.
+#[derive(Clone)]
+pub(crate) struct Subset {
+    sub: Subsetter,
+    /// The header of a sample subset.
+    hsub: Option<Arc<Header>>,
+    /// The header of sites without genotypes.
+    hnull: Option<Arc<Header>>,
+}
+
+impl Subset {
+    /// Selects and subsets a record; `false` when it is not written.
+    pub(crate) fn keep(
+        &mut self,
+        header: &Header,
+        rec: &mut Record,
+        filter: &mut Option<(filter::SiteFilter, FilterLogic)>,
+    ) -> anyhow::Result<bool> {
+        if !rec.errors().is_empty() && (self.hnull.is_some() || self.hsub.is_some()) {
+            bail!("Undefined tags in the header, cannot proceed in the sample subset mode.");
+        }
+        self.sub.keep(header, self.hsub.as_deref(), rec, filter)
+    }
+
+    /// The header the kept records are written with, when it is not the input's.
+    pub(crate) fn output_header(&self) -> Option<&Header> {
+        self.hnull.as_deref().or(self.hsub.as_deref())
+    }
+}
+
 /// Selects, subsets, and writes the records on this thread (the main loop of bcftools view).
-/// The output header is `hnull` (sites only), else `hsub` (a sample subset), else the input's.
 fn serial(
     reader: &mut SyncedReader,
     writer: &mut Writer,
-    sub: &mut Subsetter,
+    mut subset: Subset,
     filter: &mut Option<(filter::SiteFilter, FilterLogic)>,
-    hsub: Option<&Header>,
-    hnull: Option<&Header>,
 ) -> Result<(), ViewError> {
-    let subset_mode = hnull.is_some() || hsub.is_some();
     let mut rec = Box::new(Record::new());
     loop {
         match reader.next_record_boxed(&mut rec) {
@@ -1070,16 +1104,11 @@ fn serial(
             Ok(false) => return Ok(()),
             Err(e) => return Err(ViewError::Synced(e)),
         }
-        if !rec.errors().is_empty() && subset_mode {
-            return Err(ViewError::Fatal(anyhow::anyhow!(
-                "Undefined tags in the header, cannot proceed in the sample subset mode."
-            )));
-        }
         let header = reader.header();
-        if !sub.keep(header, hsub, &mut rec, filter)? {
+        if !subset.keep(header, &mut rec, filter)? {
             continue;
         }
-        let out_hdr = hnull.or(hsub).unwrap_or(header);
+        let out_hdr = subset.output_header().unwrap_or(header);
         writer
             .write_record(out_hdr, &mut rec)
             .map_err(ViewError::Write)?;
