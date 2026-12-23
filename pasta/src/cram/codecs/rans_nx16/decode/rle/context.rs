@@ -1,7 +1,10 @@
 use std::{borrow::Cow, io};
 
 use crate::cram::{
-    codecs::rans_nx16::decode::{order_0, split_off},
+    codecs::rans_nx16::{
+        ALPHABET_SIZE,
+        decode::{order_0, split_off},
+    },
     io::reader::num::{read_uint7, read_uint7_as},
 };
 
@@ -15,9 +18,21 @@ pub fn read_context<'a>(
     state_count: usize,
     uncompressed_size: usize,
 ) -> io::Result<(Context<'a>, usize)> {
+    // The symbol count and the symbols that have runs.
+    const MAX_ALPHABET_SIZE: usize = 1 + ALPHABET_SIZE;
+
     let (context_size, is_compressed) = read_header(src)?;
 
     let len = read_uint7_as(src)?;
+
+    // There is at most a literal per byte of output, and a run's length takes no more bytes
+    // than the run has.
+    if len > uncompressed_size || context_size > uncompressed_size + MAX_ALPHABET_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid run-length encoded size",
+        ));
+    }
     let context_src = read_src(src, state_count, context_size, is_compressed)?;
 
     let ctx = Context {

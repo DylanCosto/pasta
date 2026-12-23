@@ -1,0 +1,91 @@
+[package]
+name = "pasta-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bstr = "1.9.0"
+libfuzzer-sys = "0.4"
+pasta = { package = "pasta-hts", path = "../pasta" }
+zflate = "1.1.0"
+
+[[bin]]
+name = "cram_decode"
+path = "fuzz_targets/cram_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cram_encode"
+path = "fuzz_targets/cram_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cram_file"
+path = "fuzz_targets/cram_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bgzf"
+path = "fuzz_targets/bgzf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bam"
+path = "fuzz_targets/bam.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sam"
+path = "fuzz_targets/sam.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vcf"
+path = "fuzz_targets/vcf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bcf"
+path = "fuzz_targets/bcf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index"
+path = "fuzz_targets/index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fasta"
+path = "fuzz_targets/fasta.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
+
+# Not part of the crates' own builds.
+[workspace]
+members = ["."]

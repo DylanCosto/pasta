@@ -5,6 +5,10 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `fuzz/` has fuzz targets for the readers. See [CONTRIBUTING.md](CONTRIBUTING.md#fuzzing).
+
 ### Changed
 
 - `ntools coverage`, `depth` and `bedcov` count a read by the ends of its CIGAR operations when no
@@ -21,6 +25,29 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   times as fast on reads with base modifications.
 - pasta: `sam::io::writer::write_u8_array` writes the values of a `B:C` array.
 - `ntools checksum` copies no records and decodes bases faster.
+
+### Fixed
+
+- A malformed CRAM block no longer crashes the CRAM reader or takes far more memory than the size
+  in its header. The size that rANS, arithmetic-coded, fqzcomp, and name-tokenized data declares
+  must be that of its block, chunks of striped data must have their share of it, and striped data
+  cannot be nested.
+- A small malformed CRAM slice can no longer declare billions of records, read features, or constant
+  bases and quality scores, which ended in running out of memory.
+- `variant::index::Index::parse` rejects a CSI index whose levels or minimum shift overflow a bin or
+  a position. Queries of one could take minutes or panic.
+- Debug-printing a BAM or SAM record with malformed auxiliary data no longer panics.
+- A malformed CRAM record whose read features overlap or run past its end, or whose bases need a
+  reference sequence that it does not have, is an error. Reading its bases could panic.
+- A mapped CRAM record with a read length of 0 has no sequence, as in HTSlib, even if its read features
+  hold bases. These were read as its sequence.
+- `cram::io::Reader::multithreaded_records` reports a damaged compression header in a container without
+  records, as `records` does.
+- `variant::utils::calc_ac` no longer panics on an incorrect allele in a BCF record with more samples
+  than the header.
+- The iterators over the CIGAR operations and data of lazy SAM and BAM records end after an error.
+  They could repeat it forever, so debug-printing a SAM record with a malformed CIGAR ran out of
+  memory.
 
 ## [0.11.0] - 2026-12-22
 

@@ -7,7 +7,7 @@ use crate::variant::VCF44;
 #[inline]
 pub(super) fn parse(text: &[u8], packed: &mut [u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if packed.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+    if packed.len() >= 64 && is_x86_feature_detected!("avx2") {
         // SAFETY: checked the only additional CPU feature above.
         return unsafe { parse_avx2(text, packed) };
     }
@@ -65,7 +65,7 @@ fn parse_row(text: &[u8], packed: &mut [u8]) -> bool {
 #[inline]
 pub(super) fn format(packed: &[u8], text: &mut [u8], version: i32) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if packed.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+    if packed.len() >= 64 && is_x86_feature_detected!("avx2") {
         // SAFETY: checked the only additional CPU feature above.
         return unsafe { format_avx2(packed, text, version) };
     }

@@ -1038,7 +1038,7 @@ mod tests {
                         lzma::decode(&data, &mut dst)?;
                         dst
                     }
-                    CompressionMethod::Rans4x8 => rans_4x8::decode(&data)?,
+                    CompressionMethod::Rans4x8 => rans_4x8::decode(&data, src.len())?,
                     CompressionMethod::RansNx16 => rans_nx16::decode(&data, src.len())?,
                     CompressionMethod::AdaptiveArithmeticCoding => aac::decode(&data, src.len())?,
                     _ => continue,

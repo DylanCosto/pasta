@@ -120,7 +120,7 @@ impl<'r> Data<'r> {
             })
     }
 
-    /// Returns an iterator over all tag-value pairs.
+    /// Returns an iterator over all tag-value pairs. It ends after an error.
     pub fn iter(&self) -> impl Iterator<Item = io::Result<(Tag, Value<'r>)>> + 'r {
         let mut src = self.src;
         let holds_cigar = self.holds_cigar;
@@ -129,7 +129,7 @@ impl<'r> Data<'r> {
             if src.is_empty() {
                 None
             } else {
-                Some(decode_field(&mut src))
+                Some(decode_field(&mut src).inspect_err(|_| src = &[]))
             }
         })
         .filter(move |result| {
@@ -143,8 +143,16 @@ impl fmt::Debug for Data<'_> {
         let mut formatter = f.debug_map();
 
         for result in self.iter() {
-            let (tag, value) = result.map_err(|_| fmt::Error)?;
-            formatter.entry(&tag, &value);
+            match result {
+                Ok((tag, value)) => {
+                    formatter.entry(&tag, &value);
+                }
+                // An error from here would make `format!` panic.
+                Err(e) => {
+                    formatter.entry(&"error", &e);
+                    break;
+                }
+            }
         }
 
         formatter.finish()
@@ -227,6 +235,23 @@ pub(crate) fn get_raw_cigar<'a>(src: &mut &'a [u8]) -> io::Result<Option<&'a [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_iter_ends_after_an_error() {
+        for src in [&b"NHC\x01XX?\x01"[..], b"XXi\x01", b"X", b"XXZno NUL"] {
+            let data = Data::new(src);
+            assert!(data.iter().take(10).count() < 10);
+            assert!(data.iter().take(10).any(|result| result.is_err()));
+        }
+    }
+
+    #[test]
+    fn test_debug_of_invalid_data() {
+        let data = Data::new(&[b'N', b'H', b'C', 0x01, b'X', b'X', b'i', 0x01]);
+        let actual = format!("{data:?}");
+        assert!(actual.contains("NH"), "{actual}");
+        assert!(actual.contains("error"), "{actual}");
+    }
 
     #[test]
     fn test_is_empty() {

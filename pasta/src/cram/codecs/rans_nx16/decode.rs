@@ -11,14 +11,49 @@ use std::io;
 use super::{ALPHABET_SIZE, Flags};
 use crate::cram::io::reader::num::{read_u8, read_u32_le, read_uint7_as};
 
-pub fn decode(mut src: &[u8], mut uncompressed_size: usize) -> io::Result<Vec<u8>> {
+/// Decodes a stream of `uncompressed_size` bytes.
+///
+/// A few bytes can declare any size and decode to it, so nothing is allocated for one that is
+/// not the size expected.
+pub fn decode(mut src: &[u8], uncompressed_size: usize) -> io::Result<Vec<u8>> {
     let flags = read_flags(&mut src)?;
 
-    let state_count = flags.state_count();
-
-    if flags.has_uncompressed_size() {
-        uncompressed_size = read_uncompressed_size(&mut src)?;
+    if flags.has_uncompressed_size() && read_uncompressed_size(&mut src)? != uncompressed_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "rANS Nx16 size mismatch",
+        ));
     }
+
+    decode_with_flags(src, flags, uncompressed_size)
+}
+
+/// Decodes a stream that holds its own size, which is at most `max_size`.
+pub fn decode_at_most(mut src: &[u8], max_size: usize) -> io::Result<Vec<u8>> {
+    let flags = read_flags(&mut src)?;
+
+    let uncompressed_size = if flags.has_uncompressed_size() {
+        read_uncompressed_size(&mut src)?
+    } else {
+        0
+    };
+
+    if uncompressed_size > max_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "rANS Nx16 stream is too large",
+        ));
+    }
+
+    decode_with_flags(src, flags, uncompressed_size)
+}
+
+fn decode_with_flags(
+    mut src: &[u8],
+    flags: Flags,
+    mut uncompressed_size: usize,
+) -> io::Result<Vec<u8>> {
+    let state_count = flags.state_count();
 
     if flags.is_striped() {
         return stripe::decode(&mut src, uncompressed_size);
@@ -273,7 +308,7 @@ mod tests {
             0x00, 0x04, 0x00,
         ];
 
-        assert_eq!(decode(&src, 0)?, b"noodles");
+        assert_eq!(decode(&src, 7)?, b"noodles");
 
         Ok(())
     }
@@ -292,7 +327,7 @@ mod tests {
         ];
 
         assert_eq!(
-            decode(&src, 0)?,
+            decode(&src, 77)?,
             b"nnnnnnnnnnnnooooooooooooooooddddddddddddddllllllllllllllleeeeeeeeeessssssssss"
         );
 
@@ -314,7 +349,7 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x81, 0x11, 0x01, 0x7f, 0x00,
         ];
 
-        assert_eq!(decode(&src, 0)?, b"noodles");
+        assert_eq!(decode(&src, 7)?, b"noodles");
 
         Ok(())
     }
@@ -327,7 +362,7 @@ mod tests {
             0x6e, 0x6f, 0x6f, 0x64, 0x6c, 0x65, 0x73,
         ];
 
-        assert_eq!(decode(&src, 0)?, b"noodles");
+        assert_eq!(decode(&src, 7)?, b"noodles");
 
         Ok(())
     }
@@ -344,7 +379,7 @@ mod tests {
             0x00,
         ];
 
-        assert_eq!(decode(&src, 0)?, b"noooooooodles");
+        assert_eq!(decode(&src, 13)?, b"noooooooodles");
 
         Ok(())
     }
@@ -359,7 +394,7 @@ mod tests {
             0x02, 0x00, 0x00, 0x04, 0x02, 0x00,
         ];
 
-        assert_eq!(decode(&src, 0)?, b"noodles");
+        assert_eq!(decode(&src, 7)?, b"noodles");
 
         Ok(())
     }
@@ -373,7 +408,7 @@ mod tests {
         ];
 
         assert!(matches!(
-            decode(&src, 0),
+            decode(&src, 7),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof
         ));
     }
@@ -387,8 +422,33 @@ mod tests {
         ];
 
         // As in htscodecs, what follows the data is not read.
-        assert_eq!(decode(&src, 0)?, b"noodles");
+        assert_eq!(decode(&src, 7)?, b"noodles");
 
         Ok(())
+    }
+
+    /// Streams that say they are another size than the block, which can be any size at no cost,
+    /// are errors before anything is allocated for them.
+    #[test]
+    fn test_decode_with_another_size() {
+        fn t(src: &[u8]) {
+            assert!(matches!(
+                decode(src, 7),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData
+            ));
+        }
+
+        // 2^21 - 1 bytes.
+        t(&[0x00, 0xff, 0xff, 0x7f]);
+        // The same of packed bytes, for 7 bytes of output.
+        t(&[0x80, 0x07, 0x02, b'n', b'd', 0xff, 0xff, 0x7f]);
+        // Of literals, and of run lengths.
+        t(&[0x40, 0x07, 0x01, 0xff, 0xff, 0x7f]);
+        t(&[0x40, 0x07, 0xff, 0xff, 0x7e, 0x07, 0x00]);
+        // Of an order-1 frequency table.
+        t(&[0x01, 0x07, 0xc1, 0xff, 0xff, 0x7f, 0x00]);
+
+        assert!(decode_at_most(&[0x20, 0x01, b'n'], 1).is_ok());
+        assert!(decode_at_most(&[0x20, 0x02, b'n', b'd'], 1).is_err());
     }
 }
