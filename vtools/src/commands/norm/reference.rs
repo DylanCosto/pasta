@@ -8,8 +8,13 @@ use pasta::variant::log;
 
 use crate::faidx::Faidx;
 
-/// How many bases one cache fill reads at least.
+/// How many bases one cache fill reads at least, once the fetches have proved to be close
+/// together.
 const CACHE_BASES: i64 = 64 * 1024;
+
+/// How many bases a cache fill reads at least when the fetch is far from the last window, as
+/// with structural variants, which would use little of a larger one.
+const CACHE_BASES_SPARSE: i64 = 2 * 1024;
 
 /// How many bases before the requested start a cache fill also reads, for the leftward fetches
 /// of left-alignment.
@@ -43,6 +48,8 @@ pub struct Reference {
     cache_seq: Option<usize>,
     cache_beg: i64,
     cache: Vec<u8>,
+    /// How many bases the last cache fill read at least.
+    window: i64,
     raw: Vec<u8>,
 }
 
@@ -79,6 +86,7 @@ impl Reference {
             cache_seq: None,
             cache_beg: 0,
             cache: Vec::new(),
+            window: CACHE_BASES_SPARSE,
             raw: Vec::new(),
         })
     }
@@ -154,7 +162,15 @@ impl Reference {
             && end <= self.cache_beg + self.cache.len() as i64;
         if !cached {
             let fill_beg = (beg - CACHE_BACK).max(0);
-            let fill_end = end.max(beg + CACHE_BASES).min(len);
+            let cache_end = self.cache_beg + self.cache.len() as i64;
+            let near = self.cache_seq == Some(iseq)
+                && (self.cache_beg..=cache_end + self.window).contains(&beg);
+            self.window = if near {
+                (self.window * 4).min(CACHE_BASES)
+            } else {
+                CACHE_BASES_SPARSE
+            };
+            let fill_end = end.max(beg + self.window).min(len);
             self.fill(iseq, fill_beg, fill_end)?;
         }
         let off = (beg - self.cache_beg) as usize;

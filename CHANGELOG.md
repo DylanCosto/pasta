@@ -12,6 +12,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `vtools filter --threads` evaluates expressions and sets FILTER on worker
   threads for expressions that depend only on the record, and formats the
   output there.
+- `vtools norm` reads less of the reference around records that are far
+  apart.
 
 ## [0.11.0] - 2026-12-22
 
