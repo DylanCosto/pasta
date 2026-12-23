@@ -385,3 +385,52 @@ fn messages_and_errors_come_in_their_place() {
     let out = compare(&dir.0, &files, &["merge", "-m", "all"]);
     assert_eq!(out.status.code(), Some(255), "{out:?}");
 }
+
+#[test]
+fn threads_do_not_change_what_sort_writes() {
+    let dir = TestDir::new("sort-threads");
+    let text = calls(1, "");
+    let start = text.find("#CHROM").expect("a header line");
+    let start = start + text[start..].find('\n').expect("a line end") + 1;
+    let mut shuffled = text[..start].to_owned();
+    for line in text[start..].lines().rev() {
+        shuffled.push_str(line);
+        shuffled.push('\n');
+    }
+    fs::write(dir.0.join("in.vcf"), shuffled).expect("write the input");
+    for file in ["in.vcf.gz", "in.bcf"] {
+        let out = run(&dir.0, &["view", "--no-version", "-o", file, "in.vcf"]);
+        assert!(out.status.success(), "{out:?}");
+    }
+    // The messages but for the name of the temporary folder.
+    let messages = |out: &Output| -> Vec<String> {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| !l.starts_with("Writing to "))
+            .map(str::to_owned)
+            .collect()
+    };
+    for input in ["in.vcf", "in.vcf.gz", "in.bcf"] {
+        // With 1 MB the records do not fit in memory.
+        for memory in ["768M", "1M"] {
+            for format in ["-Ov", "-Oz", "-Ou", "-Ob"] {
+                let args = ["sort", "-m", memory, format, input];
+                let serial = run(&dir.0, &args);
+                assert!(serial.status.success(), "{args:?}: {serial:?}");
+                assert_eq!(
+                    !messages(&serial).contains(&"Merging 1 temporary files".to_owned()),
+                    memory == "1M",
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&serial.stderr)
+                );
+                for threads in ["1", "4"] {
+                    let with = [&args[..], &["--threads", threads]].concat();
+                    let parallel = run(&dir.0, &with);
+                    assert_eq!(parallel.status, serial.status, "{with:?}");
+                    assert_eq!(messages(&parallel), messages(&serial), "{with:?}");
+                    assert!(parallel.stdout == serial.stdout, "{with:?}");
+                }
+            }
+        }
+    }
+}

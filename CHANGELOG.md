@@ -18,6 +18,7 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - With `-r` and whole sequences (`-r chr20`), `vtools view`, `query` and `filter`
   read parts of the sequence at the same time with `--threads`, and so do `isec`,
   `concat -a` and `annotate -a`.
+- `vtools sort --threads` decompresses and compresses on worker threads.
 - `vtools query --threads` prints every kind of field, and evaluates
   expressions that depend only on the record, on worker threads.
 - `vtools norm` reads less of the reference around records that are far
