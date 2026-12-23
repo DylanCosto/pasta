@@ -463,12 +463,36 @@ On one core, medians of 3 runs (`view -C`: 5):
 
 BAM to CRAM includes checksumming the reference, which both tools do when the header has no `M5` tags.
 
-### Whole genomes and short reads
+### Larger files and short reads
+
+ntools 0.11.0 on HG003 Nanopore reads of chr20 (2.5 GB BAM, 1.5 GB CRAM), HG002 PacBio Revio reads from
+parts of chr11, chr15, chr20 and chrX (2.1 GB BAM), and 6 Mb of Illumina reads (155 MB BAM). Medians
+of 5 alternating runs with the input in the file cache (`stats` of the long reads and `view -b`: 3), BAM
+at level 1 in both tools:
+
+| Operation | samtools (s) | ntools (s) | Speedup |
+|---|---:|---:|---:|
+| stats, HiFi BAM, -@8 | 47.10 | 14.69 | 3.21x |
+| stats, Nanopore BAM, -@8 | 28.11 | 10.54 | 2.67x |
+| view CRAM->BAM, Nanopore, -@8 | 6.22 | 3.14 | 1.98x |
+| view -c, Nanopore CRAM, -@8 | 0.315 | 0.117 | 2.70x |
+| flagstat, Nanopore CRAM, -@8 | 0.323 | 0.117 | 2.76x |
+| flagstat, HiFi BAM, -@8 | 1.267 | 0.953 | 1.33x |
+| stats, Illumina BAM | 2.799 | 1.730 | 1.62x |
+| stats, Illumina BAM, -@8 | 2.317 | 1.031 | 2.25x |
+| view -c, Illumina CRAM | 0.279 | 0.098 | 2.85x |
+| view -c, Illumina CRAM, -@8 | 0.103 | 0.018 | 5.57x |
+| flagstat, Illumina CRAM | 0.243 | 0.189 | 1.28x |
+| flagstat, Illumina CRAM, -@8 | 0.108 | 0.050 | 2.14x |
+| flagstat, Illumina BAM | 0.602 | 0.479 | 1.26x |
+| flagstat, Illumina BAM, -@8 | 0.116 | 0.093 | 1.25x |
+
+### Whole genomes and synthetic reads
 
 Corpus rows ("short" is 1M synthetic 150 bp paired reads, "long" 9,784 nanopore reads with MM/ML
 tags) are medians of 5 warm runs of ntools 0.9.0. Whole-genome rows (GIAB HG003 35x Illumina, HG002
-PacBio Revio, HG003 ONT R10.4.1) are one run each, at `-@ 16`, of ntools 0.2.0, which compressed with
-libdeflate, except `view BAM->CRAM 3.1`, re-timed with ntools 0.9.0 with a warm cache. ntools now
+PacBio Revio, HG003 ONT R10.4.1) are one run each, at `-@ 16`, of ntools 0.2.0, not timed since, which
+compressed with libdeflate, except `view BAM->CRAM 3.1`, re-timed with ntools 0.9.0 with a warm cache. ntools now
 compresses with zflate
 ([Compression](https://github.com/DylanCosto/pasta/blob/main/README.md#compression)), which writes BAM
 faster.
@@ -514,5 +538,6 @@ at `-@ 8`, at its default level 6, for a file 5% larger than HTSlib's default.
 - Memory: `collate -Ou` takes 350 MB against samtools' 26 MB on the corpus, which fits in its
   memory, and on the 35x short reads of chr20 (1.1 GB BAM) at `-@ 16`, 910 MB against 348 MB, in
   17.9 s against 34.2 s; `mpileup -M` on the long reads takes 70 MB against 44 MB, `stats` on the
-  long reads at `-@ 8` 843 MB against 660 MB, and `view -C -@ 16` on the 35x short reads of chr20
+  long reads at `-@ 8` 843 MB against 660 MB (1,558 MB against 1,240 MB
+  on chr20 of HG003), and `view -C -@ 16` on the 35x short reads of chr20
   720 MB against 510 MB (single-threaded, 105 MB against 245 MB).
