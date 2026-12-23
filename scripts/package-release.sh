@@ -57,7 +57,8 @@ done
 for tool in samtools bcftools; do
     tarball=$downloads/$tool-$upstream.tar.bz2
     if [ ! -f "$tarball" ]; then
-        curl -fsSL -o "$tarball" "https://github.com/samtools/$tool/releases/download/$upstream/$tool-$upstream.tar.bz2"
+        # GitHub's downloads sometimes answer 502 or 504 for a moment.
+        curl -fsSL --retry 5 -o "$tarball" "https://github.com/samtools/$tool/releases/download/$upstream/$tool-$upstream.tar.bz2"
     fi
     tar -xjf "$tarball" -C "$downloads" "$tool-$upstream/LICENSE"
     cp "$downloads/$tool-$upstream/LICENSE" "$stage/licenses/$tool-LICENSE"

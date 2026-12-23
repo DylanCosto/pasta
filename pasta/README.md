@@ -187,7 +187,7 @@ always fits in its batch, which can grow beyond the usual size.
 The `bam-indexed` example looks for `.bam.bai` and then `.bam.csi`.
 It passes the compressed file length to `bam::io::fold_indexed_chunks_with_length`
 to balance work across the available readers. This groups adjacent ranges
-into at most four chunks per requested worker when the length is known.
+into at most 32 chunks per requested worker when the length is known.
 Keep only a small summary for each chunk, which can span several gigabytes.
 If the length is unknown or you retain each chunk's records, use
 `bam::io::fold_indexed_chunks` for the original, finer splits.
