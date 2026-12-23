@@ -5,6 +5,11 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- `ntools coverage`, `depth` and `bedcov` count a read by the ends of its CIGAR operations when no
+  threshold needs the quality of each base, not base by base.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added

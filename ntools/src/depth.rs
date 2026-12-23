@@ -4,6 +4,7 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, VecDeque},
     io,
+    ops::Range,
 };
 
 use pasta::sam::{
@@ -53,6 +54,152 @@ pub struct Cell {
     /// Whether any read aligns here, counted or not (e.g., a filtered base or a deletion).
     /// samtools reports touched positions even at depth 0.
     pub touched: bool,
+}
+
+/// The base qualities of a read's aligned bases in a range, summed without its positions' cells.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct QualityTotal {
+    pub sum: u64,
+    /// Bases without a quality, as in [`Cell::missing_quality`].
+    pub missing: u64,
+}
+
+/// The change in a position's counts from the position before it, wrapping below zero.
+#[derive(Clone, Copy, Debug, Default)]
+struct Delta {
+    depth: u32,
+    gaps: u32,
+    /// Reads that span the position.
+    reads: u32,
+}
+
+/// The counts of a window that needs no base qualities. A read then adds the same to every
+/// position of a CIGAR operation, so only the ends of its operations are marked: a long read has
+/// far fewer of those than bases.
+#[derive(Debug, Default)]
+struct Runs {
+    /// `deltas[first]` is the window's first position. The ones before it are used up.
+    deltas: Vec<Delta>,
+    first: usize,
+    /// The counts at the position before the window's first.
+    sum: Delta,
+}
+
+impl Runs {
+    /// The deltas used up before they are removed from the front, so that moving the others
+    /// costs little per position.
+    const USED_UP: usize = 1 << 16;
+
+    /// The deltas from the window's first position on, at least `len` of them.
+    fn window(&mut self, len: usize) -> &mut [Delta] {
+        if self.first >= Self::USED_UP.max(self.deltas.len() / 2) {
+            self.deltas.drain(..self.first);
+            self.first = 0;
+        }
+
+        let end = self.first + len;
+        if end > self.deltas.len() {
+            self.deltas.resize(end, Delta::default());
+        }
+
+        &mut self.deltas[self.first..]
+    }
+
+    /// The counts at the window's first position, which is removed, or `None` without one.
+    #[inline]
+    fn pop_front(&mut self) -> Option<Cell> {
+        let Some(&delta) = self.deltas.get(self.first) else {
+            self.deltas.clear();
+            self.first = 0;
+            return None;
+        };
+
+        self.first += 1;
+        self.sum.depth = self.sum.depth.wrapping_add(delta.depth);
+        self.sum.gaps = self.sum.gaps.wrapping_add(delta.gaps);
+        self.sum.reads = self.sum.reads.wrapping_add(delta.reads);
+
+        Some(Cell {
+            depth: self.sum.depth,
+            gaps: self.sum.gaps,
+            touched: self.sum.reads > 0,
+            ..Cell::default()
+        })
+    }
+
+    /// Reports the position at `offset` in the window without counting anything there.
+    fn touch(&mut self, offset: usize) {
+        let window = self.window(offset + 2);
+        window[offset].reads = window[offset].reads.wrapping_add(1);
+        window[offset + 1].reads = window[offset + 1].reads.wrapping_sub(1);
+    }
+
+    /// Counts `ops`, which start at `offset` in the window and span `span` positions. The aligned
+    /// bases (and counted deletions) before `clip`, also an offset, are not counted.
+    fn count(
+        &mut self,
+        ops: &[u32],
+        (offset, span, clip): (usize, usize, usize),
+        include_deletions: bool,
+        include_skips: bool,
+    ) {
+        if span == 0 {
+            return;
+        }
+
+        let end = offset + span;
+        // The last delta ends the runs that reach the end of the read.
+        let window = self.window(end + 1);
+
+        let mut add = |start: usize, end: usize, field: fn(&mut Delta) -> &mut u32, n: u32| {
+            if start < end {
+                let first = field(&mut window[start]);
+                *first = first.wrapping_add(n);
+                let last = field(&mut window[end]);
+                *last = last.wrapping_sub(n);
+            }
+        };
+
+        const ONE_LESS: u32 = u32::MAX;
+
+        add(offset, end, |d| &mut d.reads, 1);
+        // Every position counts as aligned, then gaps are taken out.
+        add(offset.max(clip), end, |d| &mut d.depth, 1);
+
+        let mut position = offset;
+
+        for &op in ops {
+            let code = op & 0xf;
+
+            if !consumes_reference(code) {
+                continue;
+            }
+
+            let start = position;
+            position += (op >> 4) as usize;
+            let counted = start.max(clip).min(position);
+
+            match code {
+                CIGAR_DELETION if include_deletions => {
+                    add(counted, position, |d| &mut d.gaps, 1);
+                }
+                CIGAR_DELETION => {
+                    add(start, position, |d| &mut d.gaps, 1);
+                    add(counted, position, |d| &mut d.depth, ONE_LESS);
+                }
+                CIGAR_SKIP => {
+                    add(start, position, |d| &mut d.gaps, 1);
+
+                    if include_skips {
+                        add(start, counted, |d| &mut d.depth, 1);
+                    } else {
+                        add(counted, position, |d| &mut d.depth, ONE_LESS);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Gaps (deletions and reference skips) at least this long are kept as ranges rather than
@@ -118,6 +265,8 @@ pub struct DepthWindow {
     /// 1-based position of `cells[0]`.
     start: usize,
     cells: VecDeque<Cell>,
+    /// Used in place of `cells` when counting needs no base qualities.
+    runs: Runs,
     /// The gaps kept as ranges.
     long_gaps: Vec<LongGap>,
     /// Read parts after those gaps, not yet counted.
@@ -140,6 +289,7 @@ impl Default for DepthWindow {
             reference_sequence_id: None,
             start: 0,
             cells: VecDeque::new(),
+            runs: Runs::default(),
             long_gaps: Vec::new(),
             segments: Vec::new(),
             options: CountOptions::default(),
@@ -187,6 +337,43 @@ impl DepthWindow {
         self.add_clipped(record, header, 0, emit)
     }
 
+    /// [`Self::add`] for a window that does not track qualities, which also sums the qualities of
+    /// the record's aligned bases at the 1-based `positions`.
+    pub fn add_with_quality_total<F>(
+        &mut self,
+        record: &Rec<'_>,
+        header: &sam::Header,
+        positions: Range<usize>,
+        emit: &mut F,
+    ) -> io::Result<QualityTotal>
+    where
+        F: FnMut(usize, usize, Cell) -> io::Result<()>,
+    {
+        let raw = record.bam_bytes().map(Record::new).transpose()?;
+
+        let Some((_, start)) = record_position(record, raw.as_ref(), header)? else {
+            return Ok(QualityTotal::default());
+        };
+
+        if !self.add(record, header, emit)? {
+            return Ok(QualityTotal::default());
+        }
+
+        let quality_scores = match (&raw, record) {
+            (Some(raw), _) => raw.quality_scores(),
+            (None, Rec::Buf(r)) => r.quality_scores().as_ref(),
+            (None, _) => {
+                for result in record.as_dyn().quality_scores().iter() {
+                    self.quality_scores.push(result?);
+                }
+
+                &self.quality_scores
+            }
+        };
+
+        Ok(total_quality(&self.ops, quality_scores, start, positions))
+    }
+
     /// [`Self::add`], leaving out the aligned bases (and counted deletions) before the 1-based
     /// position `clip`, where they overlap the read's mate (samtools depth `-s`).
     pub fn add_clipped<F>(
@@ -200,10 +387,7 @@ impl DepthWindow {
         F: FnMut(usize, usize, Cell) -> io::Result<()>,
     {
         // BAM records are read raw; others through the record trait.
-        let raw = match record {
-            Rec::Bam(b) => Some(Record::new(b.as_ref())?),
-            _ => None,
-        };
+        let raw = record.bam_bytes().map(Record::new).transpose()?;
 
         let Some((id, start)) = record_position(record, raw.as_ref(), header)? else {
             return Ok(true);
@@ -264,7 +448,7 @@ impl DepthWindow {
             }
         }
 
-        let needs_quality = self.options.min_base_quality > 0 || self.options.track_quality;
+        let needs_quality = self.needs_quality();
 
         self.quality_scores.clear();
 
@@ -296,10 +480,14 @@ impl DepthWindow {
 
         // HTSlib's pileup still visits a read that covers no reference bases (say `4I`) at its
         // position, so that position is reported, with no depth from it.
-        if reach.span == 0
-            && let Some(cell) = self.cells.get_mut(start - self.start)
-        {
-            cell.touched = true;
+        if reach.span == 0 {
+            let offset = start - self.start;
+
+            if !needs_quality {
+                self.runs.touch(offset);
+            } else if let Some(cell) = self.cells.get_mut(offset) {
+                cell.touched = true;
+            }
         }
 
         self.ops = ops;
@@ -328,6 +516,22 @@ impl DepthWindow {
         // counted.
         let (ops, deferred) = ops.split_at(reach.long_gap);
         let span = reach.near_span;
+
+        if !needs_quality {
+            let offset = start - self.start;
+            self.runs.count(
+                ops,
+                (offset, span, clip.saturating_sub(self.start)),
+                include_deletions,
+                include_skips,
+            );
+
+            if let Some((&gap, rest)) = deferred.split_first() {
+                self.defer(start + span, gap, rest, &[], 0, false, clip);
+            }
+
+            return;
+        }
 
         // Size the window once for the reference span up to that gap (at least one
         // position, as `bam_endpos` gives a read without reference bases).
@@ -359,32 +563,25 @@ impl DepthWindow {
                     let cells = &mut window[offset + clipped..offset + len];
                     let first_base = read_position + clipped;
 
-                    if needs_quality {
-                        for (i, cell) in cells.iter_mut().enumerate() {
-                            cell.touched = true;
+                    for (i, cell) in cells.iter_mut().enumerate() {
+                        cell.touched = true;
 
-                            // Missing qualities (0xff) count, as in samtools.
-                            let q = match quality_scores.get(first_base + i) {
-                                Some(&q) if q != 0xff => q,
-                                _ => {
-                                    cell.depth += 1;
-                                    cell.missing_quality += 1;
-                                    continue;
-                                }
-                            };
-
-                            if q < min_base_quality {
+                        // Missing qualities (0xff) count, as in samtools.
+                        let q = match quality_scores.get(first_base + i) {
+                            Some(&q) if q != 0xff => q,
+                            _ => {
+                                cell.depth += 1;
+                                cell.missing_quality += 1;
                                 continue;
                             }
+                        };
 
-                            cell.depth += 1;
-                            cell.quality_sum += u64::from(q);
+                        if q < min_base_quality {
+                            continue;
                         }
-                    } else {
-                        for cell in cells {
-                            cell.touched = true;
-                            cell.depth += 1;
-                        }
+
+                        cell.depth += 1;
+                        cell.quality_sum += u64::from(q);
                     }
 
                     reference_position += len;
@@ -396,10 +593,9 @@ impl DepthWindow {
                     }
 
                     // As in samtools, a deletion takes the quality of the base after it.
-                    let passes = !needs_quality
-                        || quality_scores
-                            .get(read_position)
-                            .is_none_or(|&q| q == 0xff || q >= min_base_quality);
+                    let passes = quality_scores
+                        .get(read_position)
+                        .is_none_or(|&q| q == 0xff || q >= min_base_quality);
 
                     for cell in &mut window[offset + clipped..offset + len] {
                         cell.touched = true;
@@ -574,6 +770,10 @@ impl DepthWindow {
 
         // Without gaps kept as ranges (almost always), cells are emitted directly.
         if self.long_gaps.is_empty() && self.segments.is_empty() {
+            if !self.needs_quality() {
+                return self.flush_runs(id, position, emit);
+            }
+
             while self.start < position {
                 match self.cells.pop_front() {
                     Some(cell) => {
@@ -595,6 +795,32 @@ impl DepthWindow {
         self.flush_with_long_gaps(id, position, emit)
     }
 
+    /// [`Self::flush_before`] for [`Self::runs`].
+    fn flush_runs<F>(&mut self, id: usize, position: usize, emit: &mut F) -> io::Result<()>
+    where
+        F: FnMut(usize, usize, Cell) -> io::Result<()>,
+    {
+        while self.start < position {
+            let Some(cell) = self.runs.pop_front() else {
+                self.start = position;
+                break;
+            };
+
+            if cell.touched {
+                emit(id, self.start, cell)?;
+            }
+
+            self.start += 1;
+        }
+
+        Ok(())
+    }
+
+    /// Whether counting reads base qualities, so that positions have their own cells.
+    fn needs_quality(&self) -> bool {
+        self.options.min_base_quality > 0 || self.options.track_quality
+    }
+
     /// [`Self::flush_before`] while gaps kept as ranges or read parts after them are pending:
     /// kept apart so that the usual loop stays small enough to inline `emit`.
     #[cold]
@@ -613,7 +839,13 @@ impl DepthWindow {
                 self.count_segments();
             }
 
-            let cell = match self.cells.pop_front() {
+            let next = if self.needs_quality() {
+                self.cells.pop_front()
+            } else {
+                self.runs.pop_front()
+            };
+
+            let cell = match next {
                 Some(cell) => Some(cell),
                 // Only gaps kept as ranges cover this position, if anything.
                 None if self.long_gaps.iter().any(|gap| gap.contains(self.start)) => {
@@ -898,6 +1130,54 @@ fn check_query_length(
     ))
 }
 
+/// Sums the qualities of the aligned bases of a read that starts at the 1-based `start`, as far as
+/// they align to `positions`.
+fn total_quality(
+    ops: &[u32],
+    quality_scores: &[u8],
+    start: usize,
+    positions: Range<usize>,
+) -> QualityTotal {
+    let mut total = QualityTotal::default();
+    let mut reference_position = start;
+    let mut read_position = 0;
+
+    for &op in ops {
+        let (code, len) = (op & 0xf, (op >> 4) as usize);
+
+        if consumes_reference(code) && consumes_query(code) {
+            let first = positions
+                .start
+                .clamp(reference_position, reference_position + len);
+            let end = positions.end.clamp(first, reference_position + len);
+            let bases = read_position + (first - reference_position)
+                ..read_position + (end - reference_position);
+
+            let present =
+                bases.start.min(quality_scores.len())..bases.end.min(quality_scores.len());
+            total.missing += (bases.len() - present.len()) as u64;
+
+            // Each part's sum fits in 32 bits.
+            for part in quality_scores[present].chunks(1 << 16) {
+                let (sum, missing) = part.iter().fold((0, 0), |(sum, missing), &q| {
+                    (sum + u32::from(q), missing + u32::from(q == 0xff))
+                });
+                total.sum += u64::from(sum - 0xff * missing);
+                total.missing += u64::from(missing);
+            }
+        }
+
+        if consumes_reference(code) {
+            reference_position += len;
+        }
+        if consumes_query(code) {
+            read_position += len;
+        }
+    }
+
+    total
+}
+
 /// Whether a BAM CIGAR operation code consumes the read.
 fn consumes_query(code: u32) -> bool {
     matches!(
@@ -1132,6 +1412,120 @@ mod tests {
                 let actual = cells(options, max_dense_span, &reads)?;
                 assert!(actual == expected, "{options:?}, {max_dense_span}");
             }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_runs_and_quality_totals_match_cells() -> io::Result<()> {
+        use Kind::{Deletion, Insertion, Match, SequenceMismatch, Skip, SoftClip};
+
+        let ops = [Match, Deletion, Skip, Insertion, SoftClip, SequenceMismatch];
+        // A small generator, for reads that vary the same way each time.
+        let mut state = 7u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % n
+        };
+
+        for round in 0..200 {
+            let mut start = 1 + random(5) as usize;
+
+            let reads: Vec<_> = (0..20)
+                .map(|_| {
+                    start += random(12) as usize;
+                    let cigar: Vec<_> = (0..random(7))
+                        .map(|_| (ops[random(6) as usize], 1 + random(9) as usize))
+                        .collect();
+                    let mut read = record(start, &cigar, 30);
+                    let scores: Vec<u8> = (0..read.sequence().len())
+                        .map(|_| {
+                            if random(4) == 0 {
+                                0xff
+                            } else {
+                                random(50) as u8
+                            }
+                        })
+                        .collect();
+                    // Some reads have no qualities.
+                    if random(5) > 0 {
+                        *read.quality_scores_mut() = scores.into();
+                    }
+                    let clip = if random(3) == 0 {
+                        start + random(30) as usize
+                    } else {
+                        0
+                    };
+                    (read, clip)
+                })
+                .collect();
+
+            for include_deletions in [false, true] {
+                for include_skips in [false, true] {
+                    for max_dense_span in [3, MAX_DENSE_SPAN] {
+                        let options = |track_quality| CountOptions {
+                            include_deletions,
+                            include_skips,
+                            track_quality,
+                            ..CountOptions::default()
+                        };
+
+                        let runs = cells(options(false), max_dense_span, &reads)?;
+                        let mut expected = cells(options(true), max_dense_span, &reads)?;
+                        for (_, cell) in &mut expected {
+                            cell.quality_sum = 0;
+                            cell.missing_quality = 0;
+                        }
+                        assert_eq!(runs, expected, "round {round}");
+                    }
+                }
+            }
+
+            // The qualities at positions 10 to 39, by position and by read.
+            let track_quality = CountOptions {
+                track_quality: true,
+                ..CountOptions::default()
+            };
+            let unclipped: Vec<_> = reads.into_iter().map(|(read, _)| (read, 0)).collect();
+            let mut expected = QualityTotal::default();
+            for (position, cell) in cells(track_quality, MAX_DENSE_SPAN, &unclipped)? {
+                if (10..40).contains(&position) {
+                    expected.sum += cell.quality_sum;
+                    expected.missing += u64::from(cell.missing_quality);
+                }
+            }
+
+            let mut window = DepthWindow::new(CountOptions::default());
+            let mut actual = QualityTotal::default();
+            for (read, _) in &unclipped {
+                let total = window.add_with_quality_total(
+                    &Rec::Buf(read),
+                    &header(),
+                    10..40,
+                    &mut |_, _, _| Ok(()),
+                )?;
+                actual.sum += total.sum;
+                actual.missing += total.missing;
+            }
+            assert_eq!(actual, expected, "round {round}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_runs_drop_what_is_used_up() -> io::Result<()> {
+        let reads: Vec<_> = (0..300)
+            .map(|i| (record(1 + i * 700, &[(Kind::Match, 1_000)], 30), 0))
+            .collect();
+
+        let actual = cells(CountOptions::default(), MAX_DENSE_SPAN, &reads)?;
+
+        assert_eq!(actual.len(), 299 * 700 + 1_000);
+        for (i, (position, cell)) in actual.iter().enumerate() {
+            let in_overlap = (700..300 * 700).contains(&i) && i % 700 < 300;
+            assert_eq!((*position, cell.depth), (i + 1, 1 + u32::from(in_overlap)));
         }
 
         Ok(())
