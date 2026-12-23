@@ -62,6 +62,34 @@ pub(crate) fn run_with_jobs<State, Task, T, S, D, M, E>(
     jobs: Option<&threads::ReadyJobs<impl threads::Job>>,
     send: S,
     decode: D,
+    merge: M,
+) -> Result<(), E>
+where
+    State: Default + Send,
+    Task: Send,
+    T: Send,
+    S: FnOnce(&Receiver<()>, &Sender<(u64, Task)>) -> Result<(), (u64, io::Error)> + Send,
+    D: Fn(&mut State, u64, Task) -> io::Result<T> + Sync,
+    M: FnMut(T) -> Result<(), E>,
+    E: From<io::Error>,
+{
+    run_in_window(
+        workers,
+        |started| window_size(started, read_ahead),
+        jobs,
+        send,
+        decode,
+        merge,
+    )
+}
+
+/// As `run_with_jobs`, with the window given by the number of workers that started.
+pub(crate) fn run_in_window<State, Task, T, S, D, M, E>(
+    workers: NonZeroUsize,
+    window: impl FnOnce(usize) -> usize,
+    jobs: Option<&threads::ReadyJobs<impl threads::Job>>,
+    send: S,
+    decode: D,
     mut merge: M,
 ) -> Result<(), E>
 where
@@ -76,7 +104,7 @@ where
     thread::scope(|scope| {
         // The workers start first, fewer of them when the system cannot start them all.
         let idle = threads::start_idle_scoped(scope, workers)?;
-        let in_flight = window_size(idle.len(), read_ahead);
+        let in_flight = window(idle.len());
         let (work_tx, work_rx) = crossbeam_channel::bounded::<(u64, Task)>(in_flight);
         let (done_tx, done_rx) = crossbeam_channel::bounded::<(u64, Outcome<T>)>(in_flight);
 

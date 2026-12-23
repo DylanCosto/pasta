@@ -53,7 +53,7 @@ cargo run --release -p pasta-hts --example scan -- ac-fold cohort.bcf 2
 | A read name, CIGAR, sequence or tag from BAM | `bam::io::Reader::for_each_record` | Borrows a `RecordRef` from the current block and reuses scratch space when a record crosses a block boundary. |
 | A BAM or CRAM array such as `ML:B:C` | BAM `record.data().get_raw_array(b"ML")` or CRAM `record.get_raw_array(b"ML")` | Borrows the subtype and element bytes. Check the subtype before using the bytes. Wider elements are little-endian and may be unaligned. |
 | A BAM filter that needs owned records for hits | Inspect `RecordRef` first, then call `decode_into(&mut dst)` on hits | Reuses a `sam::alignment::RecordBuf`. Variable fields on skipped rows are not fully decoded or validated. |
-| A whole indexed BAM on fast storage | `bam::io::fold_indexed_chunks` | Each worker reads independent record ranges. Uses BAI or CSI split points and includes unplaced records. |
+| A whole indexed BAM on fast storage | `bam::io::fold_indexed_chunks_with_length` | Balances compressed bytes at BAI or CSI split points. Includes unplaced records. Use `fold_indexed_chunks` if the file length is unknown or the callback retains a whole chunk. |
 | Expensive per-record work on BAM | `bam::io::Reader::fold_records` | Copies batches of checked encoded records to workers, then merges results in order. |
 | A FLAG or MAPQ count on CRAM | `set_required_fields(Fields::FLAGS \| Fields::MAPPING_QUALITY)`, then `for_each_record` | Decodes the requested fields and their dependencies. Use `set_required_tags` for a tag subset. |
 | An indexed CRAM scan with all block checks | `fold_indexed_records` | Each worker reads complete containers from its own handle. Uses CRAI offsets and checks their coverage. |
@@ -185,9 +185,15 @@ when each batch produces a large buffer of SAM text. A single long record
 always fits in its batch, which can grow beyond the usual size.
 
 The `bam-indexed` example looks for `.bam.bai` and then `.bam.csi`.
-With either index, `bam::io::fold_indexed_chunks`
-can split the file on record boundaries and give each worker its own BGZF
-reader. The callback receives a BAM reader already at a record boundary.
+It passes the compressed file length to `bam::io::fold_indexed_chunks_with_length`
+to balance work across the available readers. This groups adjacent ranges
+into at most 32 chunks per requested worker when the length is known.
+Keep only a small summary for each chunk, which can span several gigabytes.
+If the length is unknown or you retain each chunk's records, use
+`bam::io::fold_indexed_chunks` for the original, finer splits.
+
+Both functions give each worker its own BGZF reader. The callback
+receives a BAM reader already at a record boundary.
 Scan to EOF inside each callback. It sees one chunk, and the caller merges
 the results in file order. Every record is included once. This path can
 use more memory for per-worker decoded records and may read extra bytes at

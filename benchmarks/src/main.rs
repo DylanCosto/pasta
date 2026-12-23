@@ -454,9 +454,10 @@ fn indexed_bam(path: &str, mode: &str, n: NonZeroUsize, index_path: &str) -> Res
     let index = bam::bai::fs::read(index_path)?;
     let source = || File::open(path).map(|file| BufReader::with_capacity(64 * 1024, file));
     let mut check = Check::default();
-    bam::io::fold_indexed_chunks(
+    bam::io::fold_indexed_chunks_with_length(
         source,
         &index,
+        std::fs::metadata(path)?.len(),
         n,
         |reader| {
             let mut part = Check::default();

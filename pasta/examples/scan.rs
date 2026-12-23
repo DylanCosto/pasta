@@ -101,9 +101,10 @@ fn mapped_indexed_bam(path: &str, workers: NonZeroUsize) -> io::Result<u64> {
     let mut total = 0;
     // The closure binds each chunk lifetime independently.
     #[allow(clippy::redundant_closure)]
-    bam::io::fold_indexed_chunks(
+    bam::io::fold_indexed_chunks_with_length(
         || File::open(path).map(|f| BufReader::with_capacity(64 * 1024, f)),
         &index,
+        std::fs::metadata(path)?.len(),
         workers,
         |chunk| count_bam(chunk),
         |n| {
