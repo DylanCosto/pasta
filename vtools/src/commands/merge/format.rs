@@ -1,7 +1,7 @@
 //! The FORMAT fields of an output line (bcftools merge's `merge_format`, `merge_GT`,
 //! `merge_format_field`, `merge_format_string`, and the `-L` local-allele functions).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::bail;
 use pasta::variant::{
@@ -10,6 +10,7 @@ use pasta::variant::{
         FLOAT_MISSING, FLOAT_VECTOR_END, INT8_MISSING, INT8_VECTOR_END, INT16_MISSING,
         INT16_VECTOR_END, INT32_MISSING, INT32_VECTOR_END,
     },
+    log,
     record::FormatField,
 };
 
@@ -361,13 +362,14 @@ impl Merger {
         }
         let msize = 4 * nsize * nsamples;
         if msize > MAX_ROW_BYTES {
-            if !WARNED_GT.swap(true, Ordering::Relaxed) {
-                eprintln!(
+            log::line_once(
+                &WARNED_GT,
+                format_args!(
                     "Warning: Too many genotypes at {}:{}, requires {msize} bytes, skipping.",
                     String::from_utf8_lossy(out.chrom_safe(out_hdr)),
                     out.pos() + 1
-                );
-            }
+                ),
+            );
             return Ok(());
         }
         let tmp = &mut fmt.ints;
@@ -471,12 +473,12 @@ impl Merger {
                         continue;
                     }
                     if a as usize >= n_allele {
-                        eprintln!(
+                        log::line(format_args!(
                             "[E::bcf_calc_ac] Incorrect allele (\"{a}\") in {} at {}:{}",
                             String::from_utf8_lossy(&out_hdr.samples()[s]),
                             String::from_utf8_lossy(out.chrom_safe(out_hdr)),
                             out.pos() + 1
-                        );
+                        ));
                         return Err(super::ExitOne.into());
                     }
                     ac[a as usize] += 1;
@@ -563,14 +565,15 @@ impl Merger {
         let nsamples = out_hdr.sample_count();
         let msize = 4 * nsamples * nsize;
         if msize > MAX_ROW_BYTES {
-            if !WARNED_ROW.swap(true, Ordering::Relaxed) {
-                eprintln!(
+            log::line_once(
+                &WARNED_ROW,
+                format_args!(
                     "Warning: The row size is too big for FORMAT/{} at {}:{}, requires {msize} bytes, skipping.",
                     String::from_utf8_lossy(key),
                     chrom(),
                     out.pos() + 1
-                );
-            }
+                ),
+            );
             return Ok(());
         }
         let words = &mut fmt.words;
@@ -843,14 +846,15 @@ impl Merger {
         }
         let msize = nsamples * nmax;
         if msize > MAX_ROW_BYTES {
-            if !WARNED_STR.swap(true, Ordering::Relaxed) {
-                eprintln!(
+            log::line_once(
+                &WARNED_STR,
+                format_args!(
                     "Warning: The row size is too big for FORMAT/{} at {}:{}, requires {msize} bytes, skipping.",
                     String::from_utf8_lossy(key),
                     String::from_utf8_lossy(out.chrom_safe(out_hdr)),
                     out.pos() + 1
-                );
-            }
+                ),
+            );
             return Ok(());
         }
         let bytes = &mut fmt.bytes;
@@ -936,11 +940,12 @@ impl Merger {
                 continue;
             }
             let Some((line, f)) = fmt_ori else {
-                if !WARNED_NO_PL.swap(true, Ordering::Relaxed) {
-                    eprintln!(
+                log::line_once(
+                    &WARNED_NO_PL,
+                    format_args!(
                         "Warning: local alleles are determined from FORMAT/PL but the tag is missing, cannot apply --local-alleles"
-                    );
-                }
+                    ),
+                );
                 fmt.nlaa = 0;
                 return Ok(());
             };
@@ -1101,14 +1106,15 @@ impl Merger {
             } else {
                 &WARNED_LOCAL_AR
             };
-            if !warned.swap(true, Ordering::Relaxed) {
-                eprintln!(
+            log::line_once(
+                warned,
+                format_args!(
                     "Warning: The row size is too big for FORMAT/{} at {}:{}, requires {msize} bytes, skipping.",
                     String::from_utf8_lossy(key),
                     String::from_utf8_lossy(out.chrom_safe(out_hdr)),
                     out.pos() + 1
-                );
-            }
+                ),
+            );
             return Ok(());
         }
         let words = &mut fmt.words;

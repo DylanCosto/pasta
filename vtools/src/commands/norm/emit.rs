@@ -42,11 +42,22 @@ const MAX_SPARE_BYTES: usize = 4 << 20;
 
 /// What the workers turn records into.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Encoding {
+pub(crate) enum Encoding {
     /// VCF text.
     Vcf,
     /// BCF records.
     Bcf,
+}
+
+impl Encoding {
+    /// What a writer's output is made of.
+    pub(crate) fn of(writer: &Writer) -> Self {
+        if writer.output_type().is_vcf() {
+            Self::Vcf
+        } else {
+            Self::Bcf
+        }
+    }
 }
 
 struct Job {
@@ -73,7 +84,7 @@ enum Reply {
 
 /// Formats or encodes a record onto `data`, returning its span (the write part of HTSlib's
 /// `bcf_write`).
-fn emit(
+pub(crate) fn emit(
     header: &Header,
     rec: &mut Record,
     data: &mut Vec<u8>,
@@ -215,11 +226,7 @@ impl Emitter {
             return Self { pool: None, failed };
         }
         let header = Arc::new(header.clone());
-        let encoding = if writer.output_type().is_vcf() {
-            Encoding::Vcf
-        } else {
-            Encoding::Bcf
-        };
+        let encoding = Encoding::of(writer);
         // Fewer workers when the system cannot start `threads`, and none (records written
         // directly) when it cannot start any.
         let n = NonZero::new(threads).unwrap_or(NonZero::<usize>::MIN);

@@ -139,6 +139,11 @@ pub fn line(args: fmt::Arguments<'_>) {
     emit_text(format!("{args}\n"));
 }
 
+/// Emits a line as it stands ([`line`]) only the first time `flag` is seen unset.
+pub fn line_once(flag: &'static AtomicBool, args: fmt::Arguments<'_>) {
+    emit_once(flag, format!("{args}\n"));
+}
+
 /// Emits a warning (`[W::func] ...`).
 pub fn warn(func: &str, args: fmt::Arguments<'_>) {
     log(Level::Warning, func, args);
@@ -159,7 +164,10 @@ pub fn log_once(flag: &'static AtomicBool, level: Level, func: &str, args: fmt::
     if !enabled(level) {
         return;
     }
-    let text = format(level, func, args);
+    emit_once(flag, format(level, func, args));
+}
+
+fn emit_once(flag: &'static AtomicBool, text: String) {
     let pending = CAPTURED.with(|c| {
         if let Some(buf) = c.borrow_mut().as_mut() {
             buf.push(Message {

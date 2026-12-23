@@ -43,6 +43,7 @@ mod gff;
 mod limits;
 mod options;
 mod output;
+mod parts;
 mod pipeline;
 mod plugins;
 mod raw_input;

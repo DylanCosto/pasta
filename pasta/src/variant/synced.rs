@@ -387,6 +387,18 @@ fn check_same_sequences(hdr0: &Header, header: &Header) -> Result<(), SyncedErro
     Ok(())
 }
 
+/// A stretch of a sequence whose records can be read apart from the others
+/// ([`SyncedReaders::windows`]): those with POS in it.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct Window {
+    /// The sequence name.
+    pub seq: Vec<u8>,
+    /// The 0-based inclusive start.
+    pub start: i64,
+    /// The 0-based inclusive end.
+    pub end: i64,
+}
+
 /// Warned once per process, as HTSlib does.
 static NO_INDEX_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -403,6 +415,8 @@ pub struct SyncedReaders {
     require_index: IndexRequirement,
     streaming: bool,
     explicit_regs: bool,
+    /// Whether the regions are [`Window`]s ([`Self::set_windows`]).
+    windowed: bool,
     apply_filters: Option<Vec<u8>>,
     regions_overlap: Overlap,
     targets_overlap: Overlap,
@@ -452,6 +466,7 @@ impl SyncedReaders {
             require_index: IndexRequirement::Optional,
             streaming: false,
             explicit_regs: false,
+            windowed: false,
             apply_filters: None,
             regions_overlap: Overlap::Record,
             targets_overlap: Overlap::Pos,
@@ -1102,6 +1117,86 @@ impl SyncedReaders {
         self.regions.as_ref()
     }
 
+    /// Splits everything the readers would visit through their indexes into parts holding
+    /// about `bytes` of compressed data each, which other reader sets with the same inputs can
+    /// read at the same time ([`Self::set_windows`]). The parts are in the order in which the
+    /// readers visit them, and together give the same records. Returns `None` for streamed
+    /// inputs and with explicit regions or targets.
+    #[must_use]
+    pub fn windows(&self, bytes: u64) -> Option<Vec<Vec<Window>>> {
+        if self.streaming || self.explicit_regs || self.targets.is_some() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut part = Vec::new();
+        let mut size = 0;
+        // The data before each position, by reader.
+        let mut steps: Vec<(i64, u64)> = Vec::new();
+        for seq in self.regions.as_ref()?.seq_names() {
+            steps.clear();
+            for r in &self.readers {
+                let offsets = match &r.access {
+                    Access::Tabix(tbx) => tbx
+                        .name_to_id(seq)
+                        .map(|tid| tbx.index.bin_offsets(tid as usize)),
+                    Access::Bcf(idx) => r
+                        .header
+                        .contig_id(seq)
+                        .map(|tid| idx.bin_offsets(tid as usize)),
+                    Access::Stream => return None,
+                }
+                .unwrap_or_default();
+                let mut reached = offsets.first().map_or(0, |o| o.1);
+                for (pos, offset) in offsets {
+                    steps.push((pos, offset.saturating_sub(reached)));
+                    reached = reached.max(offset);
+                }
+            }
+            steps.sort_unstable();
+            let mut start = 0;
+            for &(pos, n) in &steps {
+                size += n;
+                if size >= bytes && pos > start {
+                    part.push(Window {
+                        seq: seq.clone(),
+                        start,
+                        end: pos - 1,
+                    });
+                    parts.push(std::mem::take(&mut part));
+                    size = 0;
+                    start = pos;
+                }
+            }
+            part.push(Window {
+                seq: seq.clone(),
+                start,
+                end: MAX_CSI_COOR - 1,
+            });
+        }
+        if !part.is_empty() {
+            parts.push(part);
+        }
+        Some(parts)
+    }
+
+    /// Reads only the records of some [windows](Self::windows), from the first one on.
+    pub fn set_windows(&mut self, windows: &[Window]) {
+        let mut regions = Regions::empty();
+        for w in windows {
+            regions.add(&w.seq, w.start + 1, w.end + 1);
+        }
+        regions.sort_and_merge();
+        self.regions = Some(regions);
+        self.explicit_regs = true;
+        self.windowed = true;
+        self.regions_overlap = Overlap::Pos;
+        for r in &mut self.readers {
+            r.query = None;
+            r.nbuffer = 0;
+        }
+        self.seek_start();
+    }
+
     /// Returns the targets, for the line and alleles of the current one.
     #[must_use]
     #[inline]
@@ -1190,6 +1285,12 @@ impl SyncedReaders {
             );
             return Err(SyncedError::Seek);
         }
+        // The index finds a record without length at the start of a window from the base before.
+        let start = if self.windowed {
+            (start - 1).max(0)
+        } else {
+            start
+        };
         let reader = &mut self.readers[i];
         reader.query = None;
         reader.nbuffer = 0;

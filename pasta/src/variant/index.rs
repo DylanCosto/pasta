@@ -467,6 +467,33 @@ impl Index {
         self.bidx.get(tid)?.as_ref()
     }
 
+    /// Returns roughly how a target's records are spread over the file: the start of each bin
+    /// with records, in order, and the offset of the BGZF block with its first record. The
+    /// last offset is that of the target's last block.
+    #[must_use]
+    pub fn bin_offsets(&self, tid: usize) -> Vec<(i64, u64)> {
+        let Some(bins) = self.bins(tid) else {
+            return Vec::new();
+        };
+        let mut offsets = Vec::with_capacity(bins.len() + 1);
+        let mut last = (0, 0);
+        for (&bin, b) in bins {
+            if bin == self.meta_bin() {
+                continue;
+            }
+            let start = (bin_bot(bin, self.n_lvls) as i64) << self.min_shift;
+            for &(beg, end) in &b.chunks {
+                offsets.push((start, beg >> 16));
+                last = last.max((start, end >> 16));
+            }
+        }
+        if !offsets.is_empty() {
+            offsets.push(last);
+        }
+        offsets.sort_unstable();
+        offsets
+    }
+
     /// Returns the number of records without coordinates.
     #[must_use]
     pub fn n_no_coor(&self) -> u64 {

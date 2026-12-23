@@ -14,6 +14,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   output there.
 - `vtools norm` reads less of the reference around records that are far
   apart.
+- `vtools merge`, `isec` and `concat -a` read parts of the genome at the
+  same time with `--threads`. The output is that of a run without threads.
 
 ## [0.11.0] - 2026-12-22
 
