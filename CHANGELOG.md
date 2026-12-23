@@ -17,6 +17,7 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - `ntools fastq -T` and `fasta -T` format byte arrays such as `ML` from a table, and are up to 4.6
   times as fast on reads with base modifications.
 - pasta: `sam::io::writer::write_u8_array` writes the values of a `B:C` array.
+- `ntools checksum` copies no records and decodes bases faster.
 
 ## [0.11.0] - 2026-12-22
 
