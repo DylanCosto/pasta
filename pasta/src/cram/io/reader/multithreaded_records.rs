@@ -123,8 +123,14 @@ where
 
             match self.reader.read_container(&mut container) {
                 Ok(0) => self.is_done = true,
-                // A container without slices is passed over on the next pass.
-                Ok(_) => self.container = Some((Arc::new(container), 0)),
+                Ok(_) => match check_slice_count(&container) {
+                    // A container without slices is passed over on the next pass.
+                    Ok(()) => self.container = Some((Arc::new(container), 0)),
+                    Err(e) => {
+                        self.is_done = true;
+                        self.in_flight.push_back(ready(Ok(Err(e))));
+                    }
+                },
                 Err(e) => {
                     self.is_done = true;
                     self.in_flight.push_back(ready(Ok(Err(e))));
@@ -286,6 +292,16 @@ impl Decoder {
     }
 }
 
+/// Checks a container without slices, which no job does, as [`Reader::records`] would.
+fn check_slice_count(container: &Container) -> io::Result<()> {
+    if container.slice_count() == 0 {
+        container.compression_header()?;
+        RecordCount::default().finish(container.header().record_count())?;
+    }
+
+    Ok(())
+}
+
 /// Returns a channel that already holds `decoded`.
 fn ready(decoded: Decoded) -> Receiver<Decoded> {
     let (tx, rx) = crossbeam_channel::bounded(1);
@@ -298,7 +314,7 @@ fn ready(decoded: Decoded) -> Receiver<Decoded> {
 mod tests {
     use super::*;
     use crate::bgzf::io::worker::{MARKER_PANIC, PANIC_MARKER, assert_panics_with, within_timeout};
-    use crate::cram::io::writer::compression::Options;
+    use crate::cram::io::writer::{compression::Options, container::write_header};
     use crate::sam::alignment::{io::Write as _, record::Flags};
 
     /// Unmapped records, 2 per slice, one of which is named with the test panic marker.
@@ -331,6 +347,40 @@ mod tests {
 
         writer.try_finish(&header)?;
         Ok(writer.into_inner())
+    }
+
+    #[test]
+    fn a_container_without_its_slices_is_an_error() -> io::Result<()> {
+        let data = marked_data()?;
+        let mut reader = Reader::new(&data[..]);
+        let header = reader.read_header()?;
+        let mut container = Container::default();
+        reader.read_container(&mut container)?;
+
+        container.header.landmarks.clear();
+
+        // The file ends without an EOF container.
+        for (record_count, expected) in [
+            (0, io::ErrorKind::UnexpectedEof),
+            (2, io::ErrorKind::InvalidData),
+        ] {
+            container.header.record_count = record_count;
+
+            let mut src = Vec::new();
+            write_header(&mut src, container.header(), container.src().len())?;
+            src.extend_from_slice(container.src());
+
+            let mut reader = Reader::new(&src[..]);
+            let e = reader.records(&header).next().unwrap().unwrap_err();
+            assert_eq!(e.kind(), expected);
+
+            let mut reader = Reader::new(&src[..]);
+            let mut records = reader.multithreaded_records(&header, NonZero::<usize>::MIN);
+            let e = records.next().unwrap().unwrap_err();
+            assert_eq!(e.kind(), expected);
+        }
+
+        Ok(())
     }
 
     #[test]

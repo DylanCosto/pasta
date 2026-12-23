@@ -22,6 +22,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 - Debug-printing a BAM or SAM record with malformed auxiliary data no longer panics.
 - A malformed CRAM record whose read features overlap or run past its end, or whose bases need a
   reference sequence that it does not have, is an error. Its bases or CIGAR could panic or be wrong.
+- `cram::io::Reader::multithreaded_records` reports a container that has records but no slices, as the
+  other CRAM readers do.
 
 ## [0.11.0] - 2026-12-22
 
