@@ -24,6 +24,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
   reference sequence that it does not have, is an error. Its bases or CIGAR could panic or be wrong.
 - `cram::io::Reader::multithreaded_records` reports a container that has records but no slices, as the
   other CRAM readers do.
+- `variant::utils::calc_ac` no longer panics on an incorrect allele in a BCF record with more samples
+  than the header.
 
 ## [0.11.0] - 2026-12-22
 
