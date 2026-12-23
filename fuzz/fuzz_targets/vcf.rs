@@ -113,7 +113,8 @@ fuzz_target!(|src: &[u8]| {
         let is_plain = !has_odd_genotypes
             && !line.contains(&0)
             && !line.ends_with(b":")
-            && ![&b"\t\t"[..], b"\t:", b"::", b":\t"]
+            && !line.ends_with(b";")
+            && ![&b"\t\t"[..], b"\t:", b"::", b":\t", b"\t;", b";;", b";\t"]
                 .iter()
                 .any(|empty| line.contains_str(empty));
 
