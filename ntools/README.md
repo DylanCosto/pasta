@@ -461,20 +461,40 @@ On one core, medians of 3 runs (`view -C`: 5):
 | `index` | 1.21 s | 0.92 s | **1.32x** | 0.52 s | 0.40 s | **1.29x** |
 | `depth` | 1.28 s | 1.15 s | **1.11x** | 0.66 s | 0.63 s | 1.05x |
 
-BAM to CRAM includes checksumming the reference, which both tools do when the header has no `M5` tags.
+Unless the header has `M5` tags, both tools checksum the reference before they write CRAM: for GRCh38,
+about 5 s in samtools and 1.2 s in ntools. That is much of the BAM to CRAM time of these small files, and
+little of a whole genome's.
 
 ### Larger files and short reads
 
+ntools 0.12.0, with the input read from disk, on a whole HG002 PacBio HiFi genome (40 GB BAM) and on
+Nanopore reads of chr20 of HG003 (2.5 GB BAM) and HG004 (1.4 GB CRAM). Nanopore times are medians of 3
+alternating runs, and HiFi times are one run. With `-@ 8`, but `coverage` has one thread, and BAM is
+written at level 1 by both tools:
+
+| Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `stats` | 28.4 s | 4.7 s | **5.98x** | 925 s | 112 s | **8.23x** |
+| `coverage` | 19.9 s | 7.2 s | **2.78x** | 773 s | 166 s | **4.66x** |
+| `view -b` (BAM to BAM) | | | | 111 s | 49.7 s | **2.23x** |
+| `view -b` (CRAM to BAM) | 5.59 s | 2.77 s | **2.02x** | | | |
+| `view -C` (BAM to CRAM) | 10.9 s | 5.92 s | **1.84x** | 130 s | 118 s | **1.10x** |
+| `flagstat` | 1.27 s | 1.26 s | 1.01x | 27.6 s | 25.9 s | 1.07x |
+| `index` | 1.27 s | 1.26 s | 1.01x | 27.0 s | 25.7 s | 1.05x |
+
+`flagstat` and `index` mostly wait for the disk here. With the Nanopore file in memory, ntools is 1.5
+times as fast at both, and 2.4 times at BAM to BAM (2.07 s against 5.00 s).
+
+On the HiFi genome, `coverage` takes 8 MB of memory against 3.0 GB, and `view -C` 10% more CPU time than
+samtools. `sort -n -u` of the Nanopore BAM takes 4.1 s against 11.8 s (**2.91x**), including a checksum of
+its output by samtools.
+
 ntools 0.11.0 on HG003 Nanopore reads of chr20 (2.5 GB BAM, 1.5 GB CRAM), HG002 PacBio Revio reads from
 parts of chr11, chr15, chr20 and chrX (2.1 GB BAM), and 6 Mb of Illumina reads (155 MB BAM). Medians
-of 5 alternating runs with the input in the file cache (`stats` of the long reads and `view -b`: 3), BAM
-at level 1 in both tools:
+of 5 alternating runs with the input in the file cache:
 
 | Operation | samtools (s) | ntools (s) | Speedup |
 |---|---:|---:|---:|
-| stats, HiFi BAM, -@8 | 47.10 | 14.69 | 3.21x |
-| stats, Nanopore BAM, -@8 | 28.11 | 10.54 | 2.67x |
-| view CRAM->BAM, Nanopore, -@8 | 6.22 | 3.14 | 1.98x |
 | view -c, Nanopore CRAM, -@8 | 0.315 | 0.117 | 2.70x |
 | flagstat, Nanopore CRAM, -@8 | 0.323 | 0.117 | 2.76x |
 | flagstat, HiFi BAM, -@8 | 1.267 | 0.953 | 1.33x |
@@ -511,7 +531,6 @@ faster.
 | stats, 35x HG003 short reads (BAM) | 1440.650 | 553.840 | 2.60x |
 | view BAM->CRAM 3.1, 35x HG003 short reads | 223.910 | 160.860 | 1.39x |
 | collate, fixmate -m, sort, markdup (piped), 35x HG003 short reads | 2869.200 | 2909.910 | 0.99x |
-| stats, HG002 Revio (BAM) | 2169.500 | 293.970 | 7.38x |
 | sort -n, HG002 Revio (BAM) | 1011.740 | 646.610 | 1.56x |
 | view CRAM->BAM, HG003 ONT (CRAM) | 745.710 | 445.340 | 1.67x |
 

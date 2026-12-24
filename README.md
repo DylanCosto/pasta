@@ -11,8 +11,9 @@ bcftools-compatible command-line tools, inspired by [noodles](https://github.com
 
 Built for long reads, and fast ([details](#performance)):
 
-- **Against samtools**, on Nanopore and HiFi reads with 8 threads: BAM to BAM **2.3x** as fast, BAM to
-  CRAM **3.2–3.8x**, CRAM to BAM **1.7–2.2x**, sorting **1.7–1.8x**, `coverage` **2.3–2.8x**.
+- **Against samtools**, on Nanopore and HiFi reads with 8 threads: BAM to BAM **2.2–2.3x** as fast,
+  CRAM to BAM **1.7–2.2x**, sorting **1.7–1.8x**, `coverage` **2.3–4.7x**, `stats` **6.0–8.2x**. BAM to
+  CRAM is **1.1x** as fast on a whole HiFi genome, and more on smaller files.
 - **Against noodles**: BAM to BAM **1.9–2.1x** as fast, CRAM to BAM **1.8–2.4x**, BAM to CRAM
   **1.2–1.5x**, and VCF and BCF with thousands of samples **19–112x**.
 
@@ -107,16 +108,26 @@ ntools is faster than samtools 1.24 at every command below. With 8 threads (`-@ 
 
 On one thread, `view -b` and `sort` are still twice as fast, `coverage` 2.3–2.8 times and
 `flagstat` 1.3 times. BAM to CRAM is 1.1 times as fast for Nanopore reads and 1.2 times for HiFi.
-Larger files, with `-@ 8`:
 
-| Command | Input | samtools | ntools | Speedup |
-|---|---|---:|---:|---:|
-| `stats` | HG002 PacBio Revio, parts of 4 chromosomes (2.1 GB BAM) | 47.1 s | 14.7 s | **3.21x** |
-| `stats` | HG003 Nanopore, chr20 (2.5 GB BAM) | 28.1 s | 10.5 s | **2.67x** |
-| `view -b` | HG003 Nanopore, chr20 (1.5 GB CRAM) | 6.22 s | 3.14 s | **1.98x** |
-| `flagstat` | HG003 Nanopore, chr20 (1.5 GB CRAM) | 0.32 s | 0.12 s | **2.76x** |
-| `view -c` | HG003 Nanopore, chr20 (1.5 GB CRAM) | 0.32 s | 0.12 s | **2.70x** |
-| `flagstat` | HG002 PacBio Revio (2.1 GB BAM) | 1.27 s | 0.95 s | **1.33x** |
+Unless the header has `M5` tags, both tools checksum the reference before they write CRAM: for GRCh38,
+about 5 s in samtools and 1.2 s in ntools. That is much of the BAM to CRAM time of these small files, and
+little of a whole genome's.
+
+Larger files, read from disk, with `-@ 8` (`coverage`: one thread). HiFi is a whole HG002 genome (40 GB
+BAM), and Nanopore is chr20 of HG003 (2.5 GB BAM) and HG004 (1.4 GB CRAM):
+
+| Command | Nanopore: samtools | ntools | Speedup | HiFi: samtools | ntools | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `stats` | 28.4 s | 4.7 s | **5.98x** | 925 s | 112 s | **8.23x** |
+| `coverage` | 19.9 s | 7.2 s | **2.78x** | 773 s | 166 s | **4.66x** |
+| `view -b` (BAM to BAM) | | | | 111 s | 49.7 s | **2.23x** |
+| `view -b` (CRAM to BAM) | 5.59 s | 2.77 s | **2.02x** | | | |
+| `view -C` (BAM to CRAM) | 10.9 s | 5.92 s | **1.84x** | 130 s | 118 s | **1.10x** |
+| `flagstat` | 1.27 s | 1.26 s | 1.01x | 27.6 s | 25.9 s | 1.07x |
+| `index` | 1.27 s | 1.26 s | 1.01x | 27.0 s | 25.7 s | 1.05x |
+
+`flagstat` and `index` mostly wait for the disk here. With the Nanopore file in memory, ntools is 1.5
+times as fast at both, and 2.4 times at BAM to BAM (2.07 s against 5.00 s).
 
 ### pasta against noodles
 
@@ -168,10 +179,12 @@ codec. Its CRAM files are 6–7% larger.
 ### How these were measured
 
 Times are wall time on Intel CPUs, with the same threads in both tools and the input in memory or
-the file cache. The long-read and noodles tables are from release 0.11.0, on a CPU with AVX2, with
-BAM written at level 1 on both sides. So are the larger files, from HG002 and HG003, and the bcftools
-rows, with VCF.gz and BCF written at level 5 on both sides; the `view` rows there are from 0.12.0. Whole genomes were last timed with ntools
-0.2.0; those rows are in the ntools README.
+the file cache, unless a table says it was read from disk. The long-read and noodles tables are from
+release 0.11.0, on a CPU with AVX2, with BAM written at level 1 on both sides. So are the bcftools rows,
+with VCF.gz and BCF written at level 5 on both sides; the `view` rows there are from 0.12.0. The larger
+files are from 0.12.0, also with BAM at level 1: Nanopore times are medians of 3 runs, and HiFi times
+are one run. Whole genomes of short and Nanopore reads were last timed with older releases; those rows
+are in the ntools README.
 
 samtools, bcftools and noodles are level or faster in a few cases. Those and more results are in the
 [ntools](ntools/README.md#performance), [vtools](vtools/README.md#performance) and
