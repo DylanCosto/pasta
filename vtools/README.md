@@ -12,7 +12,7 @@ for byte.
 
 ```sh
 # From crates.io
-cargo install --locked vtools --version 0.12.0
+cargo install --locked vtools --version 0.13.0
 
 # Or from the root of this repository
 cargo install --locked --path vtools
@@ -94,7 +94,8 @@ thread, which updates the header as HTSlib does. `merge`, `isec`, `concat -a`, a
 with a VCF go further: each worker opens the indexed inputs and does one part of the genome after
 another (not with targets, or regions other than whole sequences such as `-r chr20`; `merge` not
 with `-r` or `-g`). `view`, `query` and `filter` do so with any regions, and with targets, except
-regions or targets read from a tabix-indexed file. Each worker holds a decompressed part, so memory grows with the threads, and with the samples where records are dense:
+regions or targets read from a tabix-indexed file. Each worker holds a decompressed part, so memory
+grows with the threads, and with the samples where records are dense:
 `merge --threads 4` of two files with 3,202 samples in all takes 630 MB. A failed write (a full
 disk) stops the compression threads at once and is reported as bcftools reports it: with the command's error for
 a record it cannot write (`[main_vcfview] Error: cannot write to FILE`, exit status 255), also
