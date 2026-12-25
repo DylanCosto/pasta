@@ -117,8 +117,10 @@ from where the first reading left it, as bcftools does.
 decodes, filters and prints batches of records on worker threads for a single
 sequential input or for regions (`-r`, `-R`), with or without targets (`-t`,
 `-T`), and writes them in file order. Formats and `-i`/`-e` expressions with
-functions (such as `N_PASS`), and regions or targets read from a
-tabix-indexed file, use the general reader on one thread. The
+functions (such as `N_PASS`), expressions with values that are counted from the
+genotypes (such as `AC`, `MAF` and `N_MISSING` when no tag has the name) or with
+`[GT]` subscripts, and regions or targets read from a tabix-indexed file, use the
+general reader on one thread, also in `view` and `filter`. The
 worker setting applies separately to decompression and record processing.
 
 For very wide VCF inputs, a query that needs only fields through QUAL can

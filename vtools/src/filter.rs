@@ -41,12 +41,6 @@ pub trait RecordFilter {
         Unpack::ALL
     }
 
-    /// Whether the expression can be evaluated on each record independently, and without
-    /// printing anything.
-    fn is_record_local(&self) -> bool {
-        false
-    }
-
     /// The values of the expression for the last [`Self::pass`], one per sample for sample
     /// expressions (bcftools' `filter_get_doubles`), which `query -f '%MAX(FMT/DP)'` prints.
     fn doubles(&self) -> &[f64] {
@@ -151,8 +145,9 @@ pub enum ExtValue<'a> {
     Float(f32),
 }
 
-/// A compiled filter expression (bcftools' `filter_t`).
-#[derive(Debug)]
+/// A compiled filter expression (bcftools' `filter_t`). A clone does the same without reading
+/// the files of `@file` again.
+#[derive(Clone, Debug)]
 pub struct Filter {
     expr: String,
     tokens: Vec<token::Token>,
@@ -183,65 +178,66 @@ impl Filter {
     }
 
     /// Whether the expression can be evaluated on each record independently, and without
-    /// printing anything. Check the compiled tokens so sample files, external values,
-    /// functions, and allele counts, which can warn once per run, stay with the serial
-    /// evaluator.
+    /// printing anything, so that clones of it can share the records. Check the compiled
+    /// tokens so external values, functions, and allele counts, which can warn once per run,
+    /// stay with the serial evaluator.
     pub(crate) fn is_record_local(&self) -> bool {
         use token::{Comparator, Op, Setter};
 
-        !self.expr.contains('@')
-            && self.tokens.iter().all(|t| {
-                t.iext == 0
-                    && t.hash.is_none()
-                    && !matches!(t.comparator, Some(Comparator::StringHash))
-                    && match t.op {
-                        Op::Val => {
-                            t.is_constant
-                                || t.key.is_some()
-                                || matches!(
-                                    t.setter,
-                                    Some(
-                                        Setter::Qual
-                                            | Setter::Type
-                                            | Setter::Chrom
-                                            | Setter::Pos
-                                            | Setter::RefString
-                                            | Setter::AltString
-                                            | Setter::NAlt
-                                            | Setter::Ilen
-                                            | Setter::Info
-                                            | Setter::InfoInt
-                                            | Setter::InfoFloat
-                                            | Setter::InfoString
-                                            | Setter::InfoFlag
-                                            | Setter::FormatInt
-                                            | Setter::FormatFloat
-                                            | Setter::FormatString
-                                            | Setter::Genotype(_)
-                                            | Setter::GenotypeString
-                                    )
-                                ) && t.idx != -3
-                                || matches!(t.comparator, Some(Comparator::Filter | Comparator::Id))
-                        }
-                        Op::Le
-                        | Op::Lt
-                        | Op::Eq
-                        | Op::Bt
-                        | Op::Be
-                        | Op::Ne
-                        | Op::Like
-                        | Op::NLike
-                        | Op::Add
-                        | Op::Sub
-                        | Op::Mult
-                        | Op::Div
-                        | Op::And
-                        | Op::Or
-                        | Op::AndVec
-                        | Op::OrVec => true,
-                        _ => false,
+        self.tokens.iter().all(|t| {
+            t.iext == 0
+                && match t.op {
+                    Op::Val => {
+                        t.is_constant
+                            || t.key.is_some()
+                            || t.hash.is_some()
+                            || t.is_filter_ids()
+                            || matches!(
+                                t.setter,
+                                Some(
+                                    Setter::Qual
+                                        | Setter::Type
+                                        | Setter::Chrom
+                                        | Setter::Pos
+                                        | Setter::RefString
+                                        | Setter::AltString
+                                        | Setter::NAlt
+                                        | Setter::Ilen
+                                        | Setter::Info
+                                        | Setter::InfoInt
+                                        | Setter::InfoFloat
+                                        | Setter::InfoString
+                                        | Setter::InfoFlag
+                                        | Setter::FormatInt
+                                        | Setter::FormatFloat
+                                        | Setter::FormatString
+                                        | Setter::Genotype(_)
+                                        | Setter::GenotypeString
+                                )
+                            ) && t.idx != -3
+                            || matches!(t.comparator, Some(Comparator::Filter | Comparator::Id))
                     }
-            })
+                    Op::Le
+                    | Op::Lt
+                    | Op::Eq
+                    | Op::Bt
+                    | Op::Be
+                    | Op::Ne
+                    | Op::Like
+                    | Op::NLike
+                    | Op::In
+                    | Op::NotIn
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mult
+                    | Op::Div
+                    | Op::And
+                    | Op::Or
+                    | Op::AndVec
+                    | Op::OrVec => true,
+                    _ => false,
+                }
+        })
     }
 
     /// Compiles an expression, recording unknown tags and unparseable expressions in
@@ -347,10 +343,6 @@ impl RecordFilter for Filter {
 
     fn max_unpack(&self) -> Unpack {
         self.max_unpack
-    }
-
-    fn is_record_local(&self) -> bool {
-        self.is_record_local()
     }
 
     fn doubles(&self) -> &[f64] {

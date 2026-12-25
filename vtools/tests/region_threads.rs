@@ -309,3 +309,188 @@ fn messages_and_errors_outside_the_targets_stay() {
         }
     }
 }
+
+/// The calls with FILTER columns of no, one and several filters.
+fn filtered_calls(records: usize, pad: usize) -> String {
+    let mut out = String::new();
+    let mut rng = Random(0x0fed_cba9_8765_4321);
+    for line in calls(records, pad).lines() {
+        if line.starts_with("#CHROM") {
+            out.push_str("##FILTER=<ID=q10,Description=\"Below 10\">\n");
+        }
+        if line.starts_with('#') {
+            out.push_str(line);
+        } else {
+            let filter =
+                ["PASS", ".", "LowQual", "q10", "LowQual;q10", "q10;LowQual"][rng.next(6) as usize];
+            for (i, field) in line.split('\t').enumerate() {
+                if i > 0 {
+                    out.push('\t');
+                }
+                out.push_str(if i == 6 { filter } else { field });
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+const FILTER_EXPRESSIONS: [&str; 14] = [
+    "FILTER=\"PASS\"",
+    "FILTER!=\"PASS\"",
+    "\"PASS\"==FILTER",
+    "FILTER=\".\"",
+    "FILTER!=\".\"",
+    "FILTER~\".\"",
+    "FILTER!~\".\"",
+    "FILTER=\"LowQual;q10\"",
+    "FILTER!=\"q10;LowQual\"",
+    "FILTER~\"LowQual\"",
+    "FILTER~\"LowQual;q10\"",
+    "FILTER!~\"q10\"",
+    "GT=\"alt\" && FILTER=\"PASS\"",
+    "QUAL>40 || FILTER~\"q10\" && TYPE=\"snp\"",
+];
+
+#[test]
+fn threads_do_not_change_what_filter_expressions_select() {
+    let dir = TestDir::new("filter-column-threads");
+    let inputs = write_input(&dir, "a", &filtered_calls(3_000, 400));
+    let ids: String = (0..3_000).step_by(7).map(|i| format!("r{i}\n")).collect();
+    fs::write(dir.0.join("ids.txt"), ids).expect("write the list");
+    let restrictions = [
+        &[][..],
+        &["-r", "chr2:100000-1500000"],
+        &["-t", "chr1:5-900000,chr3"],
+        &["-r", "chr1,chr2:7-1200000", "-t", "^chr1:40000-300000"],
+    ];
+    let commands = [
+        &["query", "-f", "%CHROM %POS %ID %FILTER\n"][..],
+        &["query", "-f", "%POS[ %GT]\n"],
+        &["view", "-H"],
+        &["view", "-a", "-Ob"],
+        &["view", "-f", "PASS,q10"],
+        &["filter"],
+        &["filter", "-s", "New", "-m", "+x"],
+    ];
+    let mut rng = Random(0x0246_8ace_1357_9bdf);
+    let mut pick = |n: usize| rng.next(n as u64) as usize;
+    for expr in FILTER_EXPRESSIONS
+        .iter()
+        .chain(&["ID=@ids.txt", "ID!=@ids.txt"])
+    {
+        let mut written = 0;
+        for command in commands {
+            let restrict = restrictions[pick(4)];
+            // Only a file with an index has regions.
+            let first = usize::from(restrict.contains(&"-r"));
+            let input = &inputs[first + pick(4 - first)];
+            let options = [command, &[["-i", "-e"][pick(2)], expr], restrict].concat();
+            let out = compare(&dir.0, input, &options);
+            assert!(out.status.success(), "{options:?}: {out:?}");
+            written += out.stdout.len();
+        }
+        assert!(
+            written > 50_000,
+            "{expr}: only {written} bytes were written"
+        );
+    }
+}
+
+#[test]
+fn threads_do_not_change_the_choice_of_filter_names() {
+    let dir = TestDir::new("apply-filters-threads");
+    let inputs = write_input(&dir, "a", &filtered_calls(2_000, 400));
+    let restrictions = [
+        &[][..],
+        &["-r", "chr2:100000-1500000"],
+        &["-t", "chr1:5-900000,chr3"],
+    ];
+    for names in ["PASS", ".", "PASS,.", "q10,LowQual", "None", "PASS,None"] {
+        for (i, restrict) in restrictions.iter().enumerate() {
+            for input in &inputs[usize::from(i == 1)..] {
+                let options = [&["view", "-f", names][..], restrict].concat();
+                let out = compare(&dir.0, input, &options);
+                assert!(out.status.success(), "{options:?}: {out:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn filters_the_header_lacks_are_reported_as_without_threads() {
+    let dir = TestDir::new("filter-undeclared");
+    let text = filtered_calls(2_000, 400);
+    // The first undeclared FILTER changes the header in the middle of the records.
+    let half = text.len() / 2;
+    let text = format!(
+        "{}{}",
+        &text[..half],
+        text[half..].replace("\tq10\t", "\tnew\t")
+    );
+    fs::write(dir.0.join("new.vcf"), text).expect("write the input");
+    for expr in FILTER_EXPRESSIONS {
+        for command in [
+            &["query", "-f", "%CHROM %POS %FILTER\n"][..],
+            &["view"],
+            &["view", "-t", "chr2,chr3:1-900000"],
+            &["filter", "-s", "New"],
+        ] {
+            let options = [command, &["-i", expr]].concat();
+            let out = compare(&dir.0, "new.vcf", &options);
+            assert!(out.status.success(), "{options:?}: {out:?}");
+            assert!(!out.stderr.is_empty(), "the undeclared filter is reported");
+        }
+    }
+    for expr in [
+        "FILTER=\"new\"",
+        "FILTER~\"PASS;.\"",
+        "FILTER>\"PASS\"",
+        "ID=@missing.txt",
+    ] {
+        for command in [&["query", "-f", "%POS\n"][..], &["view"], &["filter"]] {
+            let options = [command, &["-i", expr]].concat();
+            let out = compare(&dir.0, "new.vcf", &options);
+            assert!(!out.status.success(), "{options:?}");
+        }
+    }
+}
+
+/// The list of `@file` can come from a pipe, which only one reader gets the lines of.
+#[cfg(unix)]
+#[test]
+fn a_list_of_an_expression_is_read_once() {
+    let dir = TestDir::new("filter-piped-list");
+    let inputs = write_input(&dir, "a", &filtered_calls(2_000, 400));
+    let ids: String = (0..2_000).step_by(5).map(|i| format!("r{i}\n")).collect();
+    fs::write(dir.0.join("ids.txt"), ids).expect("write the list");
+    for command in ["query -f '%CHROM %ID\\n'", "view -H", "filter"] {
+        for restrict in ["", "-r chr2:100000-1500000"] {
+            let run = |list: &str, threads: &str| {
+                let vtools = env!("CARGO_BIN_EXE_vtools");
+                let version = if command.starts_with("query") {
+                    ""
+                } else {
+                    "--no-version"
+                };
+                let input = &inputs[1];
+                let script = format!(
+                    "cat ids.txt | {vtools} {command} {version} {restrict} -i 'ID=@{list}' {threads} {input}"
+                );
+                let out = Command::new("sh")
+                    .args(["-c", &script])
+                    .current_dir(&dir.0)
+                    .output()
+                    .expect("run the shell");
+                assert!(out.status.success(), "{script}: {out:?}");
+                out.stdout
+            };
+            let want = run("ids.txt", "");
+            assert!(want.len() > 1_000, "{command} {restrict}");
+            assert!(
+                run("/dev/stdin", "--threads 4") == want,
+                "{command} {restrict}"
+            );
+        }
+    }
+}

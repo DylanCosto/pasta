@@ -15,7 +15,6 @@ use pasta::variant::{
     GetError, Header, HeaderRecordType, Record, VariantType,
     encoding::{INT32_MISSING, INT32_VECTOR_END},
     io::{WriteError, Writer},
-    log,
     readlist::{self, ListSource},
     synced::{Overlap, Regions, SyncedError, SyncedOptions, SyncedReader},
 };
@@ -856,16 +855,9 @@ fn filter_stream(
     if has_gaps || settings.mask.is_some() || settings.set_gts.is_some() {
         return Ok(Streamed::Rest);
     }
-    let mut filter = match opts.filter_expr {
-        Some((expr, logic)) => {
-            // The expression compiled for the serial loop, so this reports nothing new.
-            let (filter, _) = log::capture(|| SiteFilter::init(reader.header(), expr));
-            let filter = filter?;
-            if !filter.is_record_local() {
-                return Ok(Streamed::Rest);
-            }
-            Some((filter, logic))
-        }
+    let mut filter = match &settings.filter {
+        Some((filter, _)) if !filter.is_record_local() => return Ok(Streamed::Rest),
+        Some((filter, logic)) => Some((SiteFilter::new(filter.clone()), *logic)),
         None => None,
     };
     pipeline::stream(
@@ -876,7 +868,6 @@ fn filter_stream(
             path: fname.to_owned(),
             apply_filters: None,
         },
-        opts.filter_expr,
         pipeline::Change::Filter(settings.set_filter),
         &mut filter,
     )

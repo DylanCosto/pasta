@@ -3,7 +3,10 @@
 
 use std::{
     collections::HashSet,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::bail;
@@ -276,7 +279,7 @@ impl Builder<'_> {
                 }
                 hash.insert(item);
             }
-            tok.hash = Some(hash);
+            tok.hash = Some(Arc::new(hash));
             return Ok(tok);
         }
 

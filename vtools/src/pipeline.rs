@@ -399,7 +399,7 @@ fn read_parts(
     writer: &mut Output<'_>,
     threads: usize,
     reopen: &Reopen,
-    expression: Option<(&str, FilterLogic)>,
+    filter: Option<&(SiteFilter, FilterLogic)>,
     change: &Change,
 ) -> Result<Streamed, ViewError> {
     let Some(targets) = reader.targets_filter() else {
@@ -411,8 +411,8 @@ fn read_parts(
     let mut kits = Vec::new();
     for _ in 0..parts.workers() {
         let (kit, _) = log::capture(|| {
-            new_selection(targets.clone(), expression, change, reader.header())
-                .and_then(|selection| Ok((writer.encoding(reader.header())?, selection)))
+            let selection = new_selection(targets.clone(), filter, change);
+            Ok::<_, anyhow::Error>((writer.encoding(reader.header())?, selection))
         });
         let Ok(kit) = kit else {
             return Ok(Streamed::Rest);
@@ -454,21 +454,16 @@ fn read_parts(
 /// Sets up what a worker does with the records.
 fn new_selection(
     stream: StreamFilter,
-    expression: Option<(&str, FilterLogic)>,
+    filter: Option<&(SiteFilter, FilterLogic)>,
     change: &Change,
-    header: &Header,
-) -> anyhow::Result<Selection> {
-    // The caller admits only expressions that depend on the record alone. Each worker owns
-    // its token buffers, and the header IDs stay fixed.
-    let test = match expression {
-        Some((expr, logic)) => Some((SiteFilter::init(header, expr)?, logic)),
-        None => None,
-    };
-    Ok(Selection {
+) -> Selection {
+    Selection {
         stream,
-        test,
+        // The caller admits only expressions that depend on the record alone. Each worker owns
+        // its token buffers, and the header IDs stay fixed.
+        test: filter.cloned(),
         change: change.clone(),
-    })
+    }
 }
 
 /// FILTER labels are tested before synced-reader lookahead. Expressions are
@@ -612,7 +607,6 @@ pub(crate) fn stream(
     writer: &mut Writer,
     threads: usize,
     reopen: &Reopen,
-    expression: Option<(&str, FilterLogic)>,
     change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
@@ -623,15 +617,7 @@ pub(crate) fn stream(
     if threads == 0 {
         return stream_here(reader, &mut output, change, filter);
     }
-    stream_to(
-        reader,
-        &mut output,
-        threads,
-        reopen,
-        expression,
-        change,
-        filter,
-    )
+    stream_to(reader, &mut output, threads, reopen, change, filter)
 }
 
 /// Prints records with the same ordered lookahead and serial fallback on undefined contigs
@@ -655,7 +641,6 @@ pub(crate) fn stream_query(
         &mut output,
         threads,
         reopen,
-        None,
         Change::None,
         &mut None,
     );
@@ -671,12 +656,11 @@ fn stream_to(
     writer: &mut Output<'_>,
     threads: usize,
     reopen: &Reopen,
-    expression: Option<(&str, FilterLogic)>,
     change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
     let Some(stream_filter) = reader.stream_filter() else {
-        return read_parts(reader, writer, threads, reopen, expression, &change);
+        return read_parts(reader, writer, threads, reopen, filter.as_ref(), &change);
     };
     let source = Source::of(reader);
     // Fewer workers when the system cannot start `threads`.
@@ -690,9 +674,8 @@ fn stream_to(
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
             let (kit, _) = log::capture(|| {
-                let header = reader.header();
-                let selection = new_selection(stream_filter.clone(), expression, &change, header)?;
-                Ok::<_, anyhow::Error>((writer.encoding(header)?, selection))
+                let selection = new_selection(stream_filter.clone(), filter.as_ref(), &change);
+                Ok::<_, anyhow::Error>((writer.encoding(reader.header())?, selection))
             });
             let kit = kit.ok();
             failed |= kit.is_none();
