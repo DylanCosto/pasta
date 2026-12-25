@@ -209,6 +209,27 @@ pub struct Regions {
     pub overlap: Overlap,
 }
 
+/// The regions of each sequence, in order and apart.
+#[derive(Debug)]
+pub(super) struct TargetSpans {
+    seqs: FxHashMap<Vec<u8>, Vec<(i64, i64)>>,
+}
+
+impl TargetSpans {
+    /// [`Regions::overlaps`] for a record in any place.
+    pub(super) fn overlap(&self, seq: &[u8], start: i64, end: i64) -> bool {
+        let Some(spans) = self.seqs.get(seq) else {
+            return false;
+        };
+        // `Regions` starts a sequence at -1, which a record at POS 0 then overlaps.
+        if start <= -1 {
+            return end >= -1;
+        }
+        let next = spans.partition_point(|&(_, span_end)| span_end < start);
+        spans.get(next).is_some_and(|&(first, _)| first <= end)
+    }
+}
+
 /// An error reading a region list.
 #[derive(Debug)]
 pub struct RegionsError {
@@ -289,6 +310,46 @@ impl Regions {
                 .seqs
                 .iter()
                 .all(|s| s.regs.first() == Some(&(0, MAX_CSI_COOR - 1)))
+    }
+
+    /// Lists a sequence without a region.
+    pub(super) fn name_sequence(&mut self, chr: &[u8]) {
+        self.seq_index_or_add(chr);
+    }
+
+    /// Makes a region the current one, whether it is listed or not.
+    pub(super) fn set_current(&mut self, seq: &[u8], region: (i64, i64), prev_end: i64) {
+        self.iseq = self.seq_index_or_add(seq) as isize;
+        (self.start, self.end) = region;
+        self.prev_end = prev_end;
+    }
+
+    /// Returns the regions of each sequence, as they are visited; `None` for those read from a
+    /// tabix-indexed file.
+    pub(super) fn by_sequence(
+        &self,
+    ) -> Option<impl Iterator<Item = (&[u8], impl Iterator<Item = (i64, i64)> + '_)>> {
+        self.file.is_none().then(|| {
+            self.seq_names.iter().zip(&self.seqs).map(|(name, s)| {
+                let regions = s.regs.iter().copied().filter(|&(start, end)| start <= end);
+                (name.as_slice(), regions)
+            })
+        })
+    }
+
+    /// Returns the regions to test records against in any order; `None` when they are read from
+    /// a tabix-indexed file, or those without a record are asked for.
+    pub(super) fn spans(&self) -> Option<TargetSpans> {
+        if self.missed.is_some() {
+            return None;
+        }
+        let seqs = self
+            .by_sequence()?
+            .map(|(name, regions)| (name.to_vec(), regions.collect::<Vec<_>>()))
+            .collect::<FxHashMap<_, _>>();
+        // As merged regions are.
+        let in_order = |spans: &Vec<(i64, i64)>| spans.is_sorted_by(|a, b| a.1 < b.0);
+        seqs.values().all(in_order).then_some(TargetSpans { seqs })
     }
 
     fn seq_index_or_add(&mut self, chr: &[u8]) -> usize {

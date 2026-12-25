@@ -469,8 +469,8 @@ impl Index {
         self.bidx.get(tid)?.as_ref()
     }
 
-    /// Returns roughly how a target's records are spread over the file: the start of each bin
-    /// with records, in order, and the offset of the BGZF block with its first record. The
+    /// Returns roughly how a target's records are spread over the file: positions, and the
+    /// offsets of the BGZF blocks with the first records from about there on, both in order. The
     /// last offset is that of the target's last block.
     #[must_use]
     pub fn bin_offsets(&self, tid: usize) -> Vec<(i64, u64)> {
@@ -478,7 +478,7 @@ impl Index {
             return Vec::new();
         };
         let mut offsets = Vec::with_capacity(bins.len() + 1);
-        let mut last = (0, 0);
+        let mut last = 0;
         for (&bin, b) in bins {
             if bin == self.meta_bin() {
                 continue;
@@ -486,13 +486,20 @@ impl Index {
             let start = (bin_bot(bin, self.n_lvls) as i64) << self.min_shift;
             for &(beg, end) in &b.chunks {
                 offsets.push((start, beg >> 16));
-                last = last.max((start, end >> 16));
+                last = last.max(end >> 16);
             }
         }
-        if !offsets.is_empty() {
-            offsets.push(last);
+        offsets.sort_unstable_by_key(|&(start, offset)| (offset, start));
+        // A record over the edge of a small bin is in one that starts far before it, but the
+        // records are in order: it comes after all those that are before it in the file.
+        let mut reached = 0;
+        for (start, _) in &mut offsets {
+            reached = reached.max(*start);
+            *start = reached;
         }
-        offsets.sort_unstable();
+        if !offsets.is_empty() {
+            offsets.push((reached, last));
+        }
         offsets
     }
 
@@ -1461,6 +1468,28 @@ mod tests {
                 .iter()
                 .try_for_each(|&(tid, beg, end)| check.check(&index, tid, beg, end));
             assert_eq!(result.err(), *want, "{records:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_over_the_edge_of_a_bin_does_not_hide_the_spread_of_the_others() {
+        // One block per record of 100 kb, and at each multiple of 8 Mb one over the edge.
+        const EDGE: i64 = 8 << 20;
+        let mut idx = Index::new(1, IndexFormat::Csi, 0, 14, 5);
+        let starts: Vec<i64> = (0..2_000).map(|i| i * 100_000 + 7).collect();
+        for (i, &start) in starts.iter().enumerate() {
+            let over = start % EDGE > EDGE - 100_000;
+            let end = if over { start + 100_000 } else { start + 10 };
+            idx.push(0, start, end, (i as u64 + 1) << 16).unwrap();
+        }
+        idx.finish(2_000 << 16);
+        let offsets = idx.bin_offsets(0);
+        assert!(offsets.is_sorted_by_key(|o| o.0) && offsets.is_sorted_by_key(|o| o.1));
+        assert_eq!(offsets.last().map(|o| o.1), Some(2_000));
+        for (pos, offset) in &offsets[..offsets.len() - 1] {
+            // Off by the span of one of the smaller bins at most.
+            let first = starts[*offset as usize];
+            assert!((first - (8 << 20)..=first).contains(pos), "{pos} {first}");
         }
     }
 

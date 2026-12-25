@@ -393,7 +393,7 @@ impl parts::Work for PartWorker {
     }
 }
 
-/// Reads whole sequences of an indexed input in parts, each on a worker.
+/// Reads the regions of an indexed input in parts, each on a worker.
 fn read_parts(
     reader: &mut SyncedReader,
     writer: &mut Output<'_>,
@@ -402,13 +402,16 @@ fn read_parts(
     expression: Option<(&str, FilterLogic)>,
     change: &Change,
 ) -> Result<Streamed, ViewError> {
-    let Some(parts) = parts::plan(reader.readers(), threads) else {
+    let Some(targets) = reader.targets_filter() else {
+        return Ok(Streamed::Rest);
+    };
+    let Some(parts) = parts::plan_regions(reader.readers(), threads) else {
         return Ok(Streamed::Rest);
     };
     let mut kits = Vec::new();
     for _ in 0..parts.workers() {
         let (kit, _) = log::capture(|| {
-            new_selection(StreamFilter::default(), expression, change, reader.header())
+            new_selection(targets.clone(), expression, change, reader.header())
                 .and_then(|selection| Ok((writer.encoding(reader.header())?, selection)))
         });
         let Ok(kit) = kit else {
@@ -1155,6 +1158,16 @@ impl Processor {
             pos: site.pos,
             rlen: 0,
         };
+        // The FILTER test comes first, as it leaves no span.
+        let inside = self
+            .selection
+            .stream
+            .position_in_targets(header, site.rid, site.pos)
+            .ok_or(NotCopied)?;
+        if !inside && !self.selection.stream.is_active() {
+            span.len = 0;
+            return Ok(Some(span));
+        }
         let known = if *indexed {
             None
         } else {
@@ -1176,6 +1189,10 @@ impl Processor {
             vcf::parse_shared(header, &mut self.line, rec).map_err(|_| NotCopied)?;
             if !self.selection.stream.matches(rec) {
                 return Ok(None);
+            }
+            if !inside {
+                span.len = 0;
+                return Ok(Some(span));
             }
             span.rlen = rec.rlen();
             match &mut self.selection.test {
@@ -1267,7 +1284,9 @@ fn emit(
     if !selection.stream.matches(rec) {
         return Ok(None);
     }
-    if !selection.passes(header, rec).map_err(|_| StopKind::Retry)? {
+    if !selection.stream.in_targets(header, rec)
+        || !selection.passes(header, rec).map_err(|_| StopKind::Retry)?
+    {
         // A position marker for lookahead only. Never send it to the index.
         return Ok(Some(RecordSpan {
             len: 0,
@@ -1514,7 +1533,9 @@ fn serial_tail(
                 }
             }
             Entry::Parsed(mut rec) => {
-                if selection.passes(reader.header(), &mut rec)? {
+                if selection.stream.in_targets(reader.header(), &mut rec)
+                    && selection.passes(reader.header(), &mut rec)?
+                {
                     let header = selection.output_header(reader.header());
                     writer.write_record(header, &mut rec, &mut scratch)?;
                 }
