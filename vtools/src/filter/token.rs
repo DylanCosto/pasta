@@ -1,6 +1,6 @@
 //! Filter tokens (bcftools' `token_t`) and the double sentinels for missing values.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use pasta::variant::ValueType;
 
@@ -219,7 +219,7 @@ pub(super) enum LineKind {
 
 /// One token of a compiled expression (bcftools' `token_t`): the fields fixed at parse time,
 /// then the values of the last evaluation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Token {
     pub(super) op: Op,
     pub(super) nargs: usize,
@@ -245,7 +245,7 @@ pub(super) struct Token {
     pub(super) setter: Option<Setter>,
     pub(super) func: Option<Func>,
     pub(super) comparator: Option<Comparator>,
-    pub(super) hash: Option<HashSet<Vec<u8>>>,
+    pub(super) hash: Option<Arc<HashSet<Vec<u8>>>>,
     pub(super) regex: Option<Bre>,
     /// 1-based index of an external value (`{}`), 0 for none.
     pub(super) iext: usize,
@@ -303,6 +303,16 @@ impl Token {
             is_constant: true,
             ..Self::new(Op::Val)
         }
+    }
+
+    /// Whether this is what FILTER is compared with, resolved to header IDs in `values`.
+    pub(super) fn is_filter_ids(&self) -> bool {
+        self.op == Op::Val
+            && self.tag.is_some()
+            && self.key.is_none()
+            && self.setter.is_none()
+            && self.comparator.is_none()
+            && self.hash.is_none()
     }
 
     /// Value `k`, or missing past the end.

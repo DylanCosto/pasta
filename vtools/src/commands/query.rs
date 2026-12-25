@@ -23,7 +23,7 @@ use crate::options::{last_index, later};
 use crate::{
     commands::head::apply_verbosity,
     convert::{Convert, SiteFormat},
-    filter::{self, FilterLogic, RecordFilter},
+    filter::{Filter, FilterLogic, RecordFilter},
     pipeline::Print,
     raw_input::strerror,
 };
@@ -550,7 +550,7 @@ struct Prepared {
     conv: Convert,
     /// The format when it has only fixed columns, which needs none of `conv`.
     site_format: Option<SiteFormat>,
-    filter: Option<(Box<dyn RecordFilter + Send>, FilterLogic)>,
+    filter: Option<(Filter, FilterLogic)>,
     /// How much of each record the format and the filter read.
     max_unpack: Unpack,
     scope: Scope,
@@ -623,13 +623,19 @@ impl Query<'_> {
             }
             order = Some(sample_order(reader.header(), list, source)?);
         }
-        let prepared = self.prepare(reader.header(), order)?;
+        let prepared = self.prepare(reader.header(), order, None)?;
         reader.set_max_unpack(prepared.max_unpack);
         Ok(prepared)
     }
 
-    /// Sets up the format and the filter for a header.
-    fn prepare(&self, header: &Header, order: Option<Vec<usize>>) -> anyhow::Result<Prepared> {
+    /// Sets up the format and the filter for a header. Another copy takes the `compiled` filter
+    /// of the first, whose `@file` may not be readable twice.
+    fn prepare(
+        &self,
+        header: &Header,
+        order: Option<Vec<usize>>,
+        compiled: Option<&Filter>,
+    ) -> anyhow::Result<Prepared> {
         let mut conv = Convert::new(header, order.as_deref(), self.format_str)?;
         if self.force_newline {
             conv.force_newline(header)?;
@@ -637,9 +643,10 @@ impl Query<'_> {
         if self.allow_undef_tags {
             conv.set_allow_undef_tags();
         }
-        let filter = match self.filter_expr {
-            Some((expr, logic)) => Some((filter::init(header, expr)?, logic)),
-            None => None,
+        let filter = match (self.filter_expr, compiled) {
+            (Some((_, logic)), Some(filter)) => Some((filter.clone(), logic)),
+            (Some((expr, logic)), None) => Some((Filter::init(header, expr)?, logic)),
+            (None, _) => None,
         };
         let filter_unpack = filter
             .as_ref()
@@ -720,14 +727,20 @@ impl Query<'_> {
         // its index, are parsed and printed on the workers.
         if self.threads > 0
             && prepared.is_record_local()
-            && let order = prepared.order.clone()
+            && let (order, filter) = (
+                prepared.order.clone(),
+                prepared.filter.as_ref().map(|(f, _)| f.clone()),
+            )
             && let Some((input, reopen)) = reader.batch_input()
             && crate::pipeline::stream_query(
                 input,
                 self.threads,
                 &reopen,
                 prepared,
-                &|header| Ok(Box::new(self.prepare(header, order.clone())?)),
+                &|header| {
+                    let prepared = self.prepare(header, order.clone(), filter.as_ref())?;
+                    Ok(Box::new(prepared))
+                },
                 |data| self.write(out, data),
             )? == crate::pipeline::Streamed::Done
         {

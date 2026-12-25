@@ -13,6 +13,7 @@ use super::{
     token::{self, Op, Setter, Token},
 };
 
+#[derive(Clone)]
 pub(crate) struct SiteFilter {
     filter: Filter,
     scalar: Option<ScalarFormat>,
@@ -21,14 +22,15 @@ pub(crate) struct SiteFilter {
 
 impl SiteFilter {
     pub(crate) fn init(header: &Header, expr: &str) -> anyhow::Result<Self> {
-        let filter = Filter::init(header, expr)?;
-        let scalar = ScalarFormat::bind(&filter);
-        let qual = ScalarQual::bind(&filter);
-        Ok(Self {
+        Ok(Self::new(Filter::init(header, expr)?))
+    }
+
+    pub(crate) fn new(filter: Filter) -> Self {
+        Self {
+            scalar: ScalarFormat::bind(&filter),
+            qual: ScalarQual::bind(&filter),
             filter,
-            scalar,
-            qual,
-        })
+        }
     }
 
     pub(crate) fn is_record_local(&self) -> bool {

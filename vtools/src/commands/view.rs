@@ -996,7 +996,6 @@ fn write_records(
                 path: input_name(args).to_owned(),
                 apply_filters: args.apply_filters.as_ref().map(|f| f.clone().into_bytes()),
             },
-            filter_expr,
             if subset.sub.is_active() {
                 pipeline::Change::Subset(subset.clone())
             } else {

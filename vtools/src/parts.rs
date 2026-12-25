@@ -50,12 +50,25 @@ impl Parts {
 /// Splits the inputs into parts; `None` when there is nothing to gain, or the inputs are read
 /// without an index, with targets, or with regions other than whole sequences.
 pub(crate) fn plan(sr: &SyncedReaders, threads: usize) -> Option<Parts> {
+    plan_with(sr, threads, SyncedReaders::windows)
+}
+
+/// [`plan`] with any regions held in memory. The workers apply the targets.
+pub(crate) fn plan_regions(sr: &SyncedReaders, threads: usize) -> Option<Parts> {
+    plan_with(sr, threads, SyncedReaders::region_windows)
+}
+
+fn plan_with(
+    sr: &SyncedReaders,
+    threads: usize,
+    split: impl Fn(&SyncedReaders, u64) -> Option<Vec<Vec<Window>>>,
+) -> Option<Parts> {
     // One worker would only do what the main thread can.
     let workers = threads.min(MAX_OPEN_FILES / sr.reader_count().max(1));
     if workers < 2 {
         return None;
     }
-    let windows = sr.windows(PART_BYTES)?;
+    let windows = split(sr, PART_BYTES)?;
     if windows.len() < 3 {
         return None;
     }

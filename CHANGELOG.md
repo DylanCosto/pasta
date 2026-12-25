@@ -5,6 +5,19 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- `vtools view`, `query` and `filter` with `--threads` share out the records of regions that are
+  parts of sequences (`-r chr7:20000000-140000000`, or many lines of `-R`), and of targets (`-t`,
+  `-T`), as they did those of whole sequences. The output is the same.
+- They also do so for expressions on `FILTER` (`-i 'FILTER="PASS"'`) and with a list from a file
+  (`-i 'ID=@ids.txt'`), which kept them on one thread.
+- pasta: `Index::bin_offsets` no longer takes the offset of a record over the edge of a bin for that
+  of the bin, which kept a long sequence with such records, as gVCF blocks are, in one part.
+- pasta: the fields of `synced::Window` are private. `SyncedReaders::region_windows` splits any
+  regions held in memory, and `SyncedReader::targets_filter` gives the targets to test records
+  against apart from the reader.
+
 ## [0.12.0] - 2026-12-23
 
 ### Added

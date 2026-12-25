@@ -22,7 +22,7 @@ pub(super) enum Cache {
 }
 
 /// Each sample's GT alleles as a bit mask (bcftools' `cached_GT`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct GtCache {
     pub(super) state: Cache,
     pub(super) buf: Vec<i32>,
@@ -30,7 +30,7 @@ pub(super) struct GtCache {
 }
 
 /// Allele counts and frequencies of a site (bcftools' `cached_site`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct SiteCache {
     pub(super) state: Cache,
     pub(super) n_missing: i64,
@@ -42,7 +42,7 @@ pub(super) struct SiteCache {
 }
 
 /// Scratch buffers and caches reused across records.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Context {
     pub(super) tmpi: Vec<i32>,
     pub(super) tmpf: Vec<f32>,

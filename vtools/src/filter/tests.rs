@@ -227,3 +227,43 @@ fn errors() {
         "The type \"foo\" not recognised: TYPE=\"foo\""
     );
 }
+
+#[test]
+fn which_expressions_threads_share() {
+    let header = Header::parse(HEADER.as_bytes()).expect("the header parses");
+    let local = |expr: &str| {
+        Filter::init(&header, expr)
+            .expect("the expression compiles")
+            .is_record_local()
+    };
+    for expr in [
+        "FILTER=\"PASS\"",
+        "\"PASS\"!=FILTER",
+        "FILTER=\".\"",
+        "FILTER!=\".\"",
+        "FILTER=\"PASS;q10\"",
+        "FILTER~\"q10\"",
+        "FILTER!~\"PASS;q10\"",
+        "GT=\"alt\" && FILTER=\"PASS\"",
+        "GT=\"het\" && TYPE=\"snp\" && FILTER=\"PASS\"",
+        "TYPE=\"snp\" && N_ALT=1 && INFO/AF>0 && INFO/AF<1",
+        "GT=\"RR\" || GT=\"mis\"",
+        "GT=\"alt\" && FMT/XD>=10",
+        "ID=@/dev/null",
+        "STR!=@/dev/null",
+        "QUAL>20",
+        "STR=\"a@b\"",
+    ] {
+        assert!(local(expr), "{expr}");
+    }
+    // These can print a warning once per run, or are not looked into.
+    for expr in [
+        "AC>1",
+        "MAF<0.1",
+        "F_MISSING<0.1",
+        "AD[*:GT]>3",
+        "MAX(XD)>4",
+    ] {
+        assert!(!local(expr), "{expr}");
+    }
+}

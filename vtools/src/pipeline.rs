@@ -393,23 +393,26 @@ impl parts::Work for PartWorker {
     }
 }
 
-/// Reads whole sequences of an indexed input in parts, each on a worker.
+/// Reads the regions of an indexed input in parts, each on a worker.
 fn read_parts(
     reader: &mut SyncedReader,
     writer: &mut Output<'_>,
     threads: usize,
     reopen: &Reopen,
-    expression: Option<(&str, FilterLogic)>,
+    filter: Option<&(SiteFilter, FilterLogic)>,
     change: &Change,
 ) -> Result<Streamed, ViewError> {
-    let Some(parts) = parts::plan(reader.readers(), threads) else {
+    let Some(targets) = reader.targets_filter() else {
+        return Ok(Streamed::Rest);
+    };
+    let Some(parts) = parts::plan_regions(reader.readers(), threads) else {
         return Ok(Streamed::Rest);
     };
     let mut kits = Vec::new();
     for _ in 0..parts.workers() {
         let (kit, _) = log::capture(|| {
-            new_selection(StreamFilter::default(), expression, change, reader.header())
-                .and_then(|selection| Ok((writer.encoding(reader.header())?, selection)))
+            let selection = new_selection(targets.clone(), filter, change);
+            Ok::<_, anyhow::Error>((writer.encoding(reader.header())?, selection))
         });
         let Ok(kit) = kit else {
             return Ok(Streamed::Rest);
@@ -451,21 +454,16 @@ fn read_parts(
 /// Sets up what a worker does with the records.
 fn new_selection(
     stream: StreamFilter,
-    expression: Option<(&str, FilterLogic)>,
+    filter: Option<&(SiteFilter, FilterLogic)>,
     change: &Change,
-    header: &Header,
-) -> anyhow::Result<Selection> {
-    // The caller admits only expressions that depend on the record alone. Each worker owns
-    // its token buffers, and the header IDs stay fixed.
-    let test = match expression {
-        Some((expr, logic)) => Some((SiteFilter::init(header, expr)?, logic)),
-        None => None,
-    };
-    Ok(Selection {
+) -> Selection {
+    Selection {
         stream,
-        test,
+        // The caller admits only expressions that depend on the record alone. Each worker owns
+        // its token buffers, and the header IDs stay fixed.
+        test: filter.cloned(),
         change: change.clone(),
-    })
+    }
 }
 
 /// FILTER labels are tested before synced-reader lookahead. Expressions are
@@ -609,7 +607,6 @@ pub(crate) fn stream(
     writer: &mut Writer,
     threads: usize,
     reopen: &Reopen,
-    expression: Option<(&str, FilterLogic)>,
     change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
@@ -620,15 +617,7 @@ pub(crate) fn stream(
     if threads == 0 {
         return stream_here(reader, &mut output, change, filter);
     }
-    stream_to(
-        reader,
-        &mut output,
-        threads,
-        reopen,
-        expression,
-        change,
-        filter,
-    )
+    stream_to(reader, &mut output, threads, reopen, change, filter)
 }
 
 /// Prints records with the same ordered lookahead and serial fallback on undefined contigs
@@ -652,7 +641,6 @@ pub(crate) fn stream_query(
         &mut output,
         threads,
         reopen,
-        None,
         Change::None,
         &mut None,
     );
@@ -668,12 +656,11 @@ fn stream_to(
     writer: &mut Output<'_>,
     threads: usize,
     reopen: &Reopen,
-    expression: Option<(&str, FilterLogic)>,
     change: Change,
     filter: &mut Option<(SiteFilter, FilterLogic)>,
 ) -> Result<Streamed, ViewError> {
     let Some(stream_filter) = reader.stream_filter() else {
-        return read_parts(reader, writer, threads, reopen, expression, &change);
+        return read_parts(reader, writer, threads, reopen, filter.as_ref(), &change);
     };
     let source = Source::of(reader);
     // Fewer workers when the system cannot start `threads`.
@@ -687,9 +674,8 @@ fn stream_to(
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
             let (kit, _) = log::capture(|| {
-                let header = reader.header();
-                let selection = new_selection(stream_filter.clone(), expression, &change, header)?;
-                Ok::<_, anyhow::Error>((writer.encoding(header)?, selection))
+                let selection = new_selection(stream_filter.clone(), filter.as_ref(), &change);
+                Ok::<_, anyhow::Error>((writer.encoding(reader.header())?, selection))
             });
             let kit = kit.ok();
             failed |= kit.is_none();
@@ -1155,6 +1141,16 @@ impl Processor {
             pos: site.pos,
             rlen: 0,
         };
+        // The FILTER test comes first, as it leaves no span.
+        let inside = self
+            .selection
+            .stream
+            .position_in_targets(header, site.rid, site.pos)
+            .ok_or(NotCopied)?;
+        if !inside && !self.selection.stream.is_active() {
+            span.len = 0;
+            return Ok(Some(span));
+        }
         let known = if *indexed {
             None
         } else {
@@ -1176,6 +1172,10 @@ impl Processor {
             vcf::parse_shared(header, &mut self.line, rec).map_err(|_| NotCopied)?;
             if !self.selection.stream.matches(rec) {
                 return Ok(None);
+            }
+            if !inside {
+                span.len = 0;
+                return Ok(Some(span));
             }
             span.rlen = rec.rlen();
             match &mut self.selection.test {
@@ -1267,7 +1267,9 @@ fn emit(
     if !selection.stream.matches(rec) {
         return Ok(None);
     }
-    if !selection.passes(header, rec).map_err(|_| StopKind::Retry)? {
+    if !selection.stream.in_targets(header, rec)
+        || !selection.passes(header, rec).map_err(|_| StopKind::Retry)?
+    {
         // A position marker for lookahead only. Never send it to the index.
         return Ok(Some(RecordSpan {
             len: 0,
@@ -1514,7 +1516,9 @@ fn serial_tail(
                 }
             }
             Entry::Parsed(mut rec) => {
-                if selection.passes(reader.header(), &mut rec)? {
+                if selection.stream.in_targets(reader.header(), &mut rec)
+                    && selection.passes(reader.header(), &mut rec)?
+                {
                     let header = selection.output_header(reader.header());
                     writer.write_record(header, &mut rec, &mut scratch)?;
                 }
