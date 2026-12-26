@@ -5,6 +5,8 @@ Notable changes to pasta, ntools, and vtools. The format is based on
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
 ### Changed
 
 - `vtools view`, `query` and `filter` with `--threads` share out the records of regions that are

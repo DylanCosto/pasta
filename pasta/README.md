@@ -19,7 +19,7 @@ Add [pasta-hts](https://crates.io/crates/pasta-hts) to `Cargo.toml` and import i
 
 ```toml
 [dependencies]
-pasta = { package = "pasta-hts", version = "0.12.0" }
+pasta = { package = "pasta-hts", version = "0.13.0" }
 ```
 
 ## Choosing a scan
